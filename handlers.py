@@ -1471,7 +1471,8 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         # handler in main_v2.py is the primary responder.  The old
         # agent.py path becomes the fallback.  Set
         # ZARA_GATEWAY_PRIMARY=1 in env to enable.
-        if os.environ.get("ZARA_GATEWAY_PRIMARY", "0") == "1":
+        # v2 gateway is the sole responder — v1 free-form path is deprecated.
+        if os.environ.get("ZARA_GATEWAY_PRIMARY", "1") == "1":
             return
         should_reply, reply_ctx = await _should_reply_in_chat(event, client)
         if not should_reply:
