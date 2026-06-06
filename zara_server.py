@@ -43,6 +43,18 @@ from aiohttp import web
 
 logger = logging.getLogger(__name__)
 
+# ── lazy gateway singleton (v2 path) ──────────────────────────────────────────
+# The PWA chat used to instantiate legacy.agent.AndroidAgent per request.
+# That path is deprecated; we route through the v2 Gateway instead.
+_gw = None
+
+def _get_gateway():
+    global _gw
+    if _gw is None:
+        from gateway.gateway import Gateway
+        _gw = Gateway.from_config()
+    return _gw
+
 # ── Configuration ─────────────────────────────────────────────────────────────
 ZARA_PORT       = int(os.environ.get("ZARA_PORT",       "8090"))
 ZARA_PASSWORD   = os.environ.get("ZARA_PASSWORD",       "owner2024")
@@ -2642,15 +2654,13 @@ async def api_run_subagent(request: web.Request) -> web.Response:
 
 async def api_tools(request: web.Request) -> web.Response:
     try:
-        import legacy.agent as agent_mod
-        agent_obj = agent_mod.AndroidAgent()
+        gw = _get_gateway()
         tool_list = []
-        for t in agent_obj.tools:
-            fn_info = t.get("function", {})
+        for s in gw.registry.all():
             tool_list.append({
-                "name": fn_info.get("name"),
-                "description": fn_info.get("description"),
-                "parameters": fn_info.get("parameters", {}).get("properties", {})
+                "name": s.name,
+                "description": s.description,
+                "parameters": (s.schema or {}).get("properties", {})
             })
         return web.json_response(tool_list)
     except Exception as e:
@@ -2716,13 +2726,12 @@ async def api_chat_send(request: web.Request) -> web.Response:
         message = data.get("message", "").strip()
         if not message:
             return web.json_response({"error": "missing message"}, status=400)
-        
-        import legacy.agent as agent_mod
-        from memory_layer.store import Store as _MdStore
-        agent_obj = agent_mod.AndroidAgent(memory_store=_MdStore())
+
         from core.config import ALLOWED_CHAT_IDS
         chat_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else 123456780
-        reply = await agent_obj.process_text_only(chat_id, message)
+        gw = _get_gateway()
+        result = await gw.handle_user_message(chat_id, message)
+        reply = result.assistant_text or ""
         import re
         # Strip TONE bracket tags for clean PWA chat display
         reply = re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "", reply, flags=re.IGNORECASE)
@@ -2734,24 +2743,37 @@ async def api_chat_send(request: web.Request) -> web.Response:
 async def api_chat_history(request: web.Request) -> web.Response:
     try:
         import re
-        import legacy.agent as agent_mod
         from memory_layer.store import Store as _MdStore
-        agent_obj = agent_mod.AndroidAgent(memory_store=_MdStore())
         from core.config import ALLOWED_CHAT_IDS
         chat_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else 123456780
-        history = agent_obj.memory.get(chat_id, limit=30)
+        store = _MdStore()
+        # Build a simple recent-history list from the markdown store.
+        # We query the last 30 days and take the most recent turns.
+        from datetime import datetime, timedelta
+        days = []
+        for i in range(30):
+            day = (datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d")
+            days.append(day)
+        raw_turns = []
+        for day in days:
+            try:
+                raw_turns.extend(store.load_day(day))
+            except Exception:
+                pass
+        # raw_turns is list of {"ts_iso": ..., "role": ..., "content": ...}
+        raw_turns.sort(key=lambda t: t.get("ts_iso", ""), reverse=True)
+        history = raw_turns[:30]
         cleaned_history = []
         for m in history:
-            role = m["role"]
-            content = m["content"]
-            ts = ""
-            m_ts = re.match(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s*(.*)", content)
-            if m_ts:
-                ts = m_ts.group(1)
-                content = m_ts.group(2)
+            role = m.get("role", "")
+            content = m.get("content", "")
+            ts = m.get("ts_iso", "")[:19]  # YYYY-MM-DDTHH:MM:SS
+            ts = ts.replace("T", " ")
             # Strip TONE bracket tags for clean PWA chat display
             content = re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "", content, flags=re.IGNORECASE)
             cleaned_history.append({"role": role, "content": content, "ts": ts})
+        # Reverse so oldest first
+        cleaned_history.reverse()
         return web.json_response(cleaned_history)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
