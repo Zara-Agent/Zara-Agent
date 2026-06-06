@@ -1,0 +1,377 @@
+"""memory_layer/store.py — the on-disk memory store.
+
+Source of truth: one markdown file per day, ``.memory/YYYY-MM-DD.md``.
+Each turn is a block:
+
+    ## HH:MM:SS — user
+    > content line 1
+    > content line 2
+
+Index: ``.memory/index.sqlite`` with a ``turns`` table (line numbers,
+preview, ts) and a ``turns_fts`` virtual table (FTS5 if the python
+build has it, else LIKE fallback). The index is **rebuildable from
+the markdown files** — never trust the index over the markdown.
+
+Thread safety: writes take a process-wide lock. Reads are racy but
+that's fine; an in-flight append is a "you'll see the previous state
+until it lands" event, not corruption.
+"""
+from __future__ import annotations
+
+import re
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable, Iterator, Optional
+
+from .format import render_turn_block
+from .paths import index_path, memory_dir, day_path
+
+
+# ---------------------------------------------------------------------------
+# public types
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class IndexEntry:
+    day: str               # "2026-06-04"
+    ts_iso: str            # full ISO timestamp
+    role: str              # "user" | "assistant"
+    start_line: int        # 1-based
+    end_line: int          # inclusive
+    preview: str           # first ~80 chars of content (single line)
+
+
+# ---------------------------------------------------------------------------
+# store
+# ---------------------------------------------------------------------------
+
+class Store:
+    """File-backed long-form memory store.
+
+    Usage:
+
+        store = Store()                    # uses cwd/.memory
+        store.append_turn("2026-06-04", "2026-06-04T14:23:05", "user",
+                          "hello there")
+        for entry in store.iter_days():
+            ...
+    """
+
+    def __init__(self, base_dir: Optional[Path] = None) -> None:
+        self._base = Path(base_dir) if base_dir else memory_dir()
+        self._lock = threading.Lock()
+        self._base.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(index_path_for(self._base)),
+                                     check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._has_fts5 = _probe_fts5(self._conn)
+        self._init_db()
+
+    @property
+    def base_dir(self) -> Path:
+        """The on-disk directory this store reads/writes (day files +
+        index.sqlite).  Exposed for callers like the archiver that
+        need to copy files out of the store."""
+        return self._base
+
+    # ── schema ────────────────────────────────────────────────────────────
+
+    def _init_db(self) -> None:
+        with self._lock:
+            self._conn.executescript("""
+                CREATE TABLE IF NOT EXISTS turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    day TEXT NOT NULL,
+                    ts REAL NOT NULL,
+                    ts_iso TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL,
+                    preview TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_turns_day_ts
+                    ON turns(day, ts);
+                CREATE INDEX IF NOT EXISTS idx_turns_ts
+                    ON turns(ts);
+            """)
+            if self._has_fts5:
+                self._conn.executescript("""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts
+                    USING fts5(
+                        day UNINDEXED,
+                        ts_iso UNINDEXED,
+                        role UNINDEXED,
+                        content,
+                        preview,
+                        tokenize='porter unicode61'
+                    );
+                """)
+            self._conn.commit()
+
+    # ── append ────────────────────────────────────────────────────────────
+
+    def append_turn(self, day: str, ts_iso: str, role: str,
+                    content: str) -> IndexEntry:
+        """Append a turn to ``<day>.md`` and add a row to the index.
+
+        Idempotency: if the same ``(day, ts_iso, role)`` triple is
+        appended twice, the second call is a no-op and returns the
+        original entry. This protects against the gateway re-trying a
+        fire-and-forget write on restart.
+        """
+        # check idempotency by reading the index
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT day, ts_iso, role, start_line, end_line, preview"
+                "  FROM turns WHERE day=? AND ts_iso=? AND role=? LIMIT 1",
+                (day, ts_iso, role),
+            ).fetchone()
+        if existing:
+            return IndexEntry(*existing)
+
+        block = render_turn_block(ts_iso, role, content)
+        fpath = day_path_for(self._base, day)
+        with self._lock:
+            if fpath.exists():
+                existing_text = fpath.read_text(encoding="utf-8")
+                # ensure file ends with a blank line before our block
+                if existing_text and not existing_text.endswith("\n\n"):
+                    if existing_text.endswith("\n"):
+                        existing_text += "\n"
+                    else:
+                        existing_text += "\n\n"
+                start_line = existing_text.count("\n") + 1
+                new_text = existing_text + block
+            else:
+                # brand-new day file: skip the leading blank line
+                start_line = 1
+                new_text = block
+            fpath.write_text(new_text, encoding="utf-8")
+            end_line = start_line + block.count("\n") - 1
+            ts_epoch = _parse_ts_to_epoch(ts_iso, day)
+            preview = _preview(content)
+            self._conn.execute(
+                "INSERT INTO turns"
+                "  (day, ts, ts_iso, role, start_line, end_line, preview)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (day, ts_epoch, ts_iso, role, start_line, end_line, preview),
+            )
+            if self._has_fts5:
+                self._conn.execute(
+                    "INSERT INTO turns_fts"
+                    "  (day, ts_iso, role, content, preview)"
+                    " VALUES (?,?,?,?,?)",
+                    (day, ts_iso, role, content, preview),
+                )
+            self._conn.commit()
+        return IndexEntry(
+            day=day, ts_iso=ts_iso, role=role,
+            start_line=start_line, end_line=end_line, preview=preview,
+        )
+
+    # ── reads ─────────────────────────────────────────────────────────────
+
+    def read_day(self, day: str) -> str:
+        """Return the full markdown content of a day file. Empty string
+        if the day has no file yet."""
+        p = day_path_for(self._base, day)
+        if not p.exists():
+            return ""
+        return p.read_text(encoding="utf-8")
+
+    def iter_days(self, descending: bool = True) -> Iterator[str]:
+        """Yield ``YYYY-MM-DD`` strings for every day that has a file
+        on disk. (Cheaper to read the directory than the index.)"""
+        days: list[str] = []
+        for p in self._base.iterdir():
+            if p.suffix == ".md" and _is_day_str(p.stem):
+                days.append(p.stem)
+        days.sort(reverse=descending)
+        yield from days
+
+    def iter_entries(self, day: Optional[str] = None) -> Iterator[IndexEntry]:
+        """Yield every entry in the index, optionally filtered by day."""
+        with self._lock:
+            if day:
+                rows = self._conn.execute(
+                    "SELECT day, ts_iso, role, start_line, end_line, preview"
+                    "  FROM turns WHERE day=? ORDER BY ts",
+                    (day,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT day, ts_iso, role, start_line, end_line, preview"
+                    "  FROM turns ORDER BY ts",
+                ).fetchall()
+        for r in rows:
+            yield IndexEntry(*r)
+
+    def get_entry(self, day: str, ts_iso: str, role: str) -> Optional[IndexEntry]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT day, ts_iso, role, start_line, end_line, preview"
+                "  FROM turns WHERE day=? AND ts_iso=? AND role=? LIMIT 1",
+                (day, ts_iso, role),
+            ).fetchone()
+        return IndexEntry(*row) if row else None
+
+    # ── search ────────────────────────────────────────────────────────────
+
+    def keyword_search(self, query: str, limit: int = 20) -> list[IndexEntry]:
+        """Search the index for entries matching ``query``.
+
+        Uses FTS5 (porter unicode61) when available, otherwise falls
+        back to a simple LIKE match on the preview column. ``query``
+        is treated as a phrase of keywords — we lowercase, drop
+        short tokens, and join with AND.
+        """
+        tokens = _tokenize_query(query)
+        if not tokens:
+            return []
+        if self._has_fts5:
+            return self._fts_search(tokens, limit)
+        return self._like_search(tokens, limit)
+
+    def _fts_search(self, tokens: list[str], limit: int) -> list[IndexEntry]:
+        fts_query = " ".join(tokens)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT t.day, t.ts_iso, t.role, t.start_line, t.end_line, t.preview"
+                "  FROM turns_fts f JOIN turns t"
+                "    ON f.day = t.day AND f.ts_iso = t.ts_iso AND f.role = t.role"
+                " WHERE turns_fts MATCH ?"
+                " ORDER BY t.ts DESC LIMIT ?",
+                (fts_query, limit),
+            ).fetchall()
+        return [IndexEntry(*r) for r in rows]
+
+    def _like_search(self, tokens: list[str], limit: int) -> list[IndexEntry]:
+        # build a WHERE clause with one LIKE per token
+        where_parts = []
+        params: list[str] = []
+        for t in tokens:
+            where_parts.append("preview LIKE ?")
+            params.append(f"%{t}%")
+        sql = (
+            "SELECT day, ts_iso, role, start_line, end_line, preview"
+            "  FROM turns WHERE " + " AND ".join(where_parts) +
+            " ORDER BY ts DESC LIMIT ?"
+        )
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [IndexEntry(*r) for r in rows]
+
+    def grep(self, pattern: str) -> list[tuple[str, int, str]]:
+        """Search every day file for ``pattern`` (regex) and return a
+        list of ``(day, line_no, line_text)`` tuples."""
+        out: list[tuple[str, int, str]] = []
+        rx = re.compile(pattern)
+        for day in self.iter_days():
+            text = self.read_day(day)
+            for i, line in enumerate(text.splitlines(), start=1):
+                if rx.search(line):
+                    out.append((day, i, line))
+        return out
+
+    # ── mutation ──────────────────────────────────────────────────────────
+
+    def prune_day(self, day: str) -> None:
+        """Delete the day file and remove its index rows.
+
+        ``index.sqlite`` itself is never pruned (the file holds the
+        global FTS5 state)."""
+        p = day_path_for(self._base, day)
+        with self._lock:
+            if p.exists():
+                p.unlink()
+            self._conn.execute("DELETE FROM turns WHERE day=?", (day,))
+            if self._has_fts5:
+                self._conn.execute("DELETE FROM turns_fts WHERE day=?", (day,))
+            self._conn.commit()
+
+    def commit_index(self) -> None:
+        """Flush any pending writes. (sqlite WAL is durable; this is
+        just a checkpoint helper for tests.)"""
+        with self._lock:
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def index_path_for(base: Path) -> Path:
+    return base / "index.sqlite"
+
+
+def day_path_for(base: Path, day: str) -> Path:
+    return base / f"{day}.md"
+
+
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _is_day_str(s: str) -> bool:
+    return bool(_DAY_RE.match(s))
+
+
+def _parse_ts_to_epoch(ts_iso: str, day: str) -> float:
+    """Parse an ISO-ish timestamp to a float epoch. Falls back to
+    noon on the given day if parsing fails."""
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S%z"):
+        try:
+            dt = datetime.strptime(ts_iso, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    # fallback: noon UTC on the day string
+    try:
+        return datetime.strptime(day, "%Y-%m-%d").replace(
+            hour=12, tzinfo=timezone.utc
+        ).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _preview(content: str, max_len: int = 80) -> str:
+    """Single-line preview of the turn content."""
+    s = " ".join(content.split())
+    if len(s) <= max_len:
+        return s
+    return s[: max_len - 1] + "…"
+
+
+def _tokenize_query(q: str) -> list[str]:
+    """Lowercase, alphanumeric, min len 3, deduped, ordered."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for tok in re.findall(r"[A-Za-z0-9]+", q.lower()):
+        if len(tok) < 3:
+            continue
+        if tok in seen:
+            continue
+        seen.add(tok)
+        out.append(tok)
+    return out
+
+
+def _probe_fts5(conn: sqlite3.Connection) -> bool:
+    """Return True if the build's sqlite has FTS5. Probed once per
+    Store instance — the answer doesn't change for a given binary."""
+    try:
+        conn.execute("CREATE VIRTUAL TABLE _fts5_probe USING fts5(x)")
+        conn.execute("DROP TABLE _fts5_probe")
+        return True
+    except sqlite3.OperationalError:
+        return False

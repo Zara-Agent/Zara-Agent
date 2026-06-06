@@ -175,18 +175,30 @@ def _archive_unsafe(
         logger.info(f"cloning {repo} into {clone_dir} (pat={_mask(pat)})")
         _run_git(["clone", url, str(clone_dir)], cwd=clone_dir.parent)
 
+        # 1b. Install the PII pre-commit hook into the clone so every
+        #     commit is scanned.  The clone starts with zero hooks.
+        _install_precommit_hook(clone_dir)
+
+        # 1c. Strip the PAT from the stored remote URL so it doesn't
+        #     sit on disk in .git/config in plain text.
+        safe_url = f"https://github.com/{repo}.git"
+        try:
+            _run_git(["remote", "set-url", "origin", safe_url], cwd=clone_dir)
+        except Exception as e:
+            logger.warning(f"could not redact remote url: {e}")
+
     # 2. Make sure we're on the right branch.  Use ``-B`` so the
     #    branch is created if the clone is empty / has no commits
     #    yet (first-ever push on a fresh archive repo).
     _run_git(["checkout", "-B", branch], cwd=clone_dir)
 
     # 3. Pull the latest so we don't conflict with concurrent pushes.
-    #    We use a redacted URL: for github we need the PAT; for
-    #    local paths we just use the path.
-    push_url = _build_clone_url(repo, pat)
+    #    The remote URL was already set to the safe (PAT-free) URL in
+    #    step 1c; we pass the PAT via GIT_ASKPASS so it never appears
+    #    on the command line.
     try:
-        _run_git(["pull", "--rebase", "--autostash", push_url, branch],
-                 cwd=clone_dir, check=False)
+        _run_git(["pull", "--rebase", "--autostash", "origin", branch],
+                 cwd=clone_dir, check=False, pat=pat)
     except Exception as e:
         # First-ever push on a fresh repo: there's nothing to pull.
         logger.info(f"pull skipped: {e}")
@@ -247,11 +259,11 @@ def _archive_unsafe(
     if dry_run:
         logger.info(f"archive: dry_run, skipping push (sha={res.commit_sha})")
     else:
-        push_url = _build_clone_url(repo, pat)
         try:
             _run_git(
-                ["push", push_url, f"HEAD:{branch}"],
+                ["push", "origin", f"HEAD:{branch}"],
                 cwd=clone_dir,
+                pat=pat,
             )
         except subprocess.CalledProcessError as e:
             res.error = f"push failed: {e.stderr}"
@@ -277,6 +289,27 @@ def _archive_unsafe(
 # git helpers
 # ---------------------------------------------------------------------------
 
+def _install_precommit_hook(clone_dir: Path) -> None:
+    """Copy the PII pre-commit hook into a fresh archive clone.
+
+    The clone starts with no hooks; without this, the PII scan is
+    never executed before a push to GitHub.
+    """
+    try:
+        src = Path(__file__).resolve().parent / "hooks" / "pre-commit"
+        if not src.exists():
+            logger.warning("pre-commit hook source not found at %s", src)
+            return
+        dst = clone_dir / ".git" / "hooks" / "pre-commit"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        # chmod 755 (only meaningful on Unix; no-op on Windows)
+        os.chmod(dst, 0o755)
+        logger.info("installed pre-commit hook in archive clone")
+    except Exception as e:
+        logger.warning("could not install pre-commit hook: %s", e)
+
+
 def _build_clone_url(repo: str, pat: str) -> str:
     """Build the clone/push URL for the given repo + PAT.
 
@@ -300,6 +333,7 @@ def _run_git(
     cwd: Path,
     check: bool = True,
     capture: bool = False,
+    pat: Optional[str] = None,
 ) -> subprocess.CompletedProcess:
     """Run a git command. ``capture=True`` returns stdout/stderr in the
     CompletedProcess. ``check=False`` does not raise on non-zero exit.
@@ -308,6 +342,10 @@ def _run_git(
     clones where the user hasn't run ``git config`` yet. The
     ``GIT_AUTHOR_*`` and ``GIT_COMMITTER_*`` env vars override
     whatever's in the repo config for the duration of the subprocess.
+
+    When ``pat`` is provided, we set up ``GIT_ASKPASS`` so the PAT is
+    passed via environment rather than the command line (which would
+    expose it in ``/proc/<pid>/cmdline`` on Linux/Android).
     """
     cmd = ["git"] + args
     env = os.environ.copy()
@@ -315,14 +353,26 @@ def _run_git(
     env.setdefault("GIT_AUTHOR_EMAIL", "zara@localhost")
     env.setdefault("GIT_COMMITTER_NAME", "Zara Memory")
     env.setdefault("GIT_COMMITTER_EMAIL", "zara@localhost")
-    if capture:
+
+    askpass_path: Optional[Path] = None
+    if pat:
+        askpass_path = cwd.parent / ".zara_askpass.sh"
+        askpass_path.write_text(f'#!/bin/sh\necho "{pat}"\n')
+        askpass_path.chmod(0o700)
+        env["GIT_ASKPASS"] = str(askpass_path)
+
+    try:
+        if capture:
+            return subprocess.run(
+                cmd, cwd=str(cwd), check=check,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=env,
+            )
         return subprocess.run(
             cmd, cwd=str(cwd), check=check,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=env,
         )
-    return subprocess.run(
-        cmd, cwd=str(cwd), check=check,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env=env,
-    )
+    finally:
+        if askpass_path is not None:
+            askpass_path.unlink(missing_ok=True)

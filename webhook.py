@@ -1,0 +1,429 @@
+"""
+webhook.py — aiohttp webhook server.
+Endpoints (all POST unless noted):
+    /ubuntu/register    — Ubuntu daemon registers its IP
+    /morning/iphone     — iPhone Shortcuts morning briefing
+    /sleep              — iPhone sleep mode activated
+    /wakeup             — iPhone sleep mode deactivated
+    GET /ping           — health check
+"""
+import logging
+import threading
+from datetime import datetime
+
+import requests
+from aiohttp import web
+
+from config import (
+    ALLOWED_CHAT_IDS, GROUP_ID, OLLAMA_URL, MODEL,
+    UBUNTU_IP_FILE, WEBHOOK_PORT, WEBHOOK_SECRET, ZARA_URL,
+)
+from utils import send_email, strip_actions
+
+logger = logging.getLogger(__name__)
+
+# Shared mutable reference — set by main.py
+_state = {"telethon_client": None, "ubuntu_ip": None}
+
+
+# ── Morning summary generator ─────────────────────────────────────────────────
+async def generate_morning_summary(data: dict) -> str:
+    date_str = datetime.now().strftime("%A, %d %B %Y")
+    weather  = data.get("weather", "Not available")
+    temp     = data.get("temp", "")
+    calendar = data.get("calendar", "No events today")
+    reminders = data.get("reminders", "No reminders")
+    lat, lon  = data.get("lat"), data.get("lon")
+    city, area = data.get("city", ""), data.get("area", "")
+
+    location_line = ""
+    if city or area:
+        location_line = f"\nLocation: {', '.join(filter(None, [area, city]))}"
+    elif lat and lon:
+        location_line = f"\nLocation: {lat}, {lon}"
+
+    away_note = ""
+    if lat and lon:
+        import os
+        HOME_LAT  = float(os.environ.get("HOME_LAT", "19.0760"))
+        HOME_LON  = float(os.environ.get("HOME_LON", "72.8777"))
+        dist_km   = ((float(lat) - HOME_LAT)**2 + (float(lon) - HOME_LON)**2) ** 0.5 * 111
+        if dist_km > 5:
+            away_note = f"\nNote: Owner is away from home (~{dist_km:.0f}km away)."
+
+    context = (
+        f"Date: {date_str}\n"
+        f"Weather: {weather}{(' — ' + str(temp) + '°C') if temp else ''}{location_line}\n"
+        f"Calendar: {calendar}\n"
+        f"Reminders: {reminders}{away_note}"
+    )
+    prompt_messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are Owner's personal AI assistant. "
+                "Generate a concise, friendly morning briefing. "
+                "Include: greeting with date, weather summary, today's schedule, reminders. "
+                "If location provided, mention area naturally. "
+                "No markdown, plain readable text. "
+                "End with a short motivational line."
+            ),
+        },
+        {"role": "user", "content": f"Generate my morning briefing:\n\n{context}"},
+    ]
+    try:
+        resp = requests.post(
+            OLLAMA_URL,
+            json={
+                "model": MODEL,
+                "messages": prompt_messages,
+                "stream": False,
+                "options": {"temperature": 0.7, "num_ctx": 2048},
+            },
+            timeout=120,
+        )
+        summary = resp.json().get("message", {}).get("content", "").strip()
+        return summary if summary else f"Good morning! {context}"
+    except Exception as e:
+        logger.error(f"Summary generation error: {e}")
+        return f"Good morning,\n\n{context}"
+
+
+# ── Route builders ────────────────────────────────────────────────────────────
+def _make_router() -> web.RouteTableDef:
+    router = web.RouteTableDef()
+
+    @router.post("/ubuntu/register")
+    async def ubuntu_register(request: web.Request):
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+
+        ip       = data.get("ip")
+        hostname = data.get("hostname", "unknown")
+        _state["ubuntu_ip"] = ip
+        logger.info(f"Ubuntu registered: {hostname} @ {ip}")
+        try:
+            UBUNTU_IP_FILE.write_text(ip)
+        except Exception as e:
+            logger.warning(f"Could not save ubuntu IP: {e}")
+
+        client   = _state["telethon_client"]
+        owner_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else None
+        if client and owner_id and ip:
+            try:
+                await client.send_message(owner_id, f"🖥️ Ubuntu connected: {hostname} ({ip})")
+            except Exception:
+                pass
+        return web.json_response({"status": "ok", "registered": ip})
+
+    @router.post("/morning/iphone")
+    async def morning_handler(request: web.Request):
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+
+        logger.info(f"Webhook: received morning data — {list(data.keys())}")
+        
+        # Persist last known GPS location coordinates for PWA weather forecast
+        lat = data.get("lat")
+        lon = data.get("lon")
+        if lat and lon:
+            try:
+                from config import DATA_DIR
+                from pathlib import Path
+                import json
+                loc_file = Path(DATA_DIR) / "last_known_location.json"
+                loc_file.write_text(json.dumps({"lat": lat, "lon": lon}))
+                logger.info(f"Persisted morning GPS location coordinates: {lat}, {lon}")
+            except Exception as e:
+                logger.warning(f"Could not persist morning location coordinates: {e}")
+
+        raw_summary = await generate_morning_summary(data)
+
+        # Rephrase through agent personality
+        rephrase_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a personal AI assistant for Owner. "
+                    "You talk in English and feminine form. "
+                    "Be conversational, warm, friendly. No asterisk actions ever."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Present this morning briefing to Owner in your own voice:\n\n{raw_summary}",
+            },
+        ]
+        try:
+            resp = requests.post(
+                OLLAMA_URL,
+                json={
+                    "model": MODEL,
+                    "messages": rephrase_msgs,
+                    "stream": False,
+                    "options": {"temperature": 0.8, "num_ctx": 2048},
+                },
+                timeout=120,
+            )
+            final = resp.json().get("message", {}).get("content", "").strip() or raw_summary
+        except Exception as e:
+            logger.error(f"Rephrase error: {e}")
+            err_str = str(e).lower()
+            if "connection" in err_str or "refused" in err_str or "unreachable" in err_str:
+                try:
+                    from utils import log_ollama_downtime
+                    log_ollama_downtime("WEBHOOK", f"Endpoint: /morning/iphone | Data: {list(data.keys())}")
+                except Exception as le:
+                    logger.error(f"Error logging downtime webhook: {le}")
+            final = raw_summary
+
+        final    = strip_actions(final)
+        client   = _state["telethon_client"]
+        owner_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else None
+
+        # Check if we have a cached morning reflection from tonight's Dreaming consolidation
+        cached_reflection = ""
+        try:
+            from memory import ConversationMemory
+            mem = ConversationMemory()
+            cached_reflection = mem._meta_get(owner_id, "morning_reflection", "")
+            if cached_reflection:
+                mem._meta_set(owner_id, "morning_reflection", "") # Clear it
+        except Exception as e:
+            logger.error(f"Error reading cached morning reflection: {e}")
+
+        if cached_reflection:
+            final = f"{cached_reflection}\n\n📝 **Today's Schedule & Info**:\n{final}"
+
+        # Determine target chat: use requested chat_id if specified, otherwise default to owner_id (never both)
+        target_chat = data.get("chat_id") or owner_id
+        if client and target_chat:
+            try:
+                await client.send_message(target_chat, f"🌅 Morning Briefing\n\n{final}")
+            except Exception as e:
+                logger.error(f"Telegram send briefing error: {e}")
+
+        subject = f"🌅 Morning Briefing — {datetime.now().strftime('%d %b %Y')}"
+        threading.Thread(target=send_email, args=(subject, final), daemon=True).start()
+
+        # Push to iPhone via Zara
+        try:
+            first_line = next(
+                (l.strip() for l in final.splitlines() if len(l.strip()) > 20), ""
+            )
+            r = requests.post(
+                f"{ZARA_URL}/api/push/send",
+                json={
+                    "title": "🌅 Morning Brief",
+                    "body":  first_line[:120] or "Your morning brief is ready.",
+                    "url":   "/",
+                },
+                headers={"X-Secret": WEBHOOK_SECRET},
+                timeout=20,
+            )
+            logger.info(f"Morning push: {r.status_code} {r.text}")
+        except Exception as e:
+            logger.error(f"Morning push error: {e}")
+
+        return web.json_response({"status": "ok", "summary_length": len(final)})
+
+    @router.post("/sleep")
+    async def sleep_handler(request: web.Request):
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        client   = _state["telethon_client"]
+        owner_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else None
+        
+        # Save sleep trigger timestamp for Dreaming Loop
+        try:
+            from memory import ConversationMemory
+            mem = ConversationMemory()
+            mem._meta_set(owner_id, "last_sleep_trigger", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            mem._meta_set(owner_id, "dream_done", "0")
+            logger.info("Sleep mode timestamp recorded for dreaming loop trigger.")
+        except Exception as e:
+            logger.error(f"Error saving sleep timestamp: {e}")
+
+        try:
+            resp = requests.post(
+                OLLAMA_URL,
+                json={
+                    "model": MODEL,
+                    "messages": [
+                        {"role": "system", "content": "You are a personal AI for Owner. Feminine, warm, friendly. No asterisk actions."},
+                        {"role": "user", "content": f"Owner just turned on sleep mode at {datetime.now().strftime('%H:%M')}. Say goodnight."},
+                    ],
+                    "stream": False,
+                    "options": {"temperature": 0.9, "num_ctx": 512},
+                },
+                timeout=30,
+            )
+            msg = resp.json().get("message", {}).get("content", "").strip() or "Goodnight Owner 🌙 Sleep well!"
+        except Exception as e:
+            err_str = str(e).lower()
+            if "connection" in err_str or "refused" in err_str or "unreachable" in err_str:
+                try:
+                    from utils import log_ollama_downtime
+                    log_ollama_downtime("WEBHOOK", f"Endpoint: /sleep | Details: Sleep mode activated")
+                except Exception as le:
+                    logger.error(f"Error logging downtime webhook: {le}")
+            msg = "Goodnight Owner 🌙 Sleep well!"
+        msg = strip_actions(msg)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        target_chat = data.get("chat_id") or owner_id
+        if client and target_chat:
+            try:
+                await client.send_message(target_chat, msg)
+            except Exception:
+                pass
+        try:
+            r = requests.post(
+                f"{ZARA_URL}/api/push/send",
+                json={"title": "🌙 Goodnight", "body": msg[:120], "url": "/"},
+                headers={"X-Secret": WEBHOOK_SECRET},
+                timeout=10,
+            )
+            logger.info(f"Sleep push: {r.status_code} {r.text}")
+        except Exception as e:
+            logger.error(f"Sleep push error: {e}")
+        return web.json_response({"status": "ok"})
+
+    @router.post("/wakeup")
+    async def wakeup_handler(request: web.Request):
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        client   = _state["telethon_client"]
+        owner_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else None
+        try:
+            resp = requests.post(
+                OLLAMA_URL,
+                json={
+                    "model": MODEL,
+                    "messages": [
+                        {"role": "system", "content": "You are a personal AI for Owner. Feminine, warm, friendly. No asterisk actions."},
+                        {"role": "user", "content": f"Owner just woke up at {datetime.now().strftime('%H:%M')}. Say good morning."},
+                    ],
+                    "stream": False,
+                    "options": {"temperature": 0.9, "num_ctx": 512},
+                },
+                timeout=30,
+            )
+            msg = resp.json().get("message", {}).get("content", "").strip() or "Good morning Owner ☀️ Hope you slept well!"
+        except Exception as e:
+            err_str = str(e).lower()
+            if "connection" in err_str or "refused" in err_str or "unreachable" in err_str:
+                try:
+                    from utils import log_ollama_downtime
+                    log_ollama_downtime("WEBHOOK", f"Endpoint: /wakeup | Details: Wakeup trigger received")
+                except Exception as le:
+                    logger.error(f"Error logging downtime webhook: {le}")
+            msg = "Good morning Owner ☀️ Hope you slept well!"
+        msg = strip_actions(msg)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        target_chat = data.get("chat_id") or owner_id
+        if client and target_chat:
+            try:
+                await client.send_message(target_chat, msg)
+            except Exception:
+                pass
+        try:
+            r = requests.post(
+                f"{ZARA_URL}/api/push/send",
+                json={"title": "☀️ Good Morning", "body": msg[:120], "url": "/"},
+                headers={"X-Secret": WEBHOOK_SECRET},
+                timeout=10,
+            )
+            logger.info(f"Wakeup push: {r.status_code} {r.text}")
+        except Exception as e:
+            logger.error(f"Wakeup push error: {e}")
+        return web.json_response({"status": "ok"})
+
+    @router.post("/github/webhook")
+    async def github_webhook(request: web.Request):
+        client   = _state["telethon_client"]
+        owner_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else None
+        
+        try:
+            event_type = request.headers.get("X-GitHub-Event", "ping")
+            data = await request.json()
+        except Exception as e:
+            logger.error(f"GitHub webhook parse error: {e}")
+            return web.json_response({"error": "invalid json"}, status=400)
+            
+        logger.info(f"GitHub webhook triggered: {event_type}")
+        
+        if event_type == "ping":
+            msg = "📡 **GitHub Webhook Configured successfully!**"
+            
+        elif event_type == "watch":
+            action = data.get("action", "starred")
+            repo = data.get("repository", {}).get("full_name", "Unknown Repo")
+            sender = data.get("sender", {}).get("login", "someone")
+            msg = f"⭐ **GitHub Star Alert!**\nUser `@{sender}` {action} your repository **{repo}**!"
+            
+        elif event_type == "fork":
+            repo = data.get("repository", {}).get("full_name", "Unknown Repo")
+            forkee = data.get("forkee", {}).get("full_name", "Unknown Fork")
+            sender = data.get("sender", {}).get("login", "someone")
+            msg = f"🍴 **GitHub Fork Alert!**\nUser `@{sender}` forked **{repo}** into **{forkee}**!"
+            
+        elif event_type == "push":
+            ref = data.get("ref", "")
+            branch = ref.split("/")[-1] if ref else "unknown"
+            repo = data.get("repository", {}).get("full_name", "Unknown Repo")
+            sender = data.get("sender", {}).get("login", "someone")
+            commits = data.get("commits", [])
+            
+            commit_lines = []
+            for c in commits[:3]:
+                msg_short = c.get("message", "").split("\n")[0]
+                commit_lines.append(f"• `{c.get('id', '')[:7]}`: *{msg_short}*")
+                
+            commit_text = "\n".join(commit_lines)
+            msg = f"🚀 **GitHub Push Alert!**\nUser `@{sender}` pushed to **{repo}** (branch: `{branch}`):\n\n{commit_text}"
+            
+        else:
+            repo = data.get("repository", {}).get("full_name", "Unknown Repo")
+            sender = data.get("sender", {}).get("login", "someone")
+            msg = f"📡 **GitHub Event: {event_type}**\nRepository: **{repo}**\nTriggered by: `@{sender}`"
+
+        if client and owner_id and msg:
+            try:
+                await client.send_message(owner_id, msg)
+            except Exception as e:
+                logger.error(f"Failed to forward GitHub webhook alert: {e}")
+                
+        return web.json_response({"status": "ok"})
+
+    @router.get("/ping")
+    async def ping(request: web.Request):
+        return web.json_response({"status": "alive", "time": datetime.now().isoformat()})
+
+    return router
+
+
+async def start_webhook(state: dict):
+    """Start the aiohttp server. Pass in the shared state dict from main.py."""
+    _state.update(state)
+    app = web.Application()
+    app.add_routes(_make_router())
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", WEBHOOK_PORT)
+    await site.start()
+    logger.info(f"Webhook server started on port {WEBHOOK_PORT}")
+    print(f"🌐 Webhook listening on 0.0.0.0:{WEBHOOK_PORT}")

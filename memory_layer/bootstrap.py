@@ -211,7 +211,7 @@ class BootstrapStore:
             redacted = redact(combined, scan_result)
             logger.warning(
                 "bootstrap PII blocked in %s: matched %s",
-                name, scan_result.matches,
+                name, scan_result.spans,
             )
             # do not write — silently drop the dirty text
             return False

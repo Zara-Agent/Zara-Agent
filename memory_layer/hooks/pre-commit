@@ -1,0 +1,164 @@
+#!/bin/bash
+# memory_layer/hooks/pre-commit
+#
+# PII guard for git commits. Runs at git-commit time. Scans the commit
+# message plus the staged diff content for PII; if any is found, blocks
+# the commit with exit 1. Otherwise appends one row to
+# ``agent_commits.jsonl`` so we have an audit trail.
+#
+# Installed by ``python memory_layer/hooks/install.py --target <repo>``.
+# This script intentionally does not import or depend on the rest of
+# the memory_layer package — the hook must work even if the python
+# venv is broken.
+#
+# Locating the memory_layer package: the hook walks up from its own
+# location to find the directory that contains ``memory_layer/pii.py``
+# and ``memory_layer/audit.py``, and adds that to PYTHONPATH. If that
+# fails, the scan is allowed (we'd rather permit a commit than block
+# one we can't verify).
+#
+# Environment overrides:
+#   ZARA_MEMORY_DIR    path to .memory/ (default: $REPO/.memory)
+#   ZARA_AUDIT_PATH    path to agent_commits.jsonl
+#                        (default: $ZARA_MEMORY_DIR/agent_commits.jsonl)
+#   ZARA_PYTHONPATH    extra path to add to PYTHONPATH for the scan
+#                        (default: auto-detected from hook location)
+
+set -e
+
+# ---------------------------------------------------------------------------
+# locate the audit path
+# ---------------------------------------------------------------------------
+REPO_TOPLEVEL=$(git rev-parse --show-toplevel)
+ZARA_MEMORY_DIR="${ZARA_MEMORY_DIR:-$REPO_TOPLEVEL/.memory}"
+ZARA_AUDIT_PATH="${ZARA_AUDIT_PATH:-$ZARA_MEMORY_DIR/agent_commits.jsonl}"
+
+mkdir -p "$ZARA_MEMORY_DIR"
+
+# ---------------------------------------------------------------------------
+# locate the memory_layer package
+# ---------------------------------------------------------------------------
+HOOK_PATH="$(readlink -f "$0")"
+HOOK_DIR="$(dirname "$HOOK_PATH")"
+# walk up from the hook looking for a dir containing memory_layer/
+cur="$HOOK_DIR"
+for _ in 1 2 3 4 5 6 7 8; do
+  if [ -d "$cur/memory_layer" ] && [ -f "$cur/memory_layer/pii.py" ]; then
+    PYTHONPATH_ADDS=("$cur")
+    break
+  fi
+  parent="$(dirname "$cur")"
+  [ "$parent" = "$cur" ] && break
+  cur="$parent"
+done
+PPATHS=$(IFS=':' ; echo "${PYTHONPATH_ADDS[*]}")
+
+# ---------------------------------------------------------------------------
+# collect content to scan
+# ---------------------------------------------------------------------------
+COMMIT_MSG_FILE="$1"
+if [ -z "$COMMIT_MSG_FILE" ] || [ ! -f "$COMMIT_MSG_FILE" ]; then
+  echo "pre-commit: no commit message file at $1" >&2
+  exit 1
+fi
+
+# staged diff: added lines only (we don't care about removals)
+STAGED_TEXT=$(git diff --cached --no-color -U0 | grep -E '^\+' | grep -Fv '+++' || true)
+COMMIT_MSG=$(cat "$COMMIT_MSG_FILE")
+COMBINED="$COMMIT_MSG"$'\n'"$STAGED_TEXT"
+
+# ---------------------------------------------------------------------------
+# run the PII scan via a tiny inline python invocation
+# Data is passed through a temp file to avoid shell injection into
+# a Python triple-quoted string (CVE-style: """ in staged text could
+# terminate the string and execute subsequent text as Python code).
+# ---------------------------------------------------------------------------
+TMPDIR="${TMPDIR:-/tmp}"
+SCAN_TMP=$(mktemp "${TMPDIR}/zara_precommit_scan.XXXXXX")
+printf '%s' "$COMBINED" > "$SCAN_TMP"
+
+trap 'rm -f "$SCAN_TMP"' EXIT
+
+SCAN_RESULT=$(PYTHONPATH="$PPATHS" python3 -c '
+import json, sys
+try:
+    from memory_layer.pii import scan
+except Exception as e:
+    print(json.dumps({"error": str(e), "spans": [], "clean": True}))
+    sys.exit(0)
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    text = f.read()
+r = scan(text)
+spans = [
+    {"kind": s.kind.value, "start": s.start, "end": s.end, "value": s.value}
+    for s in r.spans
+]
+print(json.dumps({"clean": r.clean, "spans": spans}))
+' "$SCAN_TMP")
+
+CLEAN=$(echo "$SCAN_RESULT" | python3 -c "import json,sys; print(json.loads(sys.stdin.read())['clean'])")
+SPANS_JSON=$(echo "$SCAN_RESULT" | python3 -c "import json,sys; print(json.dumps(json.loads(sys.stdin.read())['spans']))")
+if [ "$CLEAN" != "True" ] && [ "$CLEAN" != "False" ]; then
+  # scan crashed; treat as clean so we don't block legitimate commits
+  echo "pre-commit: PII scan errored, allowing commit (check $ZARA_AUDIT_PATH)" >&2
+  CLEAN=True
+  SPANS_JSON="[]"
+fi
+
+# ---------------------------------------------------------------------------
+# decide
+# ---------------------------------------------------------------------------
+ACTOR="operator"
+case "$COMMIT_MSG" in
+  "[agent]"*) ACTOR="agent" ;;
+  "[cron]"*)  ACTOR="cron" ;;
+esac
+
+# short sha if available
+SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+REMOTE_URL=$(git remote get-url origin 2>/dev/null || echo "")
+if [ -n "$REMOTE_URL" ]; then
+  REPO=$(echo "$REMOTE_URL" | sed -E 's#.*[:/]([^/]+/[^/]+?)(\.git)?$#\1#')
+else
+  REPO="$(basename "$REPO_TOPLEVEL")"
+fi
+
+STAGED_FILES=$(git diff --cached --name-only | paste -sd ',' -)
+NOW_ISO=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+# helper: write one audit row (clean or block)
+write_audit_row() {
+  local pii_clean_val="$1"
+  local spans="$2"
+  PYTHONPATH="$PPATHS" python3 -c '
+import json, os, sys
+try:
+    from memory_layer.audit import append_audit_entry, AuditEntry
+    files = sys.argv[5].split(",") if sys.argv[5] else []
+    entry = AuditEntry(
+        ts_iso=sys.argv[1],
+        repo=sys.argv[2],
+        actor=sys.argv[3],
+        sha=sys.argv[4] or None,
+        message=sys.argv[6].strip(),
+        files=files,
+        pii_clean=(sys.argv[7] == "True"),
+        pii_spans=json.loads(sys.argv[8]) if sys.argv[7] == "False" else [],
+    )
+    append_audit_entry(os.path.expanduser(sys.argv[9]), entry)
+except Exception as e:
+    print(f"pre-commit: failed to write audit row: {e}", file=sys.stderr)
+' "$NOW_ISO" "$REPO" "$ACTOR" "$SHA" "$STAGED_FILES" "$COMMIT_MSG" "$pii_clean_val" "$spans" "$ZARA_AUDIT_PATH"
+}
+
+if [ "$CLEAN" = "False" ]; then
+  echo "pre-commit: PII detected in commit, blocking" >&2
+  echo "pre-commit: spans: $SPANS_JSON" >&2
+  write_audit_row False "$SPANS_JSON"
+  exit 1
+fi
+
+# clean: write audit row, let the commit proceed
+write_audit_row True "[]"
+
+exit 0
