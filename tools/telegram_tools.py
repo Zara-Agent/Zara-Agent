@@ -104,13 +104,22 @@ def _err(msg: str) -> Dict:
 
 
 async def _resolve(client: TelegramClient, target: str):
-    """Resolve username / phone / int peer_id to a Telethon entity."""
+    """Resolve username / phone / int peer_id to a Telethon entity.
+
+    Falls back to returning the raw target string/int when resolution
+    fails so Telethon's own entity lookup (used by send_message,
+    send_file, etc.) can handle it.  This avoids "Could not find the
+    input entity" errors on numeric IDs that the client hasn't cached."""
     try:
         if target.lstrip("-").isdigit():
             return await client.get_entity(int(target))
         return await client.get_entity(target)
-    except Exception as e:
-        raise ValueError(f"Cannot resolve '{target}': {e}")
+    except Exception:
+        # Return raw int or string — send_message/send_file resolve
+        # themselves and often succeed where get_entity fails.
+        if target.lstrip("-").isdigit():
+            return int(target)
+        return target
 
 
 def _fmt_msg(m) -> Dict:
