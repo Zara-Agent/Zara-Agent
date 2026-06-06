@@ -2780,10 +2780,10 @@ def make_app() -> web.Application:
 
     # Import subagents so they register in subagent_base within this process
     try:
-        import filesystem_agent
-        import job_agent
-        import gmail_agent
-        import researcher_agent
+        import agents.filesystem_agent as filesystem_agent
+        import agents.job_agent as job_agent
+        import agents.gmail_agent as gmail_agent
+        import agents.researcher_agent as researcher_agent
         logger.info("Registered all sub-agents successfully inside the server process")
     except Exception as e:
         logger.error(f"Failed to register sub-agents in server process: {e}", exc_info=True)

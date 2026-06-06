@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, ".")
 
-from skill_writer import SkillSpec, create_skill, remove_skill, _validate_name, _find_function, _function_takes_ctx, _auto_skill_md
+from gateway.skill_writer import SkillSpec, create_skill, remove_skill, _validate_name, _find_function, _function_takes_ctx, _auto_skill_md
 
 
 def _make_tmp_skills_dir() -> Path:

@@ -3,7 +3,7 @@
 import sys
 sys.path.insert(0, ".")
 
-from parse_tg_tool_schema import parse_params_block, to_json_schema, extract_schema_from_description
+from tools.parse_tg_tool_schema import parse_params_block, to_json_schema, extract_schema_from_description
 
 
 def test_single_required_string():

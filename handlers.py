@@ -406,7 +406,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         # Load custom tool names from tool_engine's runtime registry
         custom_names: set = set()
         try:
-            from tool_engine import _RUNTIME_TOOLS
+            from tools.tool_engine import _RUNTIME_TOOLS
             custom_names = set(_RUNTIME_TOOLS.keys())
         except ImportError:
             pass
@@ -619,7 +619,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/jobprofile ?(.*)"))
     @authorized
     async def jobprofile_cmd(event):
-        from job_agent import load_profile, save_profile
+        from agents.job_agent import load_profile, save_profile
         args = event.pattern_match.group(1).strip().split(None, 2)
 
         if not args or args[0] != "set":
@@ -895,7 +895,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/search (.+)"))
     @authorized
     async def search_cmd(event):
-        from web_utils import web_search
+        from utils.web_utils import web_search
         query = event.pattern_match.group(1).strip()
         status_msg = await event.reply(f"🔍 Searching: `{query}`...")
         
@@ -912,7 +912,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/fetch ([^\s]+)(.*)"))
     @authorized
     async def fetch_cmd(event):
-        from web_utils import web_fetch
+        from utils.web_utils import web_fetch
         url = event.pattern_match.group(1).strip()
         query = event.pattern_match.group(2).strip()
         status_msg = await event.reply(f"📖 Fetching: `{url}`...")
@@ -935,7 +935,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/ask (.+)"))
     @authorized
     async def ask_cmd(event):
-        from web_utils import perplexity_search
+        from utils.web_utils import perplexity_search
         query = event.pattern_match.group(1).strip()
         status_msg = await event.reply("🔍 Generating cited answer...")
         
@@ -1026,7 +1026,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     async def evaluate_cmd(event):
         status_msg = await event.reply("🔬 **Running Dr. Cameron Wolfe's AI Agent Evaluation...**\nSimulating 5 test scenarios, recording trajectories, and querying LLM-as-a-Judge...")
         try:
-            from agent_evaluator import evaluate_agent
+            from agents.agent_evaluator import evaluate_agent
             summary = await evaluate_agent()
             
             # Send detailed scorecard summary

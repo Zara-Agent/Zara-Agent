@@ -289,7 +289,7 @@ class ChannelMonitor:
         link_url = links[0]
         fetched_summary = ""
         try:
-            from web_utils import web_fetch
+            from utils.web_utils import web_fetch
             fetched_summary = web_fetch(link_url)
         except Exception as e:
             logger.warning(f"Failed to fetch {link_url}: {e}")
@@ -448,7 +448,7 @@ class NightlyJobApplier:
                 "Searching for new job postings matching your profile..."
             )
 
-            from job_applier_agent import load_profile
+            from agents.job_applier_agent import load_profile
             profile = load_profile()
             roles = profile.get("target_roles", ["Python Developer"])
             locs = profile.get("target_locs", ["Remote"])
@@ -456,7 +456,7 @@ class NightlyJobApplier:
             role = random.choice(roles)
             loc = random.choice(locs)
 
-            from job_agent import search_all_portals
+            from agents.job_agent import search_all_portals
             loop = asyncio.get_event_loop()
             jobs = await loop.run_in_executor(None, search_all_portals, role, loc, 5)
 
@@ -589,7 +589,7 @@ class SensoryAutonomyLoop:
 
         # C. Check Termux Disk Storage Margins (Storage Guardian)
         try:
-            from storage_guardian import get_storage_info, run_auto_clean
+            from utils.storage_guardian import get_storage_info, run_auto_clean
             s_info = get_storage_info()
             if s_info.get("raw_avail_gb", 100.0) < 5.0:
                 logger.warning(f"🧹 Storage Guardian: Low space alert ({s_info['avail']} free). Triggering auto-clean...")

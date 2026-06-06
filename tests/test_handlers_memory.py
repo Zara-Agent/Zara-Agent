@@ -28,7 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from handlers_memory import (
+from memory_layer.handlers_memory import (
     _fmt_rel, _render_recall, _render_status, _set_meta_getter,
 )
 from memory_layer.store import Store
@@ -155,7 +155,7 @@ def test_fmt_rel_days():
 def test_set_meta_getter_wires_hook():
     _set_meta_getter(lambda k: "12345" if k == "foo" else "")
     # import the module to check the global
-    import handlers_memory
+    import memory_layer.handlers_memory as handlers_memory
     assert handlers_memory._meta_getter is not None
     # reset
     _set_meta_getter(None)

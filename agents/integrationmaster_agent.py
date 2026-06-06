@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from config import DATA_DIR
-from subagent_base import BaseSubAgent, SubAgentResult, register
+from agents.subagent_base import BaseSubAgent, SubAgentResult, register
 
 logger = logging.getLogger(__name__)
 

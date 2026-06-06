@@ -37,14 +37,14 @@ from telethon.sessions import StringSession
 # ── Preserve every import side effect the old main.py had ────────────────────
 # Sub-agents register themselves on import
 import agent as agent_mod
-import german_tutor as german_tutor_mod
+import agents.german_tutor as german_tutor_mod
 import proactive as proactive_mod
-import subagent_base as subagent_mod
-import filesystem_agent
-import job_agent
-import job_applier_agent
-import gmail_agent
-import researcher_agent
+import agents.subagent_base as subagent_mod
+import agents.filesystem_agent as filesystem_agent
+import agents.job_agent as job_agent
+import agents.job_applier_agent as job_applier_agent
+import agents.gmail_agent as gmail_agent
+import agents.researcher_agent as researcher_agent
 
 from config import (
     ALLOWED_CHAT_IDS, DATA_DIR, GENE_POOL_PATH, GERMAN_TIP_HOUR,
@@ -55,9 +55,9 @@ from config import (
 from handlers import register_handlers
 from memory import ConversationMemory
 from proactive import ChannelMonitor, ProactiveMessenger
-from german_tutor import GermanTutor
+from agents.german_tutor import GermanTutor
 from security import SingleInstance
-from stickers import StickerCache
+from utils.stickers import StickerCache
 from webhook import start_webhook
 
 # v2 is the primary responder: silence the old path's catch-all text handler
@@ -69,7 +69,7 @@ from gateway import (
     Gateway, GatewayConfig, ollama_llm, Skill, SkillRegistry,
 )
 from memory import ConversationMemory as _Memory
-from parse_tg_tool_schema import extract_schema_from_description
+from tools.parse_tg_tool_schema import extract_schema_from_description
 from system_prompt import build_system_prompt as _build_v1_persona
 
 logger = logging.getLogger(__name__)
@@ -275,14 +275,14 @@ async def run():
 
     # ── register telegram tools + tool engine (same as main.py) ────────────
     try:
-        from telegram_tools import register_telegram_tools
+        from tools.telegram_tools import register_telegram_tools
         register_telegram_tools(client, agent_mod._TG_REGISTRY)
         logger.info(f"telegram_tools registered ({len(agent_mod._TG_REGISTRY)} tools)")
     except Exception as e:
         logger.warning(f"telegram_tools: {e}")
 
     try:
-        from tool_engine import register_tool_engine
+        from tools.tool_engine import register_tool_engine
         register_tool_engine(
             client, agent_mod._TG_REGISTRY,
             ollama_url=OLLAMA_GENERATE_URL, model=MODEL,
@@ -340,7 +340,7 @@ async def run():
     # ── ADD: memory-layer TG handlers (/memory, /memory_recall) ──────────
     if gw_memory_store is not None:
         try:
-            from handlers_memory import (
+            from memory_layer.handlers_memory import (
                 register_memory_handlers, _set_meta_getter,
             )
             _set_meta_getter(lambda key: gw_memory._meta_get(0, key))
@@ -587,7 +587,7 @@ async def run():
     async def gateway_voice_path(event):
         """Handle incoming voice notes: download → transcribe → gateway → optional voice reply."""
         try:
-            from voice_handler import download_voice_note, transcribe_voice, send_voice_reply
+            from utils.voice_handler import download_voice_note, transcribe_voice, send_voice_reply
 
             async with event.client.action(event.chat_id, "record-audio"):
                 path = await download_voice_note(event)

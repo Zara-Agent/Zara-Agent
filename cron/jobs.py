@@ -70,7 +70,7 @@ def bootstrap(memory) -> None:
         ProactiveMessenger, SensoryAutonomyLoop, NightlyJobApplier,
         DreamingLoop, RoutineSchedulerLoop,
     )
-    from german_tutor import GermanTutor
+    from agents.german_tutor import GermanTutor
 
     _proactive_messenger = ProactiveMessenger(memory)
     _sensory_autonomy = SensoryAutonomyLoop(memory)

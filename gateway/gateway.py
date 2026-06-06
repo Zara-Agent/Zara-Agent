@@ -333,7 +333,7 @@ def _builtin_skills() -> list[Skill]:
 
 
     def create_skill_fn(args, *, ctx):
-        from skill_writer import SkillSpec, create_skill
+        from gateway.skill_writer import SkillSpec, create_skill
         skills_dir = ctx.gateway.config.data_dir / "skills"
         spec = SkillSpec(
             name=args["name"],
@@ -356,7 +356,7 @@ def _builtin_skills() -> list[Skill]:
         return msg if ok else f"[error] {msg}"
 
     def remove_skill_fn(args, *, ctx):
-        from skill_writer import remove_skill
+        from gateway.skill_writer import remove_skill
         skills_dir = ctx.gateway.config.data_dir / "skills"
         ok, msg = remove_skill(
             args["name"],
