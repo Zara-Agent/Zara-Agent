@@ -2661,7 +2661,9 @@ async def api_tools(request: web.Request) -> web.Response:
 
 async def api_logs(request: web.Request) -> web.Response:
     try:
-        log_path = Path(DATA_DIR) / "agent.log"
+        log_path = Path(DATA_DIR) / "agent_v2.log"
+        if not log_path.exists():
+            log_path = Path(DATA_DIR) / "agent.log"
         downtime_path = Path(DATA_DIR) / "ollama_downtime.log"
         
         agent_lines = []
