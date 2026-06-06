@@ -1543,32 +1543,32 @@ class AndroidAgent:
 
         # ── run_code ──────────────────────────────────────────────────────────
         elif name == "run_code":
-            from filesystem_agent import tool_run_code
+            from agents.filesystem_agent import tool_run_code
             return await tool_run_code(params, chat_id, telethon_client)
 
         # ── send_file ─────────────────────────────────────────────────────────
         elif name == "send_file":
-            from filesystem_agent import tool_send_file
+            from agents.filesystem_agent import tool_send_file
             return await tool_send_file(params, chat_id, telethon_client)
 
         # ── zip_and_send ──────────────────────────────────────────────────────
         elif name == "zip_and_send":
-            from filesystem_agent import tool_zip_and_send
+            from agents.filesystem_agent import tool_zip_and_send
             return await tool_zip_and_send(params, chat_id, telethon_client)
 
         # ── file_tree ─────────────────────────────────────────────────────────
         elif name == "file_tree":
-            from filesystem_agent import tool_file_tree
+            from agents.filesystem_agent import tool_file_tree
             return await tool_file_tree(params)
 
         # ── find_files ────────────────────────────────────────────────────────
         elif name == "find_files":
-            from filesystem_agent import tool_find_files
+            from agents.filesystem_agent import tool_find_files
             return await tool_find_files(params)
 
         # ── run_subagent ──────────────────────────────────────────────────────
         elif name == "run_subagent":
-            from subagent_base import SubAgentRunner
+            from agents.subagent_base import SubAgentRunner
             agent_name = str(params.get("agent", "")).strip()
             task       = str(params.get("task", "")).strip()
             ctx_raw    = params.get("context", "{}")
@@ -1587,7 +1587,7 @@ class AndroidAgent:
 
         # ── list_subagents ────────────────────────────────────────────────────
         elif name == "list_subagents":
-            from subagent_base import list_agents
+            from agents.subagent_base import list_agents
             agents = list_agents()
             if not agents:
                 return "No sub-agents registered"
@@ -1667,7 +1667,7 @@ register(_agent_instance)
 
         # ── job_search ────────────────────────────────────────────────────────
         elif name == "job_search":
-            from subagent_base import SubAgentRunner
+            from agents.subagent_base import SubAgentRunner
             role     = str(params.get("role", "")).strip()
             location = str(params.get("location", "India")).strip()
             action   = str(params.get("action", "search")).strip()
@@ -1708,7 +1708,7 @@ register(_agent_instance)
 
         # ── check_gmail ───────────────────────────────────────────────────────
         elif name == "check_gmail":
-            from subagent_base import SubAgentRunner
+            from agents.subagent_base import SubAgentRunner
             limit       = int(params.get("limit", 20))
             unread_only = bool(params.get("unread_only", False))
             search      = str(params.get("search", "")).strip()
@@ -1737,7 +1737,7 @@ register(_agent_instance)
 
         # ── send_email ────────────────────────────────────────────────────────
         elif name == "send_email":
-            from gmail_agent import send_email
+            from agents.gmail_agent import send_email
             to_email = str(params.get("to_email", "")).strip()
             subject = str(params.get("subject", "")).strip()
             body = str(params.get("body", "")).strip()

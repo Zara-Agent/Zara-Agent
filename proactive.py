@@ -477,7 +477,7 @@ class NightlyJobApplier:
                 f"Auto-applying to the top **{len(jobs_to_apply)}** jobs now..."
             )
 
-            from subagent_base import SubAgentRunner
+            from agents.subagent_base import SubAgentRunner
             for i, job in enumerate(jobs_to_apply):
                 title = job.get("title", "Developer")
                 source = job.get("source", "Indeed")

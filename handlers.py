@@ -538,7 +538,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/agent ?(.*)"))
     @authorized
     async def agent_cmd(event):
-        import subagent_base
+        import agents.subagent_base as subagent_base
         raw   = event.pattern_match.group(1).strip()
         parts = raw.split(" ", 1)
         if not raw or len(parts) < 2:
@@ -576,7 +576,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/jobs ?(.*)"))
     @authorized
     async def jobs_cmd(event):
-        import subagent_base
+        import agents.subagent_base as subagent_base
         raw = event.pattern_match.group(1).strip()
         if not raw:
             await event.reply(
@@ -658,7 +658,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/gmail ?(.*)"))
     @authorized
     async def gmail_cmd(event):
-        import subagent_base
+        import agents.subagent_base as subagent_base
         raw = event.pattern_match.group(1).strip() or "summarise inbox"
         status_msg = await event.reply("📬 Checking Gmail...")
 
@@ -681,7 +681,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/run (.+)"))
     @authorized
     async def run_cmd(event):
-        from filesystem_agent import run_python_sandbox
+        from agents.filesystem_agent import run_python_sandbox
         code       = event.pattern_match.group(1).strip()
         # Strip markdown code fences if user wrapped the code
         code       = re.sub(r"^```python\s*|^```\s*|```$", "", code, flags=re.MULTILINE).strip()
@@ -872,7 +872,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @authorized
     async def filetree_cmd(event):
         import os
-        from filesystem_agent import file_tree
+        from agents.filesystem_agent import file_tree
         from core.security import is_path_safe
         args  = event.pattern_match.group(1).strip().split()
         path  = os.path.expanduser(args[0]) if args else os.path.expanduser("~")
@@ -1103,7 +1103,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             report.append("💾 **SQLite Memory DB**: ❌ DB file missing")
 
         # 6. Sub-agents check
-        import subagent_base as subagent_mod
+        import agents.subagent_base as subagent_mod
         subagent_list = subagent_mod.list_agents()
         sub_names = ", ".join(a["name"] for a in subagent_list)
         report.append(f"🤖 **Sub-agents**: ✅ {len(subagent_list)} loaded ({sub_names})")

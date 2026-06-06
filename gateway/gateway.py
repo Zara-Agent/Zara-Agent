@@ -256,7 +256,7 @@ def _builtin_skills() -> list[Skill]:
         """
         import importlib
         try:
-            agent_mod = importlib.import_module("agent")
+            agent_mod = importlib.import_module("legacy.agent")
         except Exception as e:
             return f"[error] failed to import agent module: {e}"
 

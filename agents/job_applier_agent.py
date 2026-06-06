@@ -383,7 +383,7 @@ class JobApplierAgent(BaseSubAgent):
             
         # 5. Send Email Report via secure Gmail SMTP
         try:
-            from gmail_agent import send_email
+            from agents.gmail_agent import send_email
             from core.config import GMAIL_USER, SUMMARY_TO_EMAIL
             recipient = SUMMARY_TO_EMAIL or profile.get("email") or GMAIL_USER
             if recipient:
