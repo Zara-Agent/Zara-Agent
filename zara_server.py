@@ -2616,7 +2616,7 @@ async def api_stats(request: web.Request) -> web.Response:
 
 async def api_subagents(request: web.Request) -> web.Response:
     try:
-        import subagent_base
+        import agents.subagent_base as subagent_base
         return web.json_response(subagent_base.list_agents())
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
@@ -2629,7 +2629,7 @@ async def api_run_subagent(request: web.Request) -> web.Response:
         task = data.get("task")
         if not agent_name or not task:
             return web.json_response({"error": "missing agent or task"}, status=400)
-        import subagent_base
+        import agents.subagent_base as subagent_base
         from config import ALLOWED_CHAT_IDS
         chat_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else 123456780
         result = await subagent_base.SubAgentRunner.run(agent_name, task, {}, chat_id=chat_id)
@@ -2698,7 +2698,7 @@ async def api_run_sandbox(request: web.Request) -> web.Response:
         code = data.get("code")
         if not code:
             return web.json_response({"error": "missing code"}, status=400)
-        from filesystem_agent import run_python_sandbox
+        from agents.filesystem_agent import run_python_sandbox
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(None, run_python_sandbox, code, 30)
         return web.json_response(result)
