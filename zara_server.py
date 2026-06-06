@@ -2643,7 +2643,8 @@ async def api_run_subagent(request: web.Request) -> web.Response:
 async def api_tools(request: web.Request) -> web.Response:
     try:
         import agent as agent_mod
-        agent_obj = agent_mod.AndroidAgent()        tool_list = []
+        agent_obj = agent_mod.AndroidAgent()
+        tool_list = []
         for t in agent_obj.tools:
             fn_info = t.get("function", {})
             tool_list.append({
