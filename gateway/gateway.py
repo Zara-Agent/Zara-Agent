@@ -278,6 +278,42 @@ def _builtin_skills() -> list[Skill]:
         except Exception as e:
             return f"[error] sticker send failed: {type(e).__name__}: {e}"
 
+    async def run_agent_fn(args, *, ctx):
+        """Run a registered sub-agent and return its output.
+
+        Sub-agents are specialist workers (job_hunter, filesystem,
+        etc.) registered in ``agents.subagent_base``.  If the agent
+        produces files, they are sent to the current chat before the
+        text result is returned.
+        """
+        import importlib
+        agent_name = args.get("agent_name", "").strip()
+        task = args.get("task", "").strip()
+        if not agent_name:
+            return "[error] agent_name is required"
+        if not task:
+            return "[error] task is required"
+        try:
+            sab = importlib.import_module("agents.subagent_base")
+        except Exception as e:
+            return f"[error] failed to import subagent_base: {e}"
+        result = await sab.SubAgentRunner.run(agent_name, task, {}, ctx.chat_id)
+        # Forward any files the sub-agent produced
+        if result.files:
+            try:
+                agent_mod = importlib.import_module("legacy.agent")
+                client = getattr(agent_mod, "telethon_client", None)
+                if client and ctx.chat_id:
+                    for fpath in result.files:
+                        try:
+                            await client.send_file(ctx.chat_id, fpath)
+                        except Exception as fe:
+                            logger.warning(f"run_agent: failed to send file {fpath}: {fe}")
+            except Exception:
+                pass
+        status_prefix = f"[{result.status}] " if result.status != "success" else ""
+        return f"{status_prefix}{result.output}" if result.output else f"{status_prefix}(no output)"
+
     def recall_facts_fn(args, *, ctx):
         """Recall facts the agent has stored about the user.
         Implementation reads from the existing memory store if attached."""
@@ -564,6 +600,10 @@ def _builtin_skills() -> list[Skill]:
         Skill("send_sticker", "Send a Telegram sticker to the current chat. If the sticker cache is empty, returns an error string — does not hallucinate a send. Use this when the user asks for a sticker, a reaction emoji feels too thin, or a playful response calls for one. By default picks from the 'normal' pack; pass category='flirty' to pick from the flirty pack if any are configured.",
               {"properties": {"category": {"type": "string", "default": "normal", "description": "which pack to draw from: 'normal' (default) or 'flirty'"}}, "required": []},
               send_sticker_fn, category="messaging", always_on=True, tags=["telegram", "sticker", "send"]),
+
+        Skill("run_agent", "Run a registered sub-agent (specialist worker) with a task. Available agents can be discovered by the user with /agent. Common agents: job_hunter, filesystem, etc. Use this when the user asks to perform a complex task that has a dedicated agent (e.g. 'find me jobs', 'organize my files').",
+              {"properties": {"agent_name": {"type": "string", "description": "snake_case agent name"}, "task": {"type": "string", "description": "the task description to pass to the agent"}}, "required": ["agent_name", "task"]},
+              run_agent_fn, category="agents", always_on=True, tags=["subagent", "run", "delegate"]),
 
         Skill("eval_skill", "Run a skill in isolation with sample arguments and return its output. Use this to test a skill's behavior before deciding to keep, promote, or roll it back. The skill is invoked synchronously; async skills are awaited. Returns the skill's output as a string (or JSON if it returned a dict/list).",
               {"properties": {

@@ -207,7 +207,13 @@ def _register_tg_registry_as_skills(gw: Gateway):
                 continue
             def make_skill_fn(_fn, _name):
                 async def skill_fn(args, *, ctx):
-                    return await _fn(args or {})
+                    args = dict(args or {})
+                    # Safety: messaging tools must target the current chat.
+                    # Override whatever the LLM hallucinated so files/messages
+                    # never leak to a different conversation.
+                    if _name.startswith("send_") and ctx is not None and ctx.chat_id is not None:
+                        args["target"] = str(ctx.chat_id)
+                    return await _fn(args)
                 skill_fn.__name__ = f"tg_{_name}"
                 return skill_fn
             # Strip the "params: ..." trailer from the description for the model
@@ -215,6 +221,17 @@ def _register_tg_registry_as_skills(gw: Gateway):
             clean_desc = _re.sub(r"\n*\s*params?\s*:.*$", "", desc, flags=_re.DOTALL).strip()
             if not clean_desc:
                 clean_desc = tool_name
+            # Promote critical messaging/file/web tools to always-on so the
+            # LLM can use them in a single turn without search_tools().
+            always_on = tool_name in {
+                "send_message", "send_file", "send_photo", "send_location",
+                "send_poll", "send_album", "send_contact", "send_reaction",
+                "forward_messages", "download_media", "get_messages",
+                "get_dialogs", "search_messages", "mark_as_read",
+                "create_and_send_file", "edit_message", "delete_messages",
+                "get_me", "get_user_info", "resolve_entity",
+                "web_fetch", "web_search", "find_files",
+            }
             skill = Skill(
                 name=tool_name,
                 description=clean_desc,
@@ -222,12 +239,15 @@ def _register_tg_registry_as_skills(gw: Gateway):
                 fn=make_skill_fn(fn, tool_name),
                 required=schema.get("required", []),
                 category="telegram",
-                always_on=False,
+                always_on=always_on,
                 tags=["telegram", "user-account"],
             )
             gw.registry.add(skill)
             count += 1
-            long_tail += 1
+            if always_on:
+                logger.debug(f"promoted {tool_name} to always-on")
+            else:
+                long_tail += 1
         except Exception as e:
             logger.warning(f"could not wrap tg tool {tool_name!r}: {e}")
     logger.info(f"promoted {count} telegram tools to long-tail skills")
