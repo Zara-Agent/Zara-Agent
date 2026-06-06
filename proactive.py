@@ -584,7 +584,7 @@ class SensoryAutonomyLoop:
             logger.warning("🩺 Predictive Telemetry: Zara Dashboard PWA detected OFFLINE! Triggering auto-healing...")
             telemetry_alerts.append("🩺 **Auto-Healing**: Dashboard PWA was offline. Booting server session...")
             import subprocess
-            subprocess.Popen("bash start_server.sh", shell=True)
+            subprocess.Popen("bash scripts/start_server.sh", shell=True)
             await asyncio.sleep(3)
 
         # C. Check Termux Disk Storage Margins (Storage Guardian)
