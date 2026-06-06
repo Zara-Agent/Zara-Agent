@@ -11,8 +11,8 @@ from typing import Dict, List, Optional
 
 import requests
 
-from config import GENE_POOL_PATH, EVOLUTION_MODEL, OLLAMA_GENERATE_URL
-from security import validate_evolved_code
+from core.config import GENE_POOL_PATH, EVOLUTION_MODEL, OLLAMA_GENERATE_URL
+from core.security import validate_evolved_code
 
 logger = logging.getLogger(__name__)
 

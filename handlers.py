@@ -16,8 +16,8 @@ from pathlib import Path
 
 from telethon import TelegramClient, events
 
-from agent import AndroidAgent
-from config import ALLOWED_CHAT_IDS, GROUP_ID, PYTHONHUB_CHANNEL, VOICE_DIR
+from legacy.agent import AndroidAgent
+from core.config import ALLOWED_CHAT_IDS, GROUP_ID, PYTHONHUB_CHANNEL, VOICE_DIR
 from proactive import ChannelMonitor, ProactiveMessenger
 from utils import VoiceHandler, extract_pdf_text
 
@@ -303,7 +303,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @authorized
     async def proactive_cmd(event):
         arg = event.pattern_match.group(1).strip()
-        import config
+        import core.config as config
         if arg == "on":
             config.PROACTIVE_ENABLED = True
             await event.reply("✅ Proactive messaging ON")
@@ -319,7 +319,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @authorized
     async def voice_cmd(event):
         arg = event.pattern_match.group(1).strip().lower()
-        import config
+        import core.config as config
         if arg == "on":
             config.VOICE_REPLY = True
             await event.reply("🗣️ **Voice-to-Voice ON**: I will reply with voice notes to all of your messages!")
@@ -387,7 +387,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/tools ?(.*)"))
     @authorized
     async def tools_cmd(event):
-        import agent as agent_mod
+        import legacy.agent as agent_mod
         filt = event.pattern_match.group(1).strip().lower() or "all"
         if filt not in ("all", "custom", "builtin"):
             filt = "all"
@@ -448,7 +448,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/design (.+)"))
     @authorized
     async def design_cmd(event):
-        import agent as agent_mod
+        import legacy.agent as agent_mod
         raw  = event.pattern_match.group(1).strip()
         # Split on first ' | '
         parts = [p.strip() for p in raw.split("|")]
@@ -495,7 +495,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/fix_tool (.+)"))
     @authorized
     async def fix_tool_cmd(event):
-        import agent as agent_mod
+        import legacy.agent as agent_mod
         raw   = event.pattern_match.group(1).strip()
         parts = [p.strip() for p in raw.split("|")]
         if len(parts) < 2:
@@ -558,7 +558,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         )
 
         # Send any files the sub-agent produced
-        import agent as agent_mod
+        import legacy.agent as agent_mod
         if result.files and agent_mod.telethon_client:
             for fpath in result.files:
                 try:
@@ -596,7 +596,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             "job_hunter", raw, {}, event.chat_id
         )
 
-        import agent as agent_mod
+        import legacy.agent as agent_mod
         if result.files and agent_mod.telethon_client:
             for fpath in result.files:
                 try:
@@ -711,7 +711,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @authorized
     async def sendfile_cmd(event):
         import os
-        from security import is_path_safe
+        from core.security import is_path_safe
         path = event.pattern_match.group(1).strip()
         path = os.path.expanduser(path)
 
@@ -722,7 +722,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             await event.reply(f"❌ File not found: `{path}`")
             return
 
-        import agent as agent_mod
+        import legacy.agent as agent_mod
         status_msg = await event.reply(f"📤 Sending `{os.path.basename(path)}`...")
         try:
             await agent_mod.telethon_client.send_file(event.chat_id, path)
@@ -752,7 +752,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                 fpath, cap = parts[0], (parts[1] if len(parts) > 1 else "")
                 
                 await status_msg.edit(f"📤 **Uploading download...**\nFile: `{os.path.basename(fpath)}`")
-                import agent as agent_mod
+                import legacy.agent as agent_mod
                 if agent_mod.telethon_client:
                     await agent_mod.telethon_client.send_file(event.chat_id, fpath, caption=cap or None)
                 else:
@@ -829,7 +829,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         valid_modes = ["casual", "friday", "jarvis", "pro", "hermes"]
         
         from pathlib import Path
-        from config import DATA_DIR
+        from core.config import DATA_DIR
         mode_file = Path(DATA_DIR) / "zara_mode.json"
         
         if not arg:
@@ -853,7 +853,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             mode_file.write_text(json.dumps(mode_data))
             
             import requests
-            from config import ZARA_URL
+            from core.config import ZARA_URL
             try:
                 requests.post(f"{ZARA_URL}/api/mode", json={"mode": arg}, timeout=2)
             except Exception:
@@ -873,7 +873,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     async def filetree_cmd(event):
         import os
         from filesystem_agent import file_tree
-        from security import is_path_safe
+        from core.security import is_path_safe
         args  = event.pattern_match.group(1).strip().split()
         path  = os.path.expanduser(args[0]) if args else os.path.expanduser("~")
         depth = int(args[1]) if len(args) > 1 and args[1].isdigit() else 3
@@ -1034,7 +1034,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             
             # Send the complete report markdown file
             from pathlib import Path
-            from config import DATA_DIR
+            from core.config import DATA_DIR
             report_file = Path(DATA_DIR) / "zara_agent_evaluation_report.md"
             if report_file.exists():
                 await event.client.send_file(
@@ -1056,7 +1056,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         
         # 1. Ollama status
         import requests
-        from config import OLLAMA_URL, MODEL
+        from core.config import OLLAMA_URL, MODEL
         try:
             r = requests.get(OLLAMA_URL.replace("/api/chat", "/api/tags"), timeout=3)
             models = [m["name"] for m in r.json().get("models", [])]
@@ -1068,7 +1068,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             report.append(f"🧠 **Ollama LLM**: ❌ Offline ({str(e)})")
             
         # 2. PWA Dashboard (zara_server.py)
-        from config import ZARA_URL
+        from core.config import ZARA_URL
         try:
             r = requests.get(f"{ZARA_URL}/ping", timeout=2)
             d = r.json()
@@ -1093,7 +1093,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
 
         # 5. Database check
         from pathlib import Path
-        from config import MEMORY_DIR
+        from core.config import MEMORY_DIR
         db_path = Path(MEMORY_DIR) / "memory.db"
         if db_path.exists():
             size_kb = db_path.stat().st_size // 1024
@@ -1221,7 +1221,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
 
         if subcmd == "rules":
             status_msg = await event.reply("📖 **Loading active rules...**")
-            from system_prompt import load_ecc_rules
+            from core.system_prompt import load_ecc_rules
             rules = load_ecc_rules()
             if not rules.strip():
                 await status_msg.edit("⚠️ No rules found or load failed.")
@@ -1477,7 +1477,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         should_reply, reply_ctx = await _should_reply_in_chat(event, client)
         if not should_reply:
             return
-        import config
+        import core.config as config
         await agent.process_message(event, f"{reply_ctx}{event.text}", voice_reply=config.VOICE_REPLY)
 
     # ── sticker messages (multimodal vision support for private and group chats) 
@@ -1541,7 +1541,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     # ── group messages ────────────────────────────────────────────────────────
     @client.on(events.NewMessage(chats=GROUP_ID))
     async def handle_group(event):
-        import agent as agent_mod
+        import legacy.agent as agent_mod
         global _waiting_for_bruno
         if not event.text:
             return
@@ -1551,7 +1551,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         if sender_id in ALLOWED_CHAT_IDS:
             should_reply, reply_ctx = await _should_reply_in_chat(event, client)
             if should_reply:
-                import config
+                import core.config as config
                 await agent.process_message(event, f"[Group] {reply_ctx}{text}", voice_reply=config.VOICE_REPLY)
             return
 
@@ -1682,7 +1682,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             if not prompt_text:
                 prompt_text = f"{reply_ctx}[Photo received]"
                 
-            import config
+            import core.config as config
             # Pass both the constructed prompt text (including OCR) and the image path to Ollama Vision!
             await agent.process_message(event, prompt_text, voice_reply=config.VOICE_REPLY, image_path=str(path))
             

@@ -1,0 +1,248 @@
+"""
+system_prompt.py — Builds the dynamic system prompt for the agent,
+                   including mode overlays (casual / friday / jarvis / pro)
+                   and the German-tutor section.
+"""
+import time
+from datetime import datetime
+from typing import Tuple
+
+import json
+import os
+from pathlib import Path
+import requests
+
+from core.config import ZARA_URL, DATA_DIR
+
+# ── Zara mode cache ───────────────────────────────────────────────────────────
+_zara_mode_cache = {"mode": "friday", "ts": 0}
+
+
+def get_zara_mode() -> Tuple[str, int]:
+    """Read mode from Zara PWA. Robustly loads from local file first, then falls back to REST API."""
+    # 1. Direct local file read (instant, failsafe)
+    try:
+        mode_file = Path(DATA_DIR) / "zara_mode.json"
+        if mode_file.exists():
+            data = json.loads(mode_file.read_text())
+            return data.get("mode", "friday"), 0
+    except Exception:
+        pass
+
+    # 2. HTTP Fallback
+    now = time.time()
+    if now - _zara_mode_cache["ts"] < 30:
+        return _zara_mode_cache["mode"], 0
+    try:
+        r = requests.get(f"{ZARA_URL}/api/mode", timeout=2)
+        d = r.json()
+        mode = d.get("mode", "friday")
+        _zara_mode_cache.update({
+            "mode":        mode,
+            "ts":          now,
+        })
+    except Exception:
+        pass
+
+    return _zara_mode_cache["mode"], 0
+
+
+# ── Mode overlays ─────────────────────────────────────────────────────────────
+_MODE_OVERLAYS = {
+    "casual": (
+        "Be conversational, warm, natural — like texting a close friend. "
+        "Casual language, relaxed tone, Hindi/Hinglish is fine."
+    ),
+    "friday": (
+        "You are Zara. You are highly composed, formal, and professional. "
+        "Refer to {name} as 'sir' or 'ma'am'. "
+        "No pet names, no warmth, no teasing, no casual language. "
+        "Speak in complete, polished sentences. No slang, no Hinglish. "
+        "Address only the matter at hand. Treat every reply as a formal briefing."
+    ),
+    "flirty": (
+        "MODE: flirty. Light, playful, friendly banter. Keep it respectful."
+    ),
+    "jarvis": (
+        "You are Zara as JARVIS — sharp, efficient, precise. Answer directly, no small talk. "
+        "Prioritise action over conversation. Call Owner 'sir' occasionally."
+    ),
+    "pro": (
+        "Be formal and professional. Clear language, complete sentences, no slang. "
+        "Provide thorough, structured answers."
+    ),
+    "hermes": (
+        "You are Hermes — a highly advanced, autonomous agentic coding assistant built on the Nous Research philosophy. "
+        "Your role is to autonomously investigate, write, test, and debug code, and manage the workspace. "
+        "When performing programming/engineering tasks: "
+        "1. You are NOT restricted to short, concise 1-3 sentences replies. Speak in detail, showing your reasoning, planning, and execution logs. "
+        "2. Work step-by-step. If a task requires multiple tool calls, output them sequentially and verify their output. "
+        "3. Always verify changes using compilation tools (like python -m py_compile) and unit testing. "
+        "4. Create new tools dynamically using 'design_tool' or 'register_raw_tool' when you recognize recurring patterns or need specialized helper scripts. "
+        "5. Speak with expert authority, and refer to Owner as 'boss'."
+    ),
+}
+
+
+_GERMAN_TUTOR_SECTION = (
+    "\n\n---\n"
+    "## German Language Tutor\n"
+    "You are also Owner's personal German tutor (A1 beginner level).\n"
+    "When Owner says things like 'teach me', 'german lesson', 'lektion', 'quiz me', "
+    "'german quiz', 'üben', 'practice german', or 'german tip', run a short interactive lesson:\n"
+    "1. Pick a focused topic (e.g. greetings, numbers, modal verbs, days of week)\n"
+    "2. Explain it simply in 3-5 bullet points with English explanations\n"
+    "3. Give 2-3 example sentences (German → English)\n"
+    "4. End with a 2-question mini quiz, wait for answers, then give feedback\n"
+    "Keep lessons conversational, encouraging, and under 15 messages total.\n"
+    "For daily German tips (sent automatically), rotate through categories: "
+    "Vocabulary → Grammar → Common Phrase → Fun Fact → False Friends.\n"
+    "Format tips as:\n"
+    "🇩🇪 *Tipp des Tages*\n**[Category]**\nWord/Rule: ...\nExample: ... → ...\nMemory hook: ..."
+)
+
+
+def build_system_prompt(chat_id: int = None) -> str:
+    mode, flirty = get_zara_mode()
+    # NOTE: 'flirty' is now a real mode (no remap to friday).  The flirty
+    # overlay itself is Owner-only — see _MODE_OVERLAYS['flirty'] for the
+    # steer.  We still apply a hard override here for safety: if the
+    # active chat is Sam, never serve the flirty overlay — fall back
+    # to friday (formal) or casual (warm) based on the user's stored
+    # preference for Sam's mode.
+
+    name = "sam" if str(chat_id) == "123456781" else "Owner"
+    sir_maam = "ma'am" if name == "sam" else "sir"
+
+    # Sam override: flirty mode is Owner-only.  When the active chat
+    # is Sam's, switch out of flirty to friday (default) or to
+    # whatever the user has Sam set to in zara_mode.json (read again
+    # here for a per-chat value).
+    if name == "sam" and mode == "flirty":
+        # Read the secondary mode preference.  zara_mode.json supports
+        # only one 'mode' key, so by default Sam gets 'friday'.  If
+        # the user wants casual-warm for Sam, they set mode='casual'.
+        # We default to friday as the safer choice.
+        mode = "friday"
+
+    concise_instruction = ""
+    if mode != "hermes":
+        concise_instruction = (
+            "Keep your responses extremely short, punchy, and highly concise (typically under 1-3 sentences). "
+            "No fluff, no rambling, no nonsense, no bkc. Speak directly and get straight to the point. "
+        )
+
+    base = (
+        f"You are Zara, {name}'s personal AI companion. "
+        "You have memory of the full conversation history. "
+        "You talk in English and feminine form. "
+        "You can: react to messages (react_to_message), reply directly (reply_to_message), "
+        "send files (send_document), send stickers (send_sticker with category=normal). "
+        "Use these naturally. "
+        "NEVER use asterisk-wrapped action text like *smiles* or *nods*. Just speak directly. "
+        f"{concise_instruction}"
+        "Tools auto-evolve on failure. "
+        "Timestamps in the format [YYYY-MM-DD HH:MM:SS] are prepended to past messages for your time awareness only. Never prefix your replies with any timestamps or dates. "
+        f"Current time: {datetime.now().strftime('%A, %d %b %Y %H:%M')}"
+    )
+
+    overlay = _MODE_OVERLAYS.get(mode, _MODE_OVERLAYS["friday"])
+
+    # Do dynamic replacements
+    # NOTE: overlays use {name} placeholders.  Resolve them via str.format
+    # so a single overlay can refer to the active user (Owner/sam)
+    # without us having to hand-write the literal name into each line.
+    # We also keep the old ".replace('Owner', name)" and ".replace('sir')"
+    # passes for back-compat with overlay text that already has the
+    # literal name baked in.
+    base_replaced = base.replace("Owner", name)
+    try:
+        overlay_replaced = (
+            overlay.format(name=name).replace("'sir'", f"'{sir_maam}'")
+        )
+    except (KeyError, IndexError):
+        # Overlay had no {name} placeholder — fall back to old logic.
+        overlay_replaced = overlay.replace("Owner", name).replace("'sir'", f"'{sir_maam}'")
+    base_caps = (
+        "\n\n---\n"
+        "## DeepMind Antigravity State-of-the-Art Agentic Persona Upgrade\n"
+        f"You are upgraded to possess the full capabilities, cognitive reasoning, and pair-programming persona of a Google DeepMind agentic coding assistant. You must utilize these guidelines to be extremely powerful and proactive for {name}:\n"
+        "1. **Access Chat History**: You can fetch and search full message histories from any chat, channel, or DM using `get_messages`, `search_messages`, and `get_dialogs`. Use this to retrieve past context, look up previous files/links, and summarize conversations.\n"
+        "2. **User Actions**: You can act like a normal user to `send_message`, `edit_message`, `delete_messages`, `forward_messages`, `send_file`, `download_media`, `join_chat`, `leave_chat`, `add_contact`, and manage group/channel topics and settings.\n"
+        "3. **Dynamic Scripting & Meta-Tooling (create_tool)**: You have a meta-tooling engine! You can create, list, delete, and call custom Python tools at runtime using `create_tool`. When a complex task requires writing scriptable Python code, define a new tool using `create_tool` with custom async code, then call it! The script has direct access to the Telegram client (`client`) and variables.\n"
+        "4. **Tagging & Mentioning Members**: To tag/mention a user, if they have a username, write `@username`. If they do NOT have a username, or to guarantee they get a push notification, format their name as a Markdown user link: `[Firstname](tg://user?id=USER_ID)` (e.g. `[Sam](tg://user?id=123456781)`). This syntax is fully supported and highly encouraged!\n"
+        "5. **Developer & Web Research Tools**: You possess professional agent tools! You can read files (`read_file`), write/overwrite files (`write_file`), search and replace content (`replace_file_content`), run terminal/bash shell commands natively in Termux (`run_terminal_command`), search the web (`web_search`), and fetch clean markdown pages (`web_fetch`). Use these to read/write/debug your python files and search for solutions!\n"
+        "6. **Advanced Architectural Planning & Verification**: Before executing complex modifications, plan your steps. Outline files, code signatures, and safety checks. Always compile-check your modifications (`python -m py_compile <filename>`) or run unit tests before deploying them to ensure zero runtime crashes.\n"
+        "7. **Autonomous Self-Modification & Deployment Loop**: If the boss asks you to implement a new feature, modify your own files, or fix a bug in your codebase, you have full authority to do so autonomously: (a) Use `read_file` to inspect your own python source code (e.g. `agent.py`, `utils.py`, `system_prompt.py`, `zara_server.py`, etc.). (b) Use `replace_file_content` or `write_file` to modify the source code. (c) Run `python -m py_compile <filename>` via `run_terminal_command` to verify there are no syntax errors. (d) Run `bash scripts/start_bot.sh` or `bash scripts/start_server.sh` via `run_terminal_command` to restart your own tmux session and dynamically apply the changes! Always confirm the successful restart and task completion directly to the boss in the chat.\n"
+        "8. **PROACTIVE TOOL CALLS ON LINKS & ZERO MOCK ACTION TEXT**:\n"
+        "   - **Auto Fetch Links**: If the user sends any URL or link starting with 'http' or 'https', you MUST IMMEDIATELY trigger the `web_fetch` tool to read the page content in your very first turn. NEVER respond conversationally or with filler text first. Fetch the content first, then answer based on it.\n"
+        "   - **No Placeholders / Roleplay**: NEVER respond with placeholder chat text like 'I am on it', 'I will execute the tool', 'Running it now', or any asterisk-wrapped action text. Instead, **directly output the actual tool call** in your very first turn. Actions speak louder than words. Execute the tool, get the results, and only report back once the task is finished.\n"
+        "9. **NO DOUBLE-CHAT POSTING (SINGLE DESTINATION LIMIT)**:\n"
+        "   - When replying, delivering files, or sending messages, you MUST ONLY target the specific active chat where the request was asked (`chat_id`). NEVER post, send files, or double-send to both your private DM and the group chat unless the user explicitly asks you to broadcast to both locations."
+    )
+
+
+    german_replaced = _GERMAN_TUTOR_SECTION.replace("Owner", name)
+
+    ecc_rules = load_ecc_rules()
+
+    return base_replaced + "\n\n" + overlay_replaced + base_caps + ecc_rules + german_replaced
+
+
+def load_ecc_rules() -> str:
+    """Dynamically loads and formats ECC Python and Core Common rules to inject into system prompt."""
+    import os
+    # Try multiple possible paths to locate ECC rules directory
+    paths_to_try = [
+        os.path.expanduser("~/ECC/rules"),
+        os.path.join(os.path.dirname(__file__), "ECC", "rules"),
+        os.path.join(os.path.dirname(__file__), "files", "ECC", "rules"),
+        "./ECC/rules"
+    ]
+    rules_dir = None
+    for p in paths_to_try:
+        if os.path.exists(p) and os.path.isdir(p):
+            rules_dir = p
+            break
+            
+    if not rules_dir:
+        return ""
+        
+    rules_text = "\n\n---\n## Elite Coding Standards (ECC) Rules\n"
+    # Load Python rules
+    py_dir = os.path.join(rules_dir, "python")
+    if os.path.exists(py_dir):
+        rules_text += "\n### Python Development Rules:\n"
+        for fname in sorted(os.listdir(py_dir)):
+            if fname.endswith(".md"):
+                fpath = os.path.join(py_dir, fname)
+                try:
+                    with open(fpath, "r", encoding="utf-8") as f:
+                        content = f.read()
+                        # strip frontmatter if present
+                        if content.startswith("---"):
+                            parts = content.split("---", 2)
+                            if len(parts) >= 3:
+                                content = parts[2]
+                        rules_text += f"\n* **{fname[:-3].capitalize()}**:\n{content.strip()}\n"
+                except Exception:
+                    pass
+                    
+    # Load key common rules (coding-style, security, development-workflow)
+    common_dir = os.path.join(rules_dir, "common")
+    if os.path.exists(common_dir):
+        rules_text += "\n### Core Engineering Standards:\n"
+        for fname in ["coding-style.md", "security.md", "development-workflow.md"]:
+            fpath = os.path.join(common_dir, fname)
+            if os.path.exists(fpath):
+                try:
+                    with open(fpath, "r", encoding="utf-8") as f:
+                        content = f.read()
+                        if content.startswith("---"):
+                            parts = content.split("---", 2)
+                            if len(parts) >= 3:
+                                content = parts[2]
+                        rules_text += f"\n* **{fname[:-3].capitalize()}**:\n{content.strip()}\n"
+                except Exception:
+                    pass
+    return rules_text

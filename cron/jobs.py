@@ -144,7 +144,7 @@ def default_jobs() -> list[Job]:
     match the original loop behaviors (see module docstring)."""
     # We import GERMAN_TIP_HOUR lazily to avoid a hard import path;
     # it's the only one that varies per-deployment.
-    from config import GERMAN_TIP_HOUR
+    from core.config import GERMAN_TIP_HOUR
     daily_at_tip = f"0 {int(GERMAN_TIP_HOUR)} * * *"
     return [
         Job(

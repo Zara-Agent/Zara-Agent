@@ -34,7 +34,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from config import DATA_DIR, GMAIL_PASSWORD, GMAIL_USER, MODEL, OLLAMA_URL
+from core.config import DATA_DIR, GMAIL_PASSWORD, GMAIL_USER, MODEL, OLLAMA_URL
 from agents.subagent_base import BaseSubAgent, SubAgentResult, register
 
 logger = logging.getLogger(__name__)

@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from config import (
+from core.config import (
     OLLAMA_URL, WEB_FETCH_MAX_BYTES, WEB_FETCH_MAX_CHARS,
     WEB_CACHE_TTL, WEB_PREAPPROVED, WEB_SUMMARIZE_MODEL, MODEL,
 )
@@ -274,7 +274,7 @@ def perplexity_search(query: str, num_sources: int = 3) -> str:
     
     context_str = "\n---\n".join(context_parts)
     
-    from config import MODEL, OLLAMA_URL
+    from core.config import MODEL, OLLAMA_URL
     
     system_prompt = (
         "You are Zara's deep Perplexity-style search synthesis system.\n"

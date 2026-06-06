@@ -11,9 +11,9 @@ from typing import Dict, List
 
 import requests
 
-from agent import AndroidAgent
-from config import DATA_DIR, MODEL, OLLAMA_URL
-from system_prompt import build_system_prompt
+from legacy.agent import AndroidAgent
+from core.config import DATA_DIR, MODEL, OLLAMA_URL
+from core.system_prompt import build_system_prompt
 
 # Define the standard evaluation test suite
 TEST_SUITE = [

@@ -36,7 +36,7 @@ from telethon.sessions import StringSession
 
 # ── Preserve every import side effect the old main.py had ────────────────────
 # Sub-agents register themselves on import
-import agent as agent_mod
+import legacy.agent as agent_mod
 import agents.german_tutor as german_tutor_mod
 import proactive as proactive_mod
 import agents.subagent_base as subagent_mod
@@ -46,17 +46,17 @@ import agents.job_applier_agent as job_applier_agent
 import agents.gmail_agent as gmail_agent
 import agents.researcher_agent as researcher_agent
 
-from config import (
+from core.config import (
     ALLOWED_CHAT_IDS, DATA_DIR, GENE_POOL_PATH, GERMAN_TIP_HOUR,
     LOCK_FILE, MODEL, OLLAMA_GENERATE_URL, OLLAMA_URL,
     PROACTIVE_ENABLED, PROACTIVE_MAX_HOURS, PROACTIVE_MIN_HOURS,
     TELETHON_API_HASH, TELETHON_API_ID, TELETHON_SESSION,
 )
 from handlers import register_handlers
-from memory import ConversationMemory
+from legacy.memory import ConversationMemory
 from proactive import ChannelMonitor, ProactiveMessenger
 from agents.german_tutor import GermanTutor
-from security import SingleInstance
+from core.security import SingleInstance
 from utils.stickers import StickerCache
 from webhook import start_webhook
 
@@ -68,9 +68,9 @@ _os.environ["ZARA_GATEWAY_PRIMARY"] = "1"
 from gateway import (
     Gateway, GatewayConfig, ollama_llm, Skill, SkillRegistry,
 )
-from memory import ConversationMemory as _Memory
+from legacy.memory import ConversationMemory as _Memory
 from tools.parse_tg_tool_schema import extract_schema_from_description
-from system_prompt import build_system_prompt as _build_v1_persona
+from core.system_prompt import build_system_prompt as _build_v1_persona
 
 logger = logging.getLogger(__name__)
 

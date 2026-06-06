@@ -33,7 +33,7 @@ from memory_layer.store import Store
 
 def _build_agent_with_store() -> tuple:
     """Build an AndroidAgent with a real Store.  Returns (agent, store)."""
-    from agent import AndroidAgent
+    from legacy.agent import AndroidAgent
     s = Store(base_dir=Path(tempfile.mkdtemp(prefix="v1w_")))
     a = AndroidAgent(memory_store=s)
     return a, s
@@ -100,7 +100,7 @@ def test_v1_pii_blocks_write():
 
 
 def test_v1_no_store_is_noop():
-    from agent import AndroidAgent
+    from legacy.agent import AndroidAgent
     a = AndroidAgent()  # default memory_store=None
     # must not raise
     a._enqueue_memory_write(1, "user", "hello", ts_iso="2026-06-04T10:00:00")

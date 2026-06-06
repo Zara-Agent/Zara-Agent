@@ -14,7 +14,7 @@ from datetime import datetime
 import requests
 from aiohttp import web
 
-from config import (
+from core.config import (
     ALLOWED_CHAT_IDS, GROUP_ID, OLLAMA_URL, MODEL,
     UBUNTU_IP_FILE, WEBHOOK_PORT, WEBHOOK_SECRET, ZARA_URL,
 )
@@ -136,7 +136,7 @@ def _make_router() -> web.RouteTableDef:
         lon = data.get("lon")
         if lat and lon:
             try:
-                from config import DATA_DIR
+                from core.config import DATA_DIR
                 from pathlib import Path
                 import json
                 loc_file = Path(DATA_DIR) / "last_known_location.json"
@@ -192,7 +192,7 @@ def _make_router() -> web.RouteTableDef:
         # Check if we have a cached morning reflection from tonight's Dreaming consolidation
         cached_reflection = ""
         try:
-            from memory import ConversationMemory
+            from legacy.memory import ConversationMemory
             mem = ConversationMemory()
             cached_reflection = mem._meta_get(owner_id, "morning_reflection", "")
             if cached_reflection:
@@ -244,7 +244,7 @@ def _make_router() -> web.RouteTableDef:
         
         # Save sleep trigger timestamp for Dreaming Loop
         try:
-            from memory import ConversationMemory
+            from legacy.memory import ConversationMemory
             mem = ConversationMemory()
             mem._meta_set(owner_id, "last_sleep_trigger", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
             mem._meta_set(owner_id, "dream_done", "0")

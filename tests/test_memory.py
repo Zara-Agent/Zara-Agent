@@ -32,7 +32,7 @@ os.environ["OLLAMA_URL"] = "http://localhost:0"
 os.environ["MODEL"] = "test-model"
 # memory.py tries to import from config; create a stub if real one fails
 try:
-    from config import DATA_DIR, MEMORY_DIR  # noqa: F401
+    from core.config import DATA_DIR, MEMORY_DIR  # noqa: F401
 except Exception:
     import types
     cfg = types.ModuleType("config")
@@ -42,7 +42,7 @@ except Exception:
     cfg.MODEL = "test-model"
     sys.modules["config"] = cfg
 
-from memory import ConversationMemory
+from legacy.memory import ConversationMemory
 
 
 def _fresh_memory() -> ConversationMemory:

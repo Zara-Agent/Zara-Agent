@@ -15,12 +15,12 @@ from pathlib import Path
 os.environ["AGENT_DATA_DIR"] = os.path.expanduser("~/.agent_data")
 
 try:
-    import config
-    from agent import AndroidAgent
+    import core.config as config
+    from legacy.agent import AndroidAgent
 except ImportError:
     sys.path.append(os.getcwd())
-    import config
-    from agent import AndroidAgent
+    import core.config as config
+    from legacy.agent import AndroidAgent
 
 # Parameter mapping for every tool
 MOCK_PARAMS = {

@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from security import validate_evolved_code
+from core.security import validate_evolved_code
 
 
 logger = logging.getLogger(__name__)

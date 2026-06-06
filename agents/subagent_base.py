@@ -31,7 +31,7 @@ class BaseSubAgent:
         """
         Queries the central LLM (Ollama or Gemini Free) using configuration variables.
         """
-        from config import OLLAMA_URL, MODEL
+        from core.config import OLLAMA_URL, MODEL
         
         # Prepare messages
         if isinstance(prompt_or_messages, str):

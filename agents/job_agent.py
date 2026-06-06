@@ -26,7 +26,7 @@ from typing import Dict, List, Optional
 
 import requests
 
-from config import DATA_DIR, MODEL, OLLAMA_URL
+from core.config import DATA_DIR, MODEL, OLLAMA_URL
 from agents.subagent_base import BaseSubAgent, SubAgentResult, register
 from utils.web_utils import web_fetch, web_search
 

@@ -6,7 +6,7 @@ import logging
 import random
 from typing import List, Optional
 
-from config import STICKER_PACK_NORMAL
+from core.config import STICKER_PACK_NORMAL
 
 logger = logging.getLogger(__name__)
 

@@ -21,10 +21,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-# We import config to get TELETHON_SESSION etc.  config reads from ~/.agent_env.
+# We import core.config as config to get TELETHON_SESSION etc.  config reads from ~/.agent_env.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import config
+import core.config as config
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 

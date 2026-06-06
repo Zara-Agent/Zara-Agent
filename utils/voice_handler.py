@@ -23,7 +23,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-from config import VOICE_DIR, VOSK_MODEL_PATH, VOICE_REPLY
+from core.config import VOICE_DIR, VOSK_MODEL_PATH, VOICE_REPLY
 
 
 logger = logging.getLogger(__name__)

@@ -21,7 +21,7 @@ from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Dict
 
-from config import (
+from core.config import (
     GMAIL_USER, GMAIL_PASSWORD, SUMMARY_TO_EMAIL,
     TELEGRAM_TOKEN, VOICE_DIR, VOSK_MODEL_PATH,
 )
@@ -239,7 +239,7 @@ class VoiceHandler:
         mode = "friday"
         try:
             import json
-            from config import DATA_DIR
+            from core.config import DATA_DIR
             from pathlib import Path
             mode_file = Path(DATA_DIR) / "zara_mode.json"
             if mode_file.exists():
@@ -250,7 +250,7 @@ class VoiceHandler:
         # Try to load the user-configured voice
         try:
             import json
-            from config import DATA_DIR
+            from core.config import DATA_DIR
             from pathlib import Path
             voice_state_file = Path(DATA_DIR) / "zara_voice.json"
             if voice_state_file.exists():
@@ -435,7 +435,7 @@ def log_ollama_downtime(event_type: str, details: str):
     only when the Ollama LLM service goes down.
     """
     try:
-        from config import DATA_DIR
+        from core.config import DATA_DIR
         log_dir = Path(DATA_DIR)
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "ollama_downtime.log"
@@ -449,7 +449,7 @@ def log_ollama_downtime(event_type: str, details: str):
 
 # Ensure the recovery downtime log file always exists on import
 try:
-    from config import DATA_DIR
+    from core.config import DATA_DIR
     _log_dir = Path(DATA_DIR)
     _log_dir.mkdir(parents=True, exist_ok=True)
     _log_path = _log_dir / "ollama_downtime.log"

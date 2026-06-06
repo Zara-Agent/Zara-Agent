@@ -27,7 +27,7 @@ from typing import Any, Optional
 
 from telethon import TelegramClient, events
 
-from config import ALLOWED_CHAT_IDS
+from core.config import ALLOWED_CHAT_IDS
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +134,7 @@ def _render_recall(memory_store: Any, query: str) -> str:
         return "[memory_recall]\nusage: /memory_recall <query>"
     # we need an ollama_url; default to the one in env.  We import
     # lazily to keep this module import-cheap.
-    from config import OLLAMA_URL
+    from core.config import OLLAMA_URL
     from memory_layer.recall import recall_for_turn
     rr = recall_for_turn(
         memory_store, query,

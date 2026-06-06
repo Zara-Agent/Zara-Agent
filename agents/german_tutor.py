@@ -11,7 +11,7 @@ from typing import Optional
 
 import requests
 
-from config import ALLOWED_CHAT_IDS, DATA_DIR, GERMAN_TIP_HOUR, OLLAMA_URL, MODEL
+from core.config import ALLOWED_CHAT_IDS, DATA_DIR, GERMAN_TIP_HOUR, OLLAMA_URL, MODEL
 
 logger = logging.getLogger(__name__)
 

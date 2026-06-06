@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from config import DATA_DIR
+from core.config import DATA_DIR
 from agents.subagent_base import BaseSubAgent, SubAgentResult, register
 from utils.web_utils import web_fetch, web_search
 

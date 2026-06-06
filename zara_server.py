@@ -487,7 +487,7 @@ def _get_stats() -> Dict:
 
     # Ollama LLM Service check
     try:
-        from config import OLLAMA_URL
+        from core.config import OLLAMA_URL
         # Quick health ping
         base_url = OLLAMA_URL.replace("/api/chat", "")
         r = requests.get(base_url, timeout=1.5)
@@ -511,7 +511,7 @@ def _get_stats() -> Dict:
 
     stats["mode"] = _mode_state.get("mode", "friday")
     try:
-        import config
+        import core.config as config
         stats["voice"] = "ON" if config.VOICE_REPLY else "OFF"
     except Exception:
         stats["voice"] = "OFF"
@@ -2630,7 +2630,7 @@ async def api_run_subagent(request: web.Request) -> web.Response:
         if not agent_name or not task:
             return web.json_response({"error": "missing agent or task"}, status=400)
         import agents.subagent_base as subagent_base
-        from config import ALLOWED_CHAT_IDS
+        from core.config import ALLOWED_CHAT_IDS
         chat_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else 123456780
         result = await subagent_base.SubAgentRunner.run(agent_name, task, {}, chat_id=chat_id)
         return web.json_response(result.to_dict())
@@ -2642,7 +2642,7 @@ async def api_run_subagent(request: web.Request) -> web.Response:
 
 async def api_tools(request: web.Request) -> web.Response:
     try:
-        import agent as agent_mod
+        import legacy.agent as agent_mod
         agent_obj = agent_mod.AndroidAgent()
         tool_list = []
         for t in agent_obj.tools:
@@ -2717,10 +2717,10 @@ async def api_chat_send(request: web.Request) -> web.Response:
         if not message:
             return web.json_response({"error": "missing message"}, status=400)
         
-        import agent as agent_mod
+        import legacy.agent as agent_mod
         from memory_layer.store import Store as _MdStore
         agent_obj = agent_mod.AndroidAgent(memory_store=_MdStore())
-        from config import ALLOWED_CHAT_IDS
+        from core.config import ALLOWED_CHAT_IDS
         chat_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else 123456780
         reply = await agent_obj.process_text_only(chat_id, message)
         import re
@@ -2734,10 +2734,10 @@ async def api_chat_send(request: web.Request) -> web.Response:
 async def api_chat_history(request: web.Request) -> web.Response:
     try:
         import re
-        import agent as agent_mod
+        import legacy.agent as agent_mod
         from memory_layer.store import Store as _MdStore
         agent_obj = agent_mod.AndroidAgent(memory_store=_MdStore())
-        from config import ALLOWED_CHAT_IDS
+        from core.config import ALLOWED_CHAT_IDS
         chat_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else 123456780
         history = agent_obj.memory.get(chat_id, limit=30)
         cleaned_history = []

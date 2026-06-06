@@ -12,7 +12,7 @@ from typing import Dict, Optional
 
 import requests
 
-from config import (
+from core.config import (
     ALLOWED_CHAT_IDS, OLLAMA_URL, MODEL,
     PROACTIVE_ENABLED, PROACTIVE_MIN_HOURS, PROACTIVE_MAX_HOURS,
     PYTHONHUB_CHANNEL,
@@ -156,7 +156,7 @@ class ProactiveMessenger:
         ping only for chats that fired (so a chat that hasn't pinged
         yet keeps its existing schedule).
         """
-        import config
+        import core.config as config
         if not config.PROACTIVE_ENABLED or self._is_quiet_hours():
             return
         now = time.time()
@@ -178,7 +178,7 @@ class ProactiveMessenger:
             from memory_layer.store import Store
             from memory_layer.bootstrap import BootstrapStore
             from memory_layer.consolidation import consolidate
-            from config import OLLAMA_URL
+            from core.config import OLLAMA_URL
 
             store = Store()
             bootstrap = BootstrapStore()
@@ -555,7 +555,7 @@ class SensoryAutonomyLoop:
         telemetry_alerts = []
 
         # A. Check Ollama Server
-        from config import OLLAMA_URL
+        from core.config import OLLAMA_URL
         ollama_up = False
         try:
             r = requests.get(OLLAMA_URL.replace("/api/chat", "/api/tags"), timeout=5)
@@ -652,7 +652,7 @@ class SensoryAutonomyLoop:
             logger.info(f"🌀 sensory: skipping LLM self-assign (battery {battery_pct}% — operator knows)")
             return
         try:
-            from memory import ConversationMemory  # noqa: F401
+            from legacy.memory import ConversationMemory  # noqa: F401
             quiet_until = self.memory._meta_get(owner_id, "battery_quiet_until", "0")
             if quiet_until and quiet_until != "0":
                 from datetime import datetime as _dt
@@ -719,7 +719,7 @@ class SensoryAutonomyLoop:
 
                         exec_out = "No command executed."
                         if cmd:
-                            from security import sanitize_command
+                            from core.security import sanitize_command
                             if sanitize_command(cmd):
                                 exec_result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
                                 exec_out = exec_result.stdout + "\n" + exec_result.stderr
@@ -961,7 +961,7 @@ class RoutineSchedulerLoop:
                     if telethon_client:
                         try:
                             if message.startswith("/"):
-                                import agent as agent_mod
+                                import legacy.agent as agent_mod
                                 agent_instance = agent_mod.AndroidAgent()
 
                                 class MockEvent:

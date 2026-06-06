@@ -155,7 +155,7 @@ async def _write_daily_summary() -> Optional[str]:
             for e in entries
         )
         # try the same chat URL as the rest of the system
-        from config import OLLAMA_URL
+        from core.config import OLLAMA_URL
         # OLLAMA_URL might be /api/chat or base; use the base
         url = OLLAMA_URL.rstrip("/").removesuffix("/api/chat") + "/api/generate"
         payload = {
@@ -254,7 +254,7 @@ async def _maybe_nudge_on_failure(now: float, reason: str) -> None:
             return
         if last_nudge_ts and (now - last_nudge_ts) < NUDGE_DEBOUNCE_HOURS * 3600:
             return
-        from config import ALLOWED_CHAT_IDS
+        from core.config import ALLOWED_CHAT_IDS
         if not ALLOWED_CHAT_IDS:
             return
         sent = await _send_telegram(

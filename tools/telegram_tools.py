@@ -1333,7 +1333,7 @@ async def tool_read_file(client: TelegramClient, params: Dict) -> str:
     if not path:
         return "❌ No path provided"
     path = os.path.expanduser(path)
-    from security import is_path_safe
+    from core.security import is_path_safe
     if not is_path_safe(path):
         return "❌ Path not in allowed directories"
     if not os.path.exists(path):
@@ -1364,7 +1364,7 @@ async def tool_write_file(client: TelegramClient, params: Dict) -> str:
     if not path:
         return "❌ No path provided"
     path = os.path.expanduser(path)
-    from security import is_path_safe
+    from core.security import is_path_safe
     if not is_path_safe(path):
         return "❌ Path not in allowed directories"
     try:
@@ -1386,7 +1386,7 @@ async def tool_replace_file_content(client: TelegramClient, params: Dict) -> str
     if not path:
         return "❌ No path provided"
     path = os.path.expanduser(path)
-    from security import is_path_safe
+    from core.security import is_path_safe
     if not is_path_safe(path):
         return "❌ Path not in allowed directories"
     if not os.path.exists(path):
@@ -1412,7 +1412,7 @@ async def tool_run_terminal_command(client: TelegramClient, params: Dict) -> str
     timeout = int(params.get("timeout", 30))
     if not command:
         return "❌ No command provided"
-    from security import sanitize_command
+    from core.security import sanitize_command
     if not sanitize_command(command):
         return "❌ Command rejected by security checks"
     try:
@@ -1427,7 +1427,7 @@ async def tool_run_terminal_command(client: TelegramClient, params: Dict) -> str
             stderr_str = stderr.decode("utf-8", errors="replace")
             exit_code = proc.returncode
             
-            from config import MAX_OUTPUT_LENGTH
+            from core.config import MAX_OUTPUT_LENGTH
             output = stdout_str or ""
             if stderr_str:
                 output += f"\n[stderr]\n{stderr_str}"
@@ -1485,7 +1485,7 @@ async def tool_list_directory(client: TelegramClient, params: Dict) -> str:
     params: path? (str)
     """
     path = str(params.get("path", os.path.expanduser("~"))).strip()
-    from security import is_path_safe
+    from core.security import is_path_safe
     if not is_path_safe(path):
         return "❌ Path not allowed"
     if not os.path.isdir(path):
@@ -1511,7 +1511,7 @@ async def tool_find_files(client: TelegramClient, params: Dict) -> str:
     root = str(params.get("path", os.path.expanduser("~"))).strip()
     pattern = str(params.get("pattern", "*")).strip()
     limit = int(params.get("max_results", 50))
-    from security import is_path_safe
+    from core.security import is_path_safe
     if not is_path_safe(root):
         return "❌ Path not allowed"
     matches = []

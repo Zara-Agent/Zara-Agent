@@ -26,8 +26,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from config import DATA_DIR, MAX_OUTPUT_LENGTH
-from security import is_path_safe, sanitize_command
+from core.config import DATA_DIR, MAX_OUTPUT_LENGTH
+from core.security import is_path_safe, sanitize_command
 from agents.subagent_base import BaseSubAgent, SubAgentResult, register
 
 logger = logging.getLogger(__name__)

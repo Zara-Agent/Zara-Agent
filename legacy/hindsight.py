@@ -14,7 +14,7 @@ from pathlib import Path
 
 import requests
 
-from config import DATA_DIR, MEMORY_DIR, OLLAMA_URL, MODEL
+from core.config import DATA_DIR, MEMORY_DIR, OLLAMA_URL, MODEL
 
 logger = logging.getLogger(__name__)
 

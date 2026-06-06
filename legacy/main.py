@@ -19,7 +19,7 @@ from pathlib import Path
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
-import agent as agent_mod
+import legacy.agent as agent_mod
 import agents.german_tutor as german_tutor_mod
 import proactive as proactive_mod
 import agents.subagent_base as subagent_mod
@@ -28,17 +28,17 @@ import agents.job_agent as job_agent
 import agents.job_applier_agent as job_applier_agent
 import agents.gmail_agent as gmail_agent
 import agents.researcher_agent as researcher_agent
-from config import (
+from core.config import (
     ALLOWED_CHAT_IDS, DATA_DIR, GENE_POOL_PATH, GERMAN_TIP_HOUR,
     LOCK_FILE, MODEL, OLLAMA_GENERATE_URL, OLLAMA_URL,
     PROACTIVE_ENABLED, PROACTIVE_MAX_HOURS, PROACTIVE_MIN_HOURS,
     TELETHON_API_HASH, TELETHON_API_ID, TELETHON_SESSION,
 )
 from handlers import register_handlers
-from memory import ConversationMemory
+from legacy.memory import ConversationMemory
 from proactive import ChannelMonitor, ProactiveMessenger
 from agents.german_tutor import GermanTutor
-from security import SingleInstance
+from core.security import SingleInstance
 from utils.stickers import StickerCache
 from webhook import start_webhook
 
