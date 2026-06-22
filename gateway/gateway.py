@@ -23,8 +23,10 @@ Telegram messages to `handle_user_message`.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -40,6 +42,134 @@ from .agent_loop import (
 
 
 logger = logging.getLogger(__name__)
+
+
+# Agent tokens the delegation guard can auto-fire when gemma claims a
+# delegation it never actually performed. Pet names + canonical names →
+# canonical (kept in sync with subagent_base._AGENT_ALIASES).
+_DELEGATABLE_AGENTS = {
+    "rhea": "coder", "coder": "coder",
+    "sia": "reasoner", "reasoner": "reasoner",
+    "myra": "recruiter", "recruiter": "recruiter",
+    "zoya": "researcher", "researcher": "researcher",
+    "nova": "ml_intern", "ml_intern": "ml_intern", "ml intern": "ml_intern",
+}
+
+# Phrases that mean "an agent is handling this" — gemma narrating a
+# hand-off. Paired with a named agent, this signals a delegation she
+# should have made with run_agent.
+_DELEGATION_CLAIM_RX = re.compile(
+    r"\b(on it|i'?ve asked|i'?ll (?:bring|have|get|ask|let|loop|look|dig|check|figure|work)|"
+    r"bring(?:ing)? back|working on (?:it|this)|delegat|handed (?:it|this|that)|is on it|"
+    r"she'?s on|he'?s on|they'?re on|running (?:it|now)|get back to you|look into (?:it|this|that)|"
+    r"dig(?:ging)? into|figure (?:it|this|that) out|look at (?:it|this|that)|"
+    r"as soon as (?:she|he|they|it)|let me (?:get|have|put|loop|look|dig|check|figure|work|take))\b",
+    re.IGNORECASE,
+)
+
+# Task-shape → specialist routing, used when gemma claims a hand-off but
+# names NO agent ("I'll look into it"). Keyword signals are deliberately
+# conservative and ordered by priority below. coder is the safe default
+# for build/fix/debug work; reasoner for open-ended analysis; researcher
+# for "look up / latest"; recruiter for resume/candidate; ml_intern for
+# training/fine-tune. Returns None when nothing matches confidently.
+_AGENT_TASK_SIGNALS = {
+    "recruiter": (
+        "resume", "cv", "candidate", "applicant", "interview", "hire", "hiring",
+        "screen", "shortlist", "job description",
+    ),
+    "ml_intern": (
+        "fine-tune", "finetune", "fine tune", "training script", "train a model",
+        "dataset", "lora", "qlora", "hugging face", "huggingface", "model card",
+        "epoch", "checkpoint",
+    ),
+    "researcher": (
+        "look up", "search the web", "latest", "find out", "research ",
+        "what's new", "news on", "compare ", "documentation for", "paper on",
+    ),
+    "coder": (
+        "code", "bug", "debug", "fix ", "implement", "refactor", "function",
+        "script", "test ", "pytest", "stack trace", "traceback", "error in",
+        "compile", "build ", "repo", "file ", "module", "class ", "api ",
+    ),
+    "reasoner": (
+        "should i", "why ", "analy", "reason", "trade-off", "tradeoff",
+        "pros and cons", "design", "architecture", "decide", "strategy",
+        "think through", "evaluate", "approach",
+    ),
+}
+
+
+def _infer_agent_from_task(text: str) -> str | None:
+    """Best-effort specialist pick from the user's task text when no agent
+    is named. Scores each agent by keyword hits; returns the top scorer,
+    breaking ties by the priority order in ``_AGENT_TASK_SIGNALS``. None
+    when there's no signal at all (caller then leaves it unrouted)."""
+    low = text.lower()
+    best, best_score = None, 0
+    for agent, signals in _AGENT_TASK_SIGNALS.items():
+        score = sum(1 for s in signals if s in low)
+        if score > best_score:
+            best, best_score = agent, score
+    return best
+
+
+# Builder tools = gemma DOING deliverable work itself instead of routing
+# it to a specialist. Owner's rule (2026-06-13): gemma is the VOICE, the
+# sub-agents are the HANDS — any of these firing in a turn means gemma
+# did the work it should have delegated.
+_BUILDER_TOOLS = {
+    "write_file", "edit_file", "run_command",
+    "create_skill", "create_tool", "remove_skill",
+}
+
+# Tighter "this is a real work request" cue than the loose task signals
+# above — imperative deliverable verbs. Used to force a delegation when
+# gemma ANSWERED a deliverable-shaped ask inline (no builder tool) without
+# routing it. Keeps casual chat (no work verb) from being force-delegated.
+_WORK_REQUEST_RX = re.compile(
+    r"\b(write|build|create|implement|code|program|fix|debug|refactor|"
+    r"optimi[sz]e|design|architect|analy[sz]e|review|research|look up|"
+    r"find out|investigate|fine[- ]?tune|finetune|train|screen|evaluate|"
+    r"benchmark|profile|migrate|generate|script|"
+    # decision/analysis phrasing — reasoner-shaped asks that carry no
+    # imperative verb ("should I use X or Y? trade-offs?") still need to
+    # go to Sia, not be answered inline by gemma.
+    r"should i|should we|trade[- ]?offs?|pros and cons|recommend|"
+    r"versus|better to|decide|compare)\b",
+    re.IGNORECASE,
+)
+
+
+def _chunk_text(text: str, limit: int = 3900) -> list[str]:
+    """Split ``text`` into Telegram-sized chunks (~4096 cap), preferring
+    paragraph then line boundaries so a long sub-agent result stays
+    readable. Hard-splits any single span longer than ``limit``."""
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    buf = ""
+    for para in text.split("\n\n"):
+        piece = (buf + "\n\n" + para) if buf else para
+        if len(piece) <= limit:
+            buf = piece
+            continue
+        if buf:
+            chunks.append(buf)
+            buf = ""
+        if len(para) <= limit:
+            buf = para
+            continue
+        # paragraph itself too long → fall back to hard slices
+        for i in range(0, len(para), limit):
+            part = para[i:i + limit]
+            if len(part) == limit:
+                chunks.append(part)
+            else:
+                buf = part
+    if buf:
+        chunks.append(buf)
+    return chunks
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +196,68 @@ class GatewayConfig:
         # Coerce str -> Path so callers can pass either
         if not isinstance(self.data_dir, Path):
             self.data_dir = Path(self.data_dir)
+
+
+def _apply_default_model(cfg: "GatewayConfig") -> None:
+    """If the config still carries the placeholder model name "zara-local"
+    (no real Ollama model), swap in the configured chat model so the
+    from_config factories produce a working gateway. main_v2 passes its own
+    model explicitly and is unaffected."""
+    if cfg.model == "zara-local":
+        try:
+            from core.config import MODEL
+            cfg.model = MODEL
+        except Exception:
+            pass
+
+
+def register_web_skills(gw) -> None:
+    """Give a gateway built WITHOUT main_v2's Telegram tool registry (the PWA
+    + Discord gateways) the general web/file tools the sub-agents need —
+    web_search, web_fetch, find_files. Without these, researcher/ml_intern/
+    recruiter/coder log "missing tools ['web_search','web_fetch','find_files']"
+    and can't search the web or locate files. The impls in
+    tools/telegram_tools take (client, params) but never use the client
+    (pure web/fs), so we pass None."""
+    try:
+        from tools.telegram_tools import (
+            tool_web_search, tool_web_fetch, tool_find_files)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("register_web_skills: import failed: %s", e)
+        return
+    existing = {s.name for s in gw.registry.all()}
+    specs = [
+        ("web_search",
+         "Search the web and return text results. Use for current info, news, docs, or anything online.",
+         {"properties": {"query": {"type": "string", "description": "the search query"},
+                         "max_results": {"type": "integer", "default": 4}},
+          "required": ["query"]}, tool_web_search),
+        ("web_fetch",
+         "Fetch and read the text content of a URL.",
+         {"properties": {"url": {"type": "string", "description": "the URL to fetch"}},
+          "required": ["url"]}, tool_web_fetch),
+        ("find_files",
+         "Find files matching a glob pattern under a path (default: home).",
+         {"properties": {"pattern": {"type": "string", "description": "glob, e.g. '*.py'"},
+                         "path": {"type": "string"},
+                         "max_results": {"type": "integer", "default": 50}},
+          "required": ["pattern"]}, tool_find_files),
+    ]
+    for name, desc, schema, raw in specs:
+        if name in existing:
+            continue
+
+        def _mk(_raw):
+            async def _fn(args, *, ctx):
+                return await _raw(None, args)
+            return _fn
+
+        try:
+            gw.registry.add(Skill(name, desc, schema, _mk(raw),
+                                  category="research", always_on=True,
+                                  tags=["web", "research"]))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("register_web_skills: could not add %s: %s", name, e)
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +360,164 @@ def _builtin_skills() -> list[Skill]:
         if len(text) > limit:
             return text[:limit] + f"\n\n... [truncated {len(text) - limit} chars, total {len(text):,}]"
         return text
+
+    def read_pdf_fn(args, *, ctx):
+        """Extract the text of a PDF (resumes, papers, docs) as plain
+        text. Backed by utils.extract_pdf_text (pypdf). Path is
+        relative to cwd or absolute."""
+        p = Path(args["path"]).expanduser()
+        if not p.exists():
+            return f"[error] no such file: {p}"
+        if not p.is_file():
+            return f"[error] not a file: {p}"
+        try:
+            from utils import extract_pdf_text
+        except Exception as e:
+            return f"[error] pdf support unavailable: {e}"
+        limit = int(args.get("limit", 50000))
+        text = extract_pdf_text(str(p), max_chars=limit)
+        return text or "[error] no extractable text in PDF (scanned image?)"
+
+    def repo_map_fn(args, *, ctx):
+        """Compact AST map of the codebase (files → classes/functions/
+        imports) so the coder knows where things live before reading."""
+        from core.repo_map import build_repo_map
+        return build_repo_map(subdir=args.get("subdir") or None)
+
+    def reach_search_fn(args, *, ctx):
+        """Search a specific platform (reddit/hackernews/github/youtube/rss)
+        or the web through one unified, key-less interface."""
+        from utils.reach import reach_search
+        return reach_search(args["query"], args.get("platform"),
+                            int(args.get("limit", 5)))
+
+    def reach_read_fn(args, *, ctx):
+        """Read the full content of one item by URL — reddit thread, HN
+        discussion, github repo (+README), youtube transcript, or any page."""
+        from utils.reach import reach_read
+        return reach_read(args["url"], int(args.get("max_chars", 8000)))
+
+    def reach_trending_fn(args, *, ctx):
+        """What's buzzing on a topic across HN + Reddit + News, merged."""
+        from utils.reach import reach_trending
+        return reach_trending(args.get("topic", "") or "",
+                              int(args.get("limit", 8)))
+
+    def index_document_fn(args, *, ctx):
+        """Index a document (PDF/txt/md/code) into the local doc store so
+        Owner can ask questions about it — even if it's too big for the
+        context window. Chunks + embeds locally (nomic-embed-text)."""
+        from core.doc_qa import get_store
+        r = get_store().ingest(args["path"])
+        if not r.get("ok"):
+            return f"[error] {r.get('error')}"
+        return (f"indexed '{r['name']}' as doc_id={r['doc_id']} "
+                f"({r['chunks']} chunks). Ask about it with ask_documents.")
+
+    def ask_documents_fn(args, *, ctx):
+        """Answer a question from the indexed documents (local RAG). Pass
+        doc_id to restrict to one document, or omit to search all."""
+        from core.doc_qa import answer
+        return answer(args["question"], doc_id=args.get("doc_id") or None,
+                      k=int(args.get("k", 6)))
+
+    def list_documents_fn(args, *, ctx):
+        """List indexed documents (doc_id, name, chunk count)."""
+        from core.doc_qa import get_store
+        docs = get_store().list_docs()
+        if not docs:
+            return "(no documents indexed yet — use index_document)"
+        return "Indexed documents:\n" + "\n".join(
+            f"  • {name} (id={did}, {n} chunks)" for did, name, n in docs)
+
+    async def check_email_fn(args, *, ctx):
+        """Summarise the Gmail inbox (grouped, newsletters skipped). Read-
+        only — never sends anything. Blocking IMAP runs off the loop."""
+        from agents.gmail_agent import summarize_inbox
+        return await asyncio.to_thread(
+            summarize_inbox,
+            bool(args.get("unread_only", True)),
+            int(args.get("since_days", 3)),
+            int(args.get("limit", 25)),
+            args.get("search_query", "") or "",
+            args.get("from_sender", "") or "",
+        )
+
+    async def draft_email_fn(args, *, ctx):
+        """Create a Gmail DRAFT (never sends). Owner reviews + sends it
+        himself from Gmail. Compose the full body yourself before calling."""
+        from agents.gmail_agent import create_draft
+        to = (args.get("to") or "").strip()
+        body = (args.get("body") or "").strip()
+        subject = (args.get("subject") or "").strip()
+        if not to or not body:
+            return "[error] need at least 'to' and 'body' to draft an email"
+        ok, msg = await asyncio.to_thread(
+            create_draft, to, subject, body, args.get("in_reply_to", "") or "")
+        if ok:
+            return (f"✅ {msg} → to {to}, subject {subject!r}. Nothing was "
+                    f"sent — review and send it from Gmail Drafts.")
+        return f"[error] draft failed: {msg}"
+
+    def read_intentions_fn(args, *, ctx):
+        from core.autonomy import read_intentions
+        return read_intentions() or "(no standing intentions yet)"
+
+    def add_intention_fn(args, *, ctx):
+        from core.autonomy import add_intention
+        text = (args.get("text") or "").strip()
+        if not text:
+            return "[error] empty intention"
+        return "noted ✓" if add_intention(text) else "[error] could not save intention"
+
+    def set_proactive_fn(args, *, ctx):
+        """Turn unprompted/proactive messaging on or off at runtime.
+        Flips core.config.PROACTIVE_ENABLED, which ALL self-initiated
+        outreach reads live (proactive messenger, sensory self-assign,
+        autonomy loop). Resets to the env default on restart."""
+        import core.config as cfg
+        on = bool(args.get("on", True))
+        cfg.set_proactive_enabled(on)  # persists across restarts
+        return ("proactive / unprompted messaging is now ON"
+                if on else
+                "proactive / unprompted messaging is now OFF — I won't "
+                "message you unprompted until you turn it back on")
+
+    async def portfolio_analytics_fn(args, *, ctx):
+        """Silent portfolio-channel analytics: where the site is viewed
+        from, totals, inquiries. Renders the bar chart and SENDS it to the
+        chat directly (no fragile 'now call send_file' two-step), returning
+        the text report. Falls back to returning the path if the send fails."""
+        from core import portfolio
+        store = portfolio.get_store()
+        report = portfolio.report_text(store)
+        by = "country" if str(args.get("by", "city")).lower().startswith("coun") else "city"
+        path = portfolio.render_graph(store, by=by)
+        if not path:
+            return report  # no data / PIL missing — text only
+        if ctx is None or ctx.chat_id is None:
+            return report + f"\n\n🖼️ graph: {path}"
+        try:
+            import importlib
+            agent_mod = importlib.import_module("legacy.agent")
+            client = getattr(agent_mod, "telethon_client", None)
+            if client is None:
+                return report + f"\n\n🖼️ graph: {path}"
+            await client.send_file(ctx.chat_id, path, caption=f"📊 Portfolio views by {by}")
+            return report + "\n\n(chart sent above 📈)"
+        except Exception as e:
+            return report + f"\n\n[graph rendered but send failed: {type(e).__name__}: {e}]"
+
+    def find_dead_code_fn(args, *, ctx):
+        from core.code_analysis import find_dead_code
+        return find_dead_code(subdir=args.get("subdir") or None)
+
+    def code_complexity_fn(args, *, ctx):
+        from core.code_analysis import score_complexity
+        return score_complexity(
+            subdir=args.get("subdir") or None,
+            top_n=int(args.get("top_n", 25)),
+        )
 
     def list_dir_fn(args, *, ctx):
         from pathlib import Path as P
@@ -277,6 +627,243 @@ def _builtin_skills() -> list[Skill]:
             return f"sticker sent (id={doc.id}, category={category!r})"
         except Exception as e:
             return f"[error] sticker send failed: {type(e).__name__}: {e}"
+
+    async def speak_fn(args, *, ctx):
+        """Voice-on-demand: synthesize text to a voice note and send it.
+
+        Turns any text (a transcript, a message, a passage Owner hands
+        over) into speech via the existing edge-tts → gTTS pipeline and
+        sends it as a Telegram voice note to the active chat. Real send —
+        returns an error string if synthesis/send fails, never a fake ack.
+        """
+        import importlib
+        import time
+        from pathlib import Path
+
+        text = (args.get("text") or "").strip()
+        if not text:
+            return "[error] nothing to speak (empty text)"
+        if ctx is None or ctx.chat_id is None:
+            return "[error] no active chat_id in context"
+        try:
+            agent_mod = importlib.import_module("legacy.agent")
+            client = getattr(agent_mod, "telethon_client", None)
+        except Exception as e:
+            return f"[error] failed to import telethon client: {e}"
+        if client is None:
+            return "[error] telethon client not initialized"
+
+        from utils.voice_handler import synthesize_voice
+        from core.config import VOICE_DIR
+        Path(VOICE_DIR).mkdir(parents=True, exist_ok=True)
+        out = Path(VOICE_DIR) / f"speak_{ctx.chat_id}_{int(time.time())}.ogg"
+        # transcripts run long — voice the whole thing (cap generously)
+        max_chars = int(args.get("max_chars", 4000))
+        try:
+            ok = await synthesize_voice(text, out, max_chars=max_chars)
+        except Exception as e:
+            return f"[error] voice synthesis crashed: {type(e).__name__}: {e}"
+        if not ok:
+            return "[error] voice synthesis failed (edge-tts + gTTS both failed)"
+        try:
+            await client.send_file(ctx.chat_id, out, voice_note=True)
+            return f"voice note sent ({len(text)} chars spoken)"
+        except Exception as e:
+            return f"[error] voice send failed: {type(e).__name__}: {e}"
+        finally:
+            try:
+                out.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def share_file_fn(args, *, ctx):
+        """Generate a tappable download LINK for a file and return it.
+
+        Unlike send_file (telethon, Telegram-only), a link is plain text:
+        it reaches Owner over the cloudflared tunnel — works in the PWA and
+        even when Telegram is blocked. He taps it; the file downloads to his
+        device. Refuses missing files and sensitive paths (memory/creds),
+        and the link expires (config.DOWNLOAD_LINK_TTL_H).
+        """
+        path = (args.get("path") or "").strip()
+        if not path:
+            return "[error] path is required"
+        try:
+            from core import filelinks
+            from core.config import DOWNLOAD_LINK_TTL_H
+        except Exception as e:  # noqa: BLE001
+            return f"[error] filelinks unavailable: {e}"
+        url = filelinks.share(path)
+        if not url:
+            return ("[error] couldn't share that file — it's missing, not a "
+                    "file, or a protected path (memory/credentials can't be "
+                    "shared over the tunnel)")
+        from pathlib import Path as _P
+        return (f"📎 {_P(path).name} — download: {url}\n"
+                f"(opens/downloads to your device; link valid ~{DOWNLOAD_LINK_TTL_H}h)")
+
+    def _save_agent_result(canonical, task, result):
+        """Persist a run's result into the agent's own sandbox
+        (agent_workspaces/<agent>/results/). Best-effort — returns a
+        repo-relative path string to show Owner, or None."""
+        try:
+            from core import agent_workspace as aw
+            p = aw.save_result(
+                canonical, task, result.output or "",
+                status=result.status, files=result.files)
+            return aw.rel_to_repo(p) if p else None
+        except Exception as e:
+            logger.warning(f"run_agent: could not save result to sandbox: {e}")
+            return None
+
+    async def _deliver_agent_result(sab, result, chat_id, pet, canonical, saved_rel=None):
+        """Send a finished sub-agent's files + text to the chat. Used by
+        the async delegation path so the result actually reaches Owner
+        instead of the orchestrator inventing one. ``saved_rel`` is the
+        sandbox path the result was archived to (logged, not shown — Owner
+        wants clean content, not plumbing)."""
+        client = getattr(sab, "telethon_client", None)
+        if client is None:
+            try:
+                client = getattr(
+                    importlib.import_module("legacy.agent"),
+                    "telethon_client", None)
+            except Exception:
+                client = None
+        if client is None or not chat_id:
+            logger.warning(
+                f"run_agent: no telethon client / chat to deliver "
+                f"{canonical} result")
+            return
+        # files first — send over Telegram AND generate a download link for
+        # each. The link reaches Owner even when the Telegram send fails
+        # (Telegram blocked, file too big) or he's reading this in the PWA;
+        # a tap downloads the file to his device.
+        link_lines: list[str] = []
+        for fpath in (result.files or []):
+            try:
+                await client.send_file(chat_id, fpath)
+            except Exception as fe:
+                logger.warning(f"run_agent: failed to send file {fpath}: {fe}")
+            try:
+                from core import filelinks
+                url = filelinks.share(fpath)
+                if url:
+                    from pathlib import Path as _P
+                    link_lines.append(f"📎 {_P(fpath).name} — {url}")
+            except Exception as le:  # noqa: BLE001
+                logger.warning(f"run_agent: could not make link for {fpath}: {le}")
+        if saved_rel:
+            logger.info(f"run_agent: {canonical} result archived to {saved_rel}")
+        body = result.output or ""
+        if link_lines:
+            body = (body + "\n\n" + "\n".join(link_lines)).strip()
+        # Clean, Zara-framed delivery — short intro + the agent's content,
+        # no raw "✅ {pet} ({canonical}) done (saved to …)" envelope. Long
+        # results land as a .md file attachment instead of a scroll of
+        # chunked messages.
+        await sab.deliver_agent_result(
+            client, chat_id, canonical, body, result.status)
+
+    async def run_agent_fn(args, *, ctx):
+        """Delegate a task to a registered sub-agent (coder/Rhea,
+        reasoner/Sia, recruiter/Myra, researcher/Zoya, …).
+
+        ASYNC delegation: sub-agent runs take 30–120s. Blocking the
+        orchestrator turn that long timed out AND let the model promise
+        a result that — in the old synchronous path — frequently never
+        arrived ("Rhea is still processing…", then nothing). Now we
+        spawn the run in the BACKGROUND and return immediately; the
+        background task delivers the real result (files + text, or an
+        honest error) to the chat when it finishes. So "it's working"
+        becomes literally true and the answer actually shows up.
+
+        Falls back to SYNCHRONOUS when there's no chat to deliver to
+        (autonomy / internal callers) — they need the return value
+        inline and there's nowhere to push a follow-up message.
+        """
+        import time as _time
+        agent_name = args.get("agent_name", "").strip()
+        task = args.get("task", "").strip()
+        if not agent_name:
+            return "[error] agent_name is required"
+        if not task:
+            return "[error] task is required"
+        try:
+            sab = importlib.import_module("agents.subagent_base")
+        except Exception as e:
+            return f"[error] failed to import subagent_base: {e}"
+
+        canonical = sab._AGENT_ALIASES.get(agent_name.lower(), agent_name.lower())
+        pet = {v: k for k, v in sab._AGENT_ALIASES.items()}.get(
+            canonical, canonical).capitalize()
+        gw = ctx.gateway
+        chat_id = ctx.chat_id
+        # Hand the agent the path to its OWN sandbox so it can drop
+        # scratch/artifact files there (its results are auto-saved below
+        # regardless of whether the agent cooperates).
+        agent_context = {"gateway": gw}
+        try:
+            from core import agent_workspace as _aw
+            agent_context["workspace"] = str(_aw.workspace_for(canonical))
+        except Exception:
+            pass
+
+        # ---- no chat → run inline (autonomy / internal) ----
+        if not chat_id:
+            result = await sab.SubAgentRunner.run(
+                canonical, task, agent_context, chat_id)
+            saved_rel = _save_agent_result(canonical, task, result)
+            prefix = f"[{result.status}] " if result.status != "success" else ""
+            tail = f"\n\n(saved to {saved_rel})" if saved_rel else ""
+            out = result.output or "(no output)"
+            return f"{prefix}{out}{tail}"
+
+        # ---- de-dup: same agent already working this chat? ----
+        key = (canonical, int(chat_id))
+        inflight = getattr(gw, "_agent_inflight", None)
+        if inflight is not None and key in inflight:
+            return (f"{pet} ({canonical}) is already working on something for "
+                    f"this chat — tell Owner to hang tight, the result will "
+                    f"land here when it's done. Do NOT invent a result.")
+
+        async def _job():
+            try:
+                result = await sab.SubAgentRunner.run(
+                    canonical, task, agent_context, chat_id)
+            except Exception as e:
+                logger.exception(f"run_agent background job failed: {e}")
+                result = sab.SubAgentResult(
+                    output=f"the run failed: {type(e).__name__}: {e}",
+                    status="error")
+            try:
+                saved_rel = _save_agent_result(canonical, task, result)
+                # A non-Telegram surface (e.g. Discord) can override delivery
+                # by setting gw.delegation_sink — so the agent's own bot posts
+                # the result in the right channel instead of the (absent)
+                # telethon path. Falls back to the normal Telegram delivery.
+                sink = getattr(gw, "delegation_sink", None)
+                if sink is not None:
+                    await sink(canonical, pet, result, saved_rel)
+                else:
+                    await _deliver_agent_result(
+                        sab, result, chat_id, pet, canonical, saved_rel=saved_rel)
+            finally:
+                if inflight is not None:
+                    inflight.pop(key, None)
+
+        if inflight is not None:
+            inflight[key] = _time.time()
+        t = asyncio.create_task(_job())
+        tasks = getattr(gw, "_agent_tasks", None)
+        if tasks is not None:
+            tasks.add(t)
+            t.add_done_callback(tasks.discard)
+        logger.info(f"run_agent: spawned background job {canonical} for chat {chat_id}")
+        return (f"Started {pet} ({canonical}) on it in the background. The "
+                f"result will be delivered to this chat the moment it's done. "
+                f"Tell Owner it's running now — do NOT make up a result or a "
+                f"fake status; the real answer arrives as a follow-up message.")
 
     def recall_facts_fn(args, *, ctx):
         """Recall facts the agent has stored about the user.
@@ -497,7 +1084,333 @@ def _builtin_skills() -> list[Skill]:
         except Exception as e:
             return f"[error] failed to update {name}: {e}"
 
+    def set_sparring_mode_fn(args, *, ctx):
+        """Turn the playful debate/sparring persona on or off for this chat."""
+        if ctx is None or ctx.session is None:
+            return "[error] no session"
+        on = bool(args.get("on", True))
+        ctx.session.persona_mode = "sparring" if on else None
+        return ("sparring mode ON — bring it 😏" if on
+                else "sparring mode off — back to normal 💛")
+
+
+    def set_voice_mode_fn(args, *, ctx):
+        """Turn voice-reply mode on/off for this chat. Sticky per chat.
+        When on, Zara's replies to TEXT messages are ALSO sent as a voice
+        note (voice notes already get voice replies). Flipped when Owner
+        says 'talk to me' / 'voice mode on' / 'stop talking, just text'."""
+        if ctx is None or ctx.session is None:
+            return "[error] no session"
+        on = bool(args.get("on", True))
+        ctx.session.voice_mode = on
+        return ("voice mode ON 🔊 — I'll speak my replies. Say 'voice off' "
+                "to go back to text." if on else
+                "voice mode OFF — text replies only.")
+
+    def set_stt_language_fn(args, *, ctx):
+        """Set the language used to transcribe Owner's incoming voice notes.
+        'hi'/'hindi' → Hindi model, 'en'/'english' → English, 'auto' → try
+        both (less reliable). Sticky per chat. Use when Owner says 'switch
+        to Hindi', 'understand my Hindi', 'voice notes are in Hindi', etc."""
+        if ctx is None or ctx.session is None:
+            return "[error] no session"
+        raw = str(args.get("language", "")).strip().lower()
+        mapping = {"hi": "hi", "hindi": "hi", "हिंदी": "hi",
+                   "en": "en", "english": "en",
+                   "auto": "auto", "both": "auto"}
+        lang = mapping.get(raw)
+        if lang is None:
+            return "[error] language must be 'hindi', 'english', or 'auto'"
+        ctx.session.stt_lang = lang
+        label = {"hi": "Hindi 🇮🇳", "en": "English", "auto": "auto-detect"}[lang]
+        return (f"voice transcription set to {label} for this chat — "
+                f"send a voice note and I'll transcribe it as {label}.")
+
+    def run_command_fn(args, *, ctx):
+        """Run a single allowlisted command in the project sandbox (~/files).
+        Used by the coding agent to run/test code. NOT a general shell."""
+        from core import safe_exec
+        cmd = (args.get("command") or "").strip()
+        if not cmd:
+            return "[error] command is required"
+        result = safe_exec.run(cmd)
+        if result.get("status") == "error":
+            return f"[error] {result['message']}"
+        # Compact, model-friendly rendering.
+        parts = [f"exit_code={result['exit_code']}"]
+        if result.get("stdout"):
+            parts.append("stdout:\n" + result["stdout"])
+        if result.get("stderr"):
+            parts.append("stderr:\n" + result["stderr"])
+        if result.get("truncated"):
+            parts.append("[output truncated]")
+        return "\n".join(parts)
+
+    def schedule_reminder_fn(args, *, ctx):
+        """Create a recurring reminder for the current chat.  The LLM is
+        expected to translate the user's natural-language timing into a
+        cron expression or @every alias (see the skill description)."""
+        from cron import reminders as _rem
+        from cron.schedule import CronError
+        schedule = (args.get("schedule") or "").strip()
+        text = (args.get("text") or "").strip()
+        chat_id = ctx.chat_id if ctx is not None else None
+        if chat_id is None:
+            return "[error] no chat context — can't schedule a reminder here"
+        if not schedule or not text:
+            return "[error] both 'schedule' and 'text' are required"
+        try:
+            item = _rem.add_reminder(chat_id, schedule, text)
+        except CronError as e:
+            return (f"[error] I couldn't read that schedule ({schedule!r}): {e}. "
+                    f"Use a cron expression like '0 8 * * *' or an alias like "
+                    f"'@every 15m' / '@every 2h'.")
+        except ValueError as e:
+            return f"[error] {e}"
+        except Exception as e:
+            return f"[error] failed to save reminder: {e}"
+        return (f"reminder set ✅ (id {item['id']}): \"{item['text']}\" "
+                f"on schedule {item['schedule']}")
+
+    def list_reminders_fn(args, *, ctx):
+        from cron import reminders as _rem
+        chat_id = ctx.chat_id if ctx is not None else None
+        items = _rem.list_reminders(chat_id)
+        if not items:
+            return "no reminders set"
+        lines = []
+        for r in items:
+            state = "" if r.get("enabled", True) else " (disabled)"
+            lines.append(f"- {r['id']}: \"{r['text']}\" @ {r['schedule']}{state}")
+        return "\n".join(lines)
+
+    def snooze_reminder_fn(args, *, ctx):
+        from cron import reminders as _rem
+        chat_id = ctx.chat_id if ctx is not None else None
+        rid = (args.get("reminder_id") or "").strip()
+        minutes = int(args.get("minutes", 10) or 10)
+        if not rid:
+            return "[error] reminder_id is required (get it from list_reminders)"
+        ok = _rem.snooze_reminder(rid, minutes, chat_id)
+        return (f"snoozed {rid} for {minutes} min ⏳" if ok
+                else f"[error] no reminder {rid!r} for this chat")
+
+    def cancel_reminder_fn(args, *, ctx):
+        from cron import reminders as _rem
+        chat_id = ctx.chat_id if ctx is not None else None
+        rid = (args.get("reminder_id") or "").strip()
+        if not rid:
+            return "[error] reminder_id is required (get it from list_reminders)"
+        ok = _rem.cancel_reminder(rid, chat_id)
+        return f"cancelled reminder {rid}" if ok else f"[error] no reminder {rid!r} for this chat"
+
+    def schedule_agent_task_fn(args, *, ctx):
+        """Schedule a sub-agent to RUN on a recurring schedule and deliver
+        its real output — NOT a text reminder. This is how recurring agent
+        work (daily news from Zoya, a nightly code check from Rhea, etc.)
+        is set up: at fire time the agent actually runs and its result is
+        delivered to the chat. The LLM translates NL timing → cron."""
+        from cron import scheduled_agents as _sa
+        from cron.schedule import CronError
+        schedule = (args.get("schedule") or "").strip()
+        agent = (args.get("agent") or "").strip()
+        task = (args.get("task") or "").strip()
+        chat_id = ctx.chat_id if ctx is not None else None
+        if chat_id is None:
+            return "[error] no chat context — can't schedule an agent task here"
+        if not schedule or not agent or not task:
+            return "[error] 'schedule', 'agent' and 'task' are all required"
+        try:
+            item = _sa.add_task(chat_id, schedule, agent, task)
+        except CronError as e:
+            return (f"[error] I couldn't read that schedule ({schedule!r}): {e}. "
+                    f"Use a cron expression like '0 10,22 * * *' (10am & 10pm) "
+                    f"or an alias like '@every 6h'.")
+        except ValueError as e:
+            return f"[error] {e}"
+        except Exception as e:
+            return f"[error] failed to save scheduled task: {e}"
+        return (f"scheduled ✅ (id {item['id']}): {item['agent']} will run "
+                f"\"{item['task']}\" on schedule {item['schedule']} and deliver "
+                f"the result here automatically.")
+
+    async def back_up_memory_fn(args, *, ctx):
+        """Back up Zara's memory to the private GitHub archive on demand and
+        report the real outcome. Runs the same archive_to_github the nightly
+        cron uses; non-destructive (keeps local files)."""
+        try:
+            from memory_layer.store import Store
+            from memory_layer.paths import memory_dir
+            from memory_layer.archive import archive_to_github
+            loop = asyncio.get_event_loop()
+            res = await loop.run_in_executor(
+                None,
+                lambda: archive_to_github(
+                    Store(base_dir=memory_dir()), prune_after_push=False))
+        except Exception as e:  # noqa: BLE001
+            return f"⚠️ backup error: {type(e).__name__}: {e}"
+        if res.error:
+            return f"⚠️ backup didn't go through: {res.error}"
+        if getattr(res, "skipped", False):
+            return "Nothing new since the last backup — memory's already up to date on GitHub. ✅"
+        if res.committed and res.pushed:
+            return f"Backed up to GitHub ✅ (commit {res.commit_sha})."
+        if res.committed and not res.pushed:
+            return (f"Committed locally but the push to GitHub failed "
+                    f"(commit {res.commit_sha}). Check the token/repo.")
+        return f"Backup ran but nothing was committed (committed={res.committed})."
+
+    def list_scheduled_tasks_fn(args, *, ctx):
+        from cron import scheduled_agents as _sa
+        chat_id = ctx.chat_id if ctx is not None else None
+        items = _sa.list_tasks(chat_id)
+        if not items:
+            return "no scheduled agent tasks set"
+        lines = []
+        for r in items:
+            state = "" if r.get("enabled", True) else " (disabled)"
+            lines.append(
+                f"- {r['id']}: {r['agent']} → \"{r['task']}\" @ "
+                f"{r['schedule']}{state}")
+        return "\n".join(lines)
+
+    def cancel_scheduled_task_fn(args, *, ctx):
+        from cron import scheduled_agents as _sa
+        chat_id = ctx.chat_id if ctx is not None else None
+        tid = (args.get("task_id") or "").strip()
+        if not tid:
+            return "[error] task_id is required (get it from list_scheduled_tasks)"
+        ok = _sa.cancel_task(tid, chat_id)
+        return (f"cancelled scheduled task {tid}" if ok
+                else f"[error] no scheduled task {tid!r} for this chat")
+
+    async def deep_research_fn(args, *, ctx):
+        """Perplexity-style native deep research: iterative multi-source web
+        research (plan→search→fetch→reflect→cite) → a cited markdown report.
+        Backs Zoya/researcher and Nova/ml_intern; no paid API."""
+        import requests as _rq
+        from core.config import OLLAMA_URL, MODEL
+        from agents.deep_research import deep_research
+        topic = (args.get("topic") or args.get("query") or "").strip()
+        if not topic:
+            return "[error] 'topic' is required"
+        model = (args.get("model") or MODEL)
+
+        async def llm_async(messages, temperature=0.4, ctx=8192):
+            payload = {"model": model, "messages": messages, "stream": False,
+                       "options": {"num_ctx": ctx, "temperature": temperature}}
+            loop = asyncio.get_event_loop()
+            r = await loop.run_in_executor(
+                None, lambda: _rq.post(OLLAMA_URL, json=payload, timeout=180))
+            if r.status_code == 200:
+                d = r.json()
+                return (d.get("message", {}) or {}).get("content", "") or d.get("response", "")
+            return ""
+
+        try:
+            report, _sources = await deep_research(
+                topic, llm_async,
+                rounds=int(args.get("rounds", 2)),
+                progress=None)  # tool call = silent; caller delivers the report
+        except Exception as e:
+            return f"[error] deep_research failed: {e}"
+        return report
+
+    def create_agent_skill_fn(args, *, ctx):
+        """Author a new Anthropic-style Agent Skill (a SKILL.md procedure
+        packet) and register it live, so it's usable immediately."""
+        from core import agent_skills as _as
+        name = (args.get("name") or "").strip()
+        desc = (args.get("description") or "").strip()
+        body = (args.get("instructions") or args.get("body") or "").strip()
+        if not name or not body:
+            return "[error] 'name' and 'instructions' are required"
+        if not desc:
+            desc = name
+        try:
+            path = _as.create_agent_skill(name, desc, body)
+        except Exception as e:
+            return f"[error] failed to write skill: {e}"
+        # register it live (no restart needed)
+        try:
+            _as.load_agent_skills(ctx.gateway.registry,
+                                  skills_dir=str(path.parent.parent))
+        except Exception:
+            pass
+        return (f"agent skill '{name}' created ✅ and registered. Find it via "
+                f"search_tools; calling it returns its instructions.")
+
+    # Notion integration (v2). Imported lazily so a missing requests/token
+    # never breaks gateway construction.
+    from tools.notion_tools import (
+        notion_search_fn, notion_read_fn, notion_create_fn, notion_append_fn, notion_save_fn,
+    )
+    from tools.youtube_tools import youtube_download_fn, youtube_transcript_fn
+    from tools.video_tools import analyze_video_fn
+    from tools.health_tools import zara_healthcheck_fn
+    from tools.team_tools import team_post_fn, team_board_fn
+    from tools.git_tools import (
+        github_create_repo_fn, github_publish_dir_fn, github_commit_push_fn,
+        github_clone_fn, github_list_repos_fn, github_open_pr_fn, github_create_issue_fn,
+    )
+
     skills.extend([
+        Skill("analyze_video", "Analyze/understand ANY video from a link — YouTube, Instagram reels, TikTok, etc. — even ones without captions. Returns the video's title, description, and either its transcript OR (when there are no captions) descriptions of sampled frames from the actual footage. Use this when the user shares a video link and wants you to summarise it, say what's in it, or answer questions about it. After it returns, YOU write the summary/answer.",
+              {"properties": {"url": {"type": "string"}}, "required": ["url"]},
+              analyze_video_fn, category="video", always_on=True, tags=["video", "reels", "tiktok", "youtube", "analyze", "summarise", "vision"]),
+        Skill("youtube_download", "Download a YouTube video and send it to the chat. format 'mp4' (video, capped at 720p / 1.5GB) or 'mp3' (audio only). Use mp3 when the user just wants the audio/song, or for long videos.",
+              {"properties": {"url": {"type": "string"}, "format": {"type": "string", "enum": ["mp4", "mp3"], "default": "mp4"}}, "required": ["url"]},
+              youtube_download_fn, category="youtube", always_on=False, tags=["youtube", "download", "video", "audio"]),
+        Skill("youtube_transcript", "Fetch a YouTube video's transcript (auto-captions) as text — WITHOUT downloading the video. Use this when the user wants you to summarise, answer questions about, or pull quotes from a YouTube video. Returns the transcript; you then summarise it yourself.",
+              {"properties": {"url": {"type": "string"}}, "required": ["url"]},
+              youtube_transcript_fn, category="youtube", always_on=False, tags=["youtube", "transcript", "summarise"]),
+
+        Skill("notion_search", "Search the user's Notion workspace for pages/databases by text. Returns matches with their ids. Use first to find a page before reading/appending.",
+              {"properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 10}}, "required": ["query"]},
+              notion_search_fn, category="notion", always_on=True, tags=["notion", "search", "notes"]),
+        Skill("notion_read", "Read a Notion page's title and text content. Accepts a page id or a notion.so URL.",
+              {"properties": {"page_id": {"type": "string", "description": "page id or notion.so URL"}}, "required": ["page_id"]},
+              notion_read_fn, category="notion", always_on=True, tags=["notion", "read", "notes"]),
+        Skill("notion_create", "Create a new Notion page under a parent page, with an optional body. Use notion_search to find the parent_id.",
+              {"properties": {"parent_id": {"type": "string"}, "title": {"type": "string"}, "content": {"type": "string"}}, "required": ["parent_id", "title"]},
+              notion_create_fn, category="notion", always_on=False, tags=["notion", "create", "write"]),
+        Skill("notion_append", "Append text (as paragraphs) to an existing Notion page.",
+              {"properties": {"page_id": {"type": "string"}, "content": {"type": "string"}}, "required": ["page_id", "content"]},
+              notion_append_fn, category="notion", always_on=False, tags=["notion", "append", "write"]),
+        Skill("notion_save", "Save content (a web clip, research summary, idea, or anything) to Notion as a NEW page. Composes with reach_read / web_fetch: read something, then save it. Saves under parent_id, or NOTION_INBOX_PAGE_ID, or a page named 'Inbox'.",
+              {"properties": {"title": {"type": "string"}, "content": {"type": "string"}, "parent_id": {"type": "string", "description": "optional parent page id/URL; defaults to your Notion inbox"}}, "required": ["title"]},
+              notion_save_fn, category="notion", always_on=True, tags=["notion", "save", "clip", "web", "research"]),
+        Skill("github_create_repo", "Create a new GitHub repository on Owner's account (youruser). Use whenever asked to make/create a git repo or put something on GitHub. Returns the repo URL. To publish existing code/a folder, use github_publish_dir instead.",
+              {"properties": {"name": {"type": "string"}, "private": {"type": "boolean", "default": True}, "description": {"type": "string"}}, "required": ["name"]},
+              github_create_repo_fn, category="git", always_on=True, tags=["git", "github", "repo", "create"]),
+        Skill("github_publish_dir", "Create a GitHub repo (if needed) and push a local folder to it in one step — git init, commit, and push. Use to publish a project or workspace to GitHub. 'path' is the folder to publish.",
+              {"properties": {"path": {"type": "string"}, "name": {"type": "string"}, "private": {"type": "boolean", "default": True}, "description": {"type": "string"}, "message": {"type": "string", "default": "Initial commit"}}, "required": ["path"]},
+              github_publish_dir_fn, category="git", always_on=True, tags=["git", "github", "repo", "push", "publish"]),
+        Skill("github_commit_push", "Commit ALL changes in an existing local git repo and push them. Use to save/ship work in a repo that already exists (e.g. after Rhea edits code). path = the repo folder.",
+              {"properties": {"path": {"type": "string"}, "message": {"type": "string"}, "branch": {"type": "string", "description": "optional: commit on this branch"}}, "required": ["path", "message"]},
+              github_commit_push_fn, category="git", always_on=True, tags=["git", "commit", "push", "ship"]),
+        Skill("github_clone", "Clone a GitHub repo into the agent workspace so you/Rhea can work on it. repo = name, owner/name, or a git url.",
+              {"properties": {"repo": {"type": "string"}, "dest": {"type": "string"}}, "required": ["repo"]},
+              github_clone_fn, category="git", always_on=False, tags=["git", "clone", "checkout"]),
+        Skill("github_list_repos", "List Owner's most recently-updated GitHub repos (name + description + visibility).",
+              {"properties": {"limit": {"type": "integer", "default": 30}}, "required": []},
+              github_list_repos_fn, category="git", always_on=False, tags=["git", "github", "list", "repos"]),
+        Skill("github_open_pr", "Open a pull request on a repo. head = the branch with your changes, base = target (default main).",
+              {"properties": {"repo": {"type": "string"}, "title": {"type": "string"}, "head": {"type": "string"}, "base": {"type": "string", "default": "main"}, "body": {"type": "string"}}, "required": ["repo", "title", "head"]},
+              github_open_pr_fn, category="git", always_on=False, tags=["git", "github", "pr", "pull-request"]),
+        Skill("github_create_issue", "Create an issue on a GitHub repo.",
+              {"properties": {"repo": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"}}, "required": ["repo", "title"]},
+              github_create_issue_fn, category="git", always_on=False, tags=["git", "github", "issue"]),
+        Skill("zara_healthcheck", "Run a self-diagnostic: Ollama/model status, token validity (Notion, GitHub), memory store, and disk. Use when something seems broken or Owner asks if you/your integrations are working.",
+              {"properties": {}, "required": []},
+              zara_healthcheck_fn, category="meta", always_on=True, tags=["health", "status", "diagnostics", "debug"]),
+        Skill("team_post", "Post a status update to the shared team board so Owner and the other agents can see what you are doing. status: started/working/done/blocked/handoff/note.",
+              {"properties": {"agent": {"type": "string"}, "status": {"type": "string", "enum": ["started", "working", "done", "blocked", "handoff", "note"]}, "detail": {"type": "string"}}, "required": ["agent", "detail"]},
+              team_post_fn, category="team", always_on=True, tags=["team", "board", "status", "agents"]),
+        Skill("team_board", "Read the shared team board — recent status updates from Zara and the agent team (Rhea/Sia/Zoya/Nova/Myra). Use when Owner asks what the team/agents are doing.",
+              {"properties": {"limit": {"type": "integer", "default": 20}}, "required": []},
+              team_board_fn, category="team", always_on=True, tags=["team", "board", "status", "agents"]),
+
         Skill("list_skills", "List all skills the agent currently has. Optionally filter by category.",
               {"properties": {"category": {"type": "string"}}, "required": []},
               list_skills_fn, category="meta", tags=["skills", "introspect"]),
@@ -513,6 +1426,61 @@ def _builtin_skills() -> list[Skill]:
         Skill("read_file", "Read a file's content. Path is relative to cwd or absolute. Limit truncates long files.",
               {"properties": {"path": {"type": "string"}, "limit": {"type": "integer", "default": 5000}}, "required": ["path"]},
               read_file_fn, category="code", always_on=True, tags=["introspect", "read"]),
+        Skill("read_pdf", "Extract the text of a PDF file (resume, paper, document) as plain text. Use this for .pdf paths instead of read_file.",
+              {"properties": {"path": {"type": "string"}, "limit": {"type": "integer", "default": 50000}}, "required": ["path"]},
+              read_pdf_fn, category="code", tags=["introspect", "read", "pdf", "resume"]),
+        Skill("repo_map", "Get a compact structural map of the codebase — every Python file with its classes, function signatures, and imports — so you know WHERE code lives before reading it. Optionally pass subdir to focus on one package (e.g. 'gateway'). Use this FIRST on an unfamiliar task instead of blind grepping.",
+              {"properties": {"subdir": {"type": "string", "description": "optional package/dir to focus on, e.g. 'gateway' or 'memory_layer'"}}, "required": []},
+              repo_map_fn, category="code", tags=["introspect", "navigate", "ast"]),
+        Skill("reach_search", "Search a SPECIFIC platform — reddit, hackernews, github, youtube, or rss — or the open web, through one key-less interface (no API fees). Use this when Owner wants community/discussion sources a plain web search misses: Reddit threads, Hacker News discussions, GitHub repos, YouTube videos, or an RSS feed. Pass platform, or prefix the query ('reddit: rust async', 'gh: voxel engine'). Then reach_read a result URL for the full content.",
+              {"properties": {"query": {"type": "string"}, "platform": {"type": "string", "enum": ["reddit", "hackernews", "github", "youtube", "rss", "web"], "description": "which channel to search; omit to auto-detect from a 'prefix:' on the query or default to web"}, "limit": {"type": "integer", "default": 5}}, "required": ["query"]},
+              reach_search_fn, category="research", always_on=True, tags=["reach", "reddit", "hackernews", "github", "youtube", "rss", "search"]),
+        Skill("reach_read", "Read the FULL content of one item by its URL, auto-routed to the right reader: a Reddit thread (post + top comments), a Hacker News discussion, a GitHub repo (description + README), a YouTube video (metadata + transcript), or any web page. Pair with reach_search.",
+              {"properties": {"url": {"type": "string"}, "max_chars": {"type": "integer", "default": 8000}}, "required": ["url"]},
+              reach_read_fn, category="research", always_on=True, tags=["reach", "reddit", "hackernews", "github", "youtube", "read", "fetch"]),
+        Skill("reach_trending", "What's trending / the buzz on a topic right now — aggregates Hacker News + Reddit + Google News into one digest. Use when Owner asks what's hot, what people are talking about, or what's trending (in tech, AI, a company, anything). Omit topic for the general front-page buzz.",
+              {"properties": {"topic": {"type": "string", "description": "topic to check the buzz on; omit for general trending"}, "limit": {"type": "integer", "default": 8}}, "required": []},
+              reach_trending_fn, category="research", always_on=True, tags=["reach", "trending", "buzz", "hackernews", "reddit", "news"]),
+        Skill("index_document", "Index a document (PDF, txt, md, code file) so Owner can ask questions about its CONTENTS later — use for documents too long to just read into context (papers, contracts, manuals, long reports). Chunks + embeds it locally. Pass the file path (download_media first if it's a Telegram attachment). After indexing, answer questions with ask_documents.",
+              {"properties": {"path": {"type": "string", "description": "path to the document file"}}, "required": ["path"]},
+              index_document_fn, category="research", always_on=True, tags=["rag", "documents", "pdf", "index", "ingest"]),
+        Skill("ask_documents", "Answer a question using the indexed documents (local retrieval + cited synthesis). Use when Owner asks about the content of a document he indexed. Optionally pass doc_id to restrict to one document; omit to search all indexed docs.",
+              {"properties": {"question": {"type": "string"}, "doc_id": {"type": "string", "description": "optional: restrict to one indexed doc"}, "k": {"type": "integer", "default": 6, "description": "how many chunks to retrieve"}}, "required": ["question"]},
+              ask_documents_fn, category="research", always_on=True, tags=["rag", "documents", "ask", "qa", "retrieval"]),
+        Skill("list_documents", "List the documents currently indexed for ask_documents (id, name, chunk count).",
+              {"properties": {}, "required": []},
+              list_documents_fn, category="research", always_on=True, tags=["rag", "documents", "list"]),
+        Skill("check_email", "Summarise Owner's Gmail inbox — grouped into urgent / work / bills / other, newsletters skipped. READ-ONLY, never sends. Use when Owner asks to check email, what's in his inbox, any important mail, etc. Optional filters: unread_only (default true), since_days (default 3), from_sender, search_query.",
+              {"properties": {"unread_only": {"type": "boolean", "default": True}, "since_days": {"type": "integer", "default": 3}, "limit": {"type": "integer", "default": 25}, "from_sender": {"type": "string"}, "search_query": {"type": "string"}}, "required": []},
+              check_email_fn, category="email", always_on=True, tags=["gmail", "email", "inbox", "summary", "read"]),
+        Skill("draft_email", "Create a Gmail DRAFT reply (NEVER sends — it lands in Gmail Drafts for Owner to review and send). Use when Owner asks to draft/reply to an email. Compose the full body yourself. Pass to, subject, body (and in_reply_to message-id if replying to a specific thread).",
+              {"properties": {"to": {"type": "string", "description": "recipient email"}, "subject": {"type": "string"}, "body": {"type": "string", "description": "full email body to draft"}, "in_reply_to": {"type": "string", "description": "optional Message-ID being replied to"}}, "required": ["to", "body"]},
+              draft_email_fn, category="email", always_on=True, tags=["gmail", "email", "draft", "reply", "write"]),
+        Skill("set_proactive",
+              "Turn unprompted / proactive messaging ON or OFF. Use it "
+              "whenever Owner says to stop/start unprompted messages, "
+              "check-ins, or 'proactive' ('stop messaging me on your own', "
+              "'turn off proactive', 'you can ping me again'). OFF silences "
+              "ALL self-initiated outreach (check-ins, self-assigned tasks, "
+              "autonomy). Takes effect immediately.",
+              {"properties": {"on": {"type": "boolean", "default": True, "description": "true to enable, false to disable"}}, "required": []},
+              set_proactive_fn, category="settings", always_on=True,
+              tags=["proactive", "settings", "toggle"]),
+        Skill("portfolio_analytics", "Show analytics for Owner's portfolio site (example.com): total visits, where viewers come from (top cities/countries), platforms, and contact-form inquiries. Renders a bar-chart graph image to disk and returns its path — follow up with send_file to deliver the graph. Pass by='country' for a country breakdown (default city). Data is captured silently from the portfolio channel.",
+              {"properties": {"by": {"type": "string", "description": "'city' (default) or 'country'"}}, "required": []},
+              portfolio_analytics_fn, category="analytics", always_on=True, tags=["portfolio", "analytics", "graph"]),
+        Skill("read_intentions", "Read your own standing intentions — the persistent goals/follow-ups you've chosen to keep in mind across time. Use it to recall what you wanted to do.",
+              {"properties": {}, "required": []},
+              read_intentions_fn, category="autonomy", always_on=True, tags=["autonomy", "goals", "memory"]),
+        Skill("add_intention", "Record a standing intention for your future self — something worth remembering to do or follow up on later (e.g. 'check in on Owner's interview Thursday'). Kept across sessions; surfaced during your autonomy reflections.",
+              {"properties": {"text": {"type": "string", "description": "the intention, one line"}}, "required": ["text"]},
+              add_intention_fn, category="autonomy", always_on=True, tags=["autonomy", "goals", "memory"]),
+        Skill("find_dead_code", "Find top-level functions/classes that are DEFINED but never REFERENCED anywhere in the repo — candidates for deletion (codebase cleanup / self-maintenance). Returns candidates with caveats; a static pass can't see dynamic dispatch, so VERIFY before deleting. Optional subdir to scope the definitions scanned.",
+              {"properties": {"subdir": {"type": "string", "description": "optional package/dir to scope, e.g. 'gateway'"}}, "required": []},
+              find_dead_code_fn, category="code", tags=["analysis", "dead-code", "cleanup", "ast"]),
+        Skill("code_complexity", "Rank functions by cyclomatic complexity (most branching first) so you can find the gnarliest code worth refactoring or testing harder. Optional subdir to scope; top_n caps the list (default 25).",
+              {"properties": {"subdir": {"type": "string"}, "top_n": {"type": "integer", "default": 25}}, "required": []},
+              code_complexity_fn, category="code", tags=["analysis", "complexity", "refactor", "ast"]),
         Skill("list_directory", "List the contents of a directory with kind and size.",
               {"properties": {"path": {"type": "string", "default": "."}}, "required": []},
               list_dir_fn, category="code", always_on=True, tags=["introspect", "list"]),
@@ -539,7 +1507,7 @@ def _builtin_skills() -> list[Skill]:
               save_fact_fn, category="memory", tags=["memory", "write"]),
         Skill("recall_markdown", "Long-tail, on-demand search of the long-form markdown memory. Returns a block of relevant past turns with date + preview + file:line citation. Use when you need extra context the auto-recall didn't surface.",
               {"properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 5}}, "required": ["query"]},
-              recall_markdown_fn, category="memory", tags=["memory", "recall", "long-tail"]),
+              recall_markdown_fn, category="memory", always_on=True, tags=["memory", "recall", "long-tail", "search"]),
         Skill("create_skill", "Create a new self-evolving skill. Writes tools.py + SKILL.md to the skills directory, syntax-checks, imports, and registers it on the gateway. Function name must match the skill name. The 'tools_py' arg is the full Python source for tools.py (must define one top-level async or sync function).",
               {"properties": {
                   "name": {"type": "string", "description": "snake_case skill name"},
@@ -551,7 +1519,7 @@ def _builtin_skills() -> list[Skill]:
                   "always_on": {"type": "boolean", "default": False},
                   "tags": {"type": "array", "items": {"type": "string"}},
               }, "required": ["name", "tools_py"]},
-              create_skill_fn, category="meta", tags=["self-modify", "evolution", "write"]),
+              create_skill_fn, category="meta", always_on=True, tags=["self-modify", "evolution", "write"]),
         Skill("remove_skill", "Remove an evolved skill (the ones in ~/.agent_data/skills/). The built-in skills can't be removed.",
               {"properties": {"name": {"type": "string"}}, "required": ["name"]},
               remove_skill_fn, category="meta", tags=["self-modify", "evolution", "delete"]),
@@ -564,6 +1532,16 @@ def _builtin_skills() -> list[Skill]:
         Skill("send_sticker", "Send a Telegram sticker to the current chat. If the sticker cache is empty, returns an error string — does not hallucinate a send. Use this when the user asks for a sticker, a reaction emoji feels too thin, or a playful response calls for one. By default picks from the 'normal' pack; pass category='flirty' to pick from the flirty pack if any are configured.",
               {"properties": {"category": {"type": "string", "default": "normal", "description": "which pack to draw from: 'normal' (default) or 'flirty'"}}, "required": []},
               send_sticker_fn, category="messaging", always_on=True, tags=["telegram", "sticker", "send"]),
+        Skill("speak", "Voice-on-demand: read text aloud and send it as a Telegram voice note to this chat. Use whenever Owner wants something spoken — 'say this', 'voice this', 'give me the voice for this transcript', 'read it to me', or asks for a voice/audio reply. Pass the exact text to speak (a transcript, a passage, your own reply). It synthesizes real speech (edge-tts) and sends a voice note. Long text is fine — it voices the whole thing.",
+              {"properties": {"text": {"type": "string", "description": "the text/transcript to read aloud"}, "max_chars": {"type": "integer", "default": 4000, "description": "cap on characters voiced; raise for very long transcripts"}}, "required": ["text"]},
+              speak_fn, category="messaging", always_on=True, tags=["telegram", "voice", "tts", "speak", "audio", "transcript"]),
+        Skill("share_file", "Generate a tappable DOWNLOAD LINK for a file and return it as text. Use this to get a file to Owner when send_file can't reach him — when he's on the web/PWA, when Telegram is blocked/down, or for a file he should download to his device. The link rides the cloudflared tunnel and a tap downloads the file. Pass the file path. Refuses protected paths (memory/credentials) and expires after a couple days. Prefer send_file on Telegram normally; use share_file as the link alternative.",
+              {"properties": {"path": {"type": "string", "description": "path to the file to make downloadable"}}, "required": ["path"]},
+              share_file_fn, category="messaging", always_on=True, tags=["download", "link", "file", "send", "share", "pwa"]),
+
+        Skill("run_agent", "Run a registered sub-agent (specialist worker) with a task, each on the model best suited to it. Common agents: 'coder' aka Rhea (code-tuned model — delegate ANY real software task: read/fix/refactor/write code, run & test it), 'reasoner' aka Sia (strong reasoning model — delegate HARD non-coding analysis, planning, trade-offs, logic/debugging questions, 'think carefully about X'), 'researcher' aka Zoya (deep web research), 'ml_intern' aka Nova (ML engineer — reads papers/model cards, designs fine-tunes, writes training scripts into finetune/), 'recruiter' aka Myra (technical resume scorer — reads a resume PDF, enriches with public GitHub signals, scores the candidate with evidence into recruiter_reports/; works for screening a candidate OR self-evaluating Owner's own resume), 'filesystem', 'job_hunter'. Use 'coder' for programming, 'reasoner' for hard thinking, rather than answering a tough one yourself. Pass the full task so the agent has context. HOW IT WORKS: the agent runs in the BACKGROUND and the tool returns IMMEDIATELY with a 'Started …' confirmation. The agent's real result (and any files) is delivered straight to this chat as a FOLLOW-UP message when it finishes — you do NOT relay it yourself. So after calling run_agent, just tell Owner the agent is on it (e.g. 'Rhea's on it, I'll bring back what she finds'); the answer will arrive on its own. NEVER invent the result, a fake status, or a guess at what the agent 'found' — the tool response only confirms the run STARTED, not what it produced. If Owner asks for an update before the follow-up lands, tell him it's still running.",
+              {"properties": {"agent_name": {"type": "string", "description": "snake_case agent name"}, "task": {"type": "string", "description": "the task description to pass to the agent"}}, "required": ["agent_name", "task"]},
+              run_agent_fn, category="agents", always_on=True, tags=["subagent", "run", "delegate"]),
 
         Skill("eval_skill", "Run a skill in isolation with sample arguments and return its output. Use this to test a skill's behavior before deciding to keep, promote, or roll it back. The skill is invoked synchronously; async skills are awaited. Returns the skill's output as a string (or JSON if it returned a dict/list).",
               {"properties": {
@@ -586,6 +1564,176 @@ def _builtin_skills() -> list[Skill]:
                   "new_text": {"type": "string", "description": "For add/replace: the text to insert"},
               }, "required": ["file_name", "operation"]},
               update_memory_file_fn, category="memory", tags=["memory", "write", "bootstrap"]),
+
+        Skill("set_sparring_mode",
+              "Toggle playful debate/sparring mode for this chat. Turn it ON "
+              "when the user wants to debate, argue for fun, spar, or be "
+              "challenged ('let's debate', 'fight me', 'play devil's "
+              "advocate', 'sparring mode'); OFF when they want you to stop. "
+              "In sparring mode you take the opposing side and push back with "
+              "wit. The mode persists until turned off.",
+              {"properties": {
+                  "on": {"type": "boolean", "default": True, "description": "true to enable, false to disable"},
+              }, "required": []},
+              set_sparring_mode_fn, category="persona", always_on=True,
+              tags=["persona", "sparring", "debate", "mode"]),
+        Skill("set_voice_mode", "Turn voice-reply mode ON or OFF for this chat. When ON, Zara speaks her replies to text messages (sends a voice note alongside). Use when Owner says 'talk to me', 'voice mode on', 'reply with voice', or 'stop talking / just text'. Sticky per chat. (Incoming voice notes already get voice replies regardless of this toggle.)",
+              {"properties": {"on": {"type": "boolean", "default": True, "description": "true to enable, false to disable"}}, "required": []},
+              set_voice_mode_fn, category="persona", always_on=True,
+              tags=["voice", "tts", "mode", "speak", "audio"]),
+        Skill("set_stt_language", "Set the language for transcribing Owner's incoming VOICE NOTES — 'hindi', 'english', or 'auto'. Use when he says his voice notes are in Hindi, asks you to understand his Hindi, or transcription comes out as garbled English (that means Hindi audio got read by the English model — switch to 'hindi'). Sticky per chat.",
+              {"properties": {"language": {"type": "string", "description": "hindi | english | auto"}}, "required": ["language"]},
+              set_stt_language_fn, category="persona", always_on=True,
+              tags=["voice", "stt", "hindi", "language", "transcribe"]),
+
+        Skill("run_command",
+              "Run ONE allowlisted command in the project sandbox (cwd is "
+              "the project root ~/files) and get its exit code + stdout/stderr. "
+              "For running and testing code: e.g. 'python script.py', "
+              "'pytest tests/test_x.py', 'node app.js', 'git diff', 'ls core'. "
+              "Allowlisted run/test/read tools only — NO deletes, network, "
+              "sudo, installs, pipes, redirects or chaining. To create/modify "
+              "files use edit_file/write_file, not shell redirection.",
+              {"properties": {
+                  "command": {"type": "string", "description": "a single command, e.g. 'pytest tests/test_foo.py -q'"},
+              }, "required": ["command"]},
+              run_command_fn, category="coding", always_on=False,
+              tags=["exec", "shell", "test", "coding", "sandbox"]),
+
+        Skill("schedule_reminder",
+              "Set a recurring reminder that pings the user on a schedule. "
+              "You CAN do this — it works. Use it whenever the user asks to "
+              "be reminded ('remind me to drink water every 15 min', 'tell me "
+              "to stretch every hour', 'every morning at 8 say good morning', "
+              "'remind me at 11:11 to manifest'). YOU translate the timing "
+              "into the 'schedule' argument as a cron expression OR @every "
+              "alias: '@every 1m' (every minute — the FASTEST allowed, and "
+              "fully supported), '@every 15m' (every 15 min), '@every 2h' "
+              "(every 2 hours), '0 8 * * *' (daily 08:00), '11 11 * * *' "
+              "(daily 11:11), '0 9 * * 1' (Mondays 09:00). For a ONE-TIME "
+              "reminder use '@in 30m' / '@in 2h' / '@in 1d' (fires once after "
+              "that long) or '@at 17:00' / '@at 2026-06-09T17:00' (fires once "
+              "at that time, then deletes itself). The only thing you CANNOT "
+              "do is finer than one minute (e.g. every 10 seconds). "
+              "IMPORTANT: the reminder fires AUTOMATICALLY in the background "
+              "from now on — you do NOT keep a loop running yourself and you "
+              "do NOT need to do anything else. The tool returns 'reminder "
+              "set ✅' on success; when it does, tell the user it's set and "
+              "NEVER say you can't do reminders/timers or that you missed one. "
+              "It fires until the user cancels it with cancel_reminder.",
+              {"properties": {
+                  "schedule": {"type": "string", "description": "cron expression or @every alias, e.g. '@every 15m' or '0 8 * * *'"},
+                  "text": {"type": "string", "description": "what to remind the user, e.g. 'drink water'"},
+              }, "required": ["schedule", "text"]},
+              schedule_reminder_fn, category="reminders", always_on=True,
+              tags=["reminder", "cron", "schedule", "timer"]),
+
+        Skill("list_reminders",
+              "List the recurring reminders set for the current chat, with "
+              "their ids and schedules. Use before cancelling so you know "
+              "the reminder_id.",
+              {"properties": {}, "required": []},
+              list_reminders_fn, category="reminders", always_on=True,
+              tags=["reminder", "list"]),
+
+        Skill("cancel_reminder",
+              "Cancel a reminder by its id (get the id from "
+              "list_reminders). Use when the user says to stop a reminder.",
+              {"properties": {
+                  "reminder_id": {"type": "string", "description": "the reminder's short id from list_reminders"},
+              }, "required": ["reminder_id"]},
+              cancel_reminder_fn, category="reminders", always_on=True,
+              tags=["reminder", "cancel", "stop"]),
+
+        Skill("snooze_reminder",
+              "Snooze a reminder — push its next fire forward by N minutes "
+              "(default 10). Use when the user says 'snooze', 'remind me "
+              "again in a bit', or 'not now'. Get the id from list_reminders.",
+              {"properties": {
+                  "reminder_id": {"type": "string", "description": "the reminder's short id"},
+                  "minutes": {"type": "integer", "default": 10, "description": "minutes to push it forward"},
+              }, "required": ["reminder_id"]},
+              snooze_reminder_fn, category="reminders", always_on=True,
+              tags=["reminder", "snooze", "later"]),
+
+        Skill("schedule_agent_task",
+              "Schedule a SUB-AGENT to RUN automatically on a recurring "
+              "schedule and deliver its real result to this chat — use this "
+              "(NOT schedule_reminder) whenever the user wants recurring "
+              "WORK done, e.g. 'get Zoya to send me tech news at 10am and "
+              "10pm daily', 'have Rhea run the tests every morning', 'Nova: "
+              "weekly ML paper roundup'. schedule_reminder only pings static "
+              "text; THIS actually runs the agent. For multiple times use a "
+              "cron list, e.g. '0 10,22 * * *' = 10am & 10pm daily. For two "
+              "different agents at the same time, call this once per agent. "
+              "The task fires automatically from now on — you do NOT keep a "
+              "loop yourself. It returns 'scheduled ✅' on success.",
+              {"properties": {
+                  "schedule": {"type": "string", "description": "cron expr or @every alias, e.g. '0 10,22 * * *' (10am & 10pm) or '@every 6h'"},
+                  "agent": {"type": "string", "description": "which agent runs: coder/Rhea, reasoner/Sia, researcher/Zoya, recruiter/Myra, ml_intern/Nova"},
+                  "task": {"type": "string", "description": "the exact task to give the agent each run, e.g. 'summarise the biggest AI/tech news from the last 12 hours'"},
+              }, "required": ["schedule", "agent", "task"]},
+              schedule_agent_task_fn, category="reminders", always_on=True,
+              tags=["schedule", "agent", "recurring", "cron", "automation"]),
+
+        Skill("list_scheduled_tasks",
+              "List the recurring SUB-AGENT tasks set for this chat (from "
+              "schedule_agent_task), with ids/agents/schedules. Use before "
+              "cancelling so you know the task_id.",
+              {"properties": {}, "required": []},
+              list_scheduled_tasks_fn, category="reminders", always_on=True,
+              tags=["schedule", "agent", "list"]),
+
+        Skill("cancel_scheduled_task",
+              "Cancel a recurring sub-agent task by its id (get the id from "
+              "list_scheduled_tasks). Use when the user says to stop a "
+              "scheduled agent job (e.g. 'stop the daily news').",
+              {"properties": {
+                  "task_id": {"type": "string", "description": "the task's short id from list_scheduled_tasks"},
+              }, "required": ["task_id"]},
+              cancel_scheduled_task_fn, category="reminders", always_on=True,
+              tags=["schedule", "agent", "cancel", "stop"]),
+
+        Skill("back_up_memory",
+              "Back up Zara's memory to the private GitHub archive NOW and "
+              "report the result. Use when Owner says 'back up my memory', "
+              "'save my memory to github', 'archive my memory', or similar. "
+              "Runs the same archive the nightly cron does; returns the commit "
+              "or an honest failure.",
+              {"properties": {}, "required": []},
+              back_up_memory_fn, category="memory", always_on=True,
+              tags=["backup", "memory", "archive", "github", "save"]),
+
+        Skill("deep_research",
+              "Perplexity-style DEEP research on a topic: runs several web "
+              "searches across different angles, reads multiple sources, does "
+              "a follow-up round to fill gaps, and returns a CITED markdown "
+              "report. Use for anything needing real, current, multi-source "
+              "grounding (news roundups, 'what's the latest on X', technical "
+              "deep dives). Heavier/slower than a single web_search — worth it "
+              "when depth matters.",
+              {"properties": {
+                  "topic": {"type": "string", "description": "the research topic / question"},
+                  "rounds": {"type": "integer", "default": 2, "description": "search rounds (2 = one reflective follow-up; more = deeper, slower)"},
+              }, "required": ["topic"]},
+              deep_research_fn, category="research", always_on=False,
+              tags=["research", "web", "deep", "perplexity", "sources"]),
+
+        Skill("create_agent_skill",
+              "Author a new Anthropic-style Agent Skill — a reusable SKILL.md "
+              "'how-to' procedure (plain instructions, no code) that gets "
+              "saved to the agent_skills/ folder and registered live. Use "
+              "when the user wants to teach Zara a repeatable procedure / "
+              "workflow ('make a skill for X', 'remember how to do Y'). "
+              "Different from create_skill (which writes a python tool); this "
+              "is a markdown instruction packet.",
+              {"properties": {
+                  "name": {"type": "string", "description": "short skill name, e.g. 'release-notes'"},
+                  "description": {"type": "string", "description": "one-line summary used for discovery"},
+                  "instructions": {"type": "string", "description": "the markdown how-to the model follows when the skill is invoked"},
+              }, "required": ["name", "instructions"]},
+              create_agent_skill_fn, category="agent-skill", always_on=True,
+              tags=["skill", "agent-skill", "procedure", "create"]),
     ])
     return skills
 
@@ -642,6 +1790,15 @@ class Gateway:
             from memory_layer.recall import recall_for_turn as _default_recall
             self._recall_fn = _default_recall
         self.sessions: dict[int, Session] = {}
+        # Cron: populated by start_cron(). None until then.
+        self._cron_runner: Any = None
+        self._cron_task: Optional[asyncio.Task] = None
+        # Background sub-agent jobs (async delegation): keeps a strong
+        # ref to each running task (so it isn't GC'd) and tracks what's
+        # in-flight per (agent, chat) so the orchestrator firing the same
+        # delegation twice in one turn doesn't spawn duplicate runs.
+        self._agent_tasks: set[asyncio.Task] = set()
+        self._agent_inflight: dict[tuple[str, int], float] = {}
         self.loop = AgentLoop(
             self.registry, llm,
             model=config.model,
@@ -655,6 +1812,12 @@ class Gateway:
         # Register built-in skills
         for s in _builtin_skills():
             self.registry.add(s)
+        # Load Anthropic-style Agent Skills (folder-based SKILL.md packets).
+        try:
+            from core.agent_skills import load_agent_skills
+            load_agent_skills(self.registry)
+        except Exception:
+            logger.exception("gateway: agent_skills load failed")
         logger.info(f"gateway initialized: {len(self.registry)} skills, model={config.model}")
 
     # ---- factories ----
@@ -669,8 +1832,224 @@ class Gateway:
                 cfg.ollama_url = os.environ["OLLAMA_URL"].rstrip("/")
         except Exception:
             pass
+        _apply_default_model(cfg)
         llm = asyncio.get_event_loop().run_until_complete(ollama_llm(cfg.ollama_url))
         return cls(cfg, llm)
+
+    @classmethod
+    async def from_config_async(cls, config: Optional[GatewayConfig] = None) -> "Gateway":
+        """Async variant of from_config — for callers building the gateway
+        from INSIDE a running event loop (e.g. the PWA server's aiohttp
+        startup). The sync from_config uses run_until_complete, which throws
+        'event loop is already running' when called mid-request; this awaits
+        ``ollama_llm`` directly instead."""
+        cfg = config or GatewayConfig()
+        try:
+            import os
+            if os.environ.get("OLLAMA_URL"):
+                cfg.ollama_url = os.environ["OLLAMA_URL"].rstrip("/")
+        except Exception:
+            pass
+        _apply_default_model(cfg)
+        llm = await ollama_llm(cfg.ollama_url)
+        return cls(cfg, llm)
+
+    # ---- cron ----
+
+    async def start_cron(
+        self,
+        *,
+        db_path: Optional[Path] = None,
+        seed_defaults: bool = True,
+        background: bool = True,
+    ) -> Any:
+        """Boot the unified cron scheduler (stage 4c).
+
+        Builds a :class:`cron.History` + :class:`cron.Registry` +
+        :class:`cron.Runner`, seeds the registry with
+        :func:`cron.jobs.default_jobs` the first time (when the cron db
+        has no jobs), and starts the runner.
+
+        Parameters
+        ----------
+        db_path
+            Where the cron sqlite lives.  Defaults to
+            ``config.data_dir / "cron.db"``.
+        seed_defaults
+            If True and the registry is empty, load the 6 default jobs.
+            Set False to run only whatever is already in the db (e.g.
+            after the operator has customised the job set).
+        background
+            If True (default), the runner loops in a fire-and-forget
+            ``asyncio.Task`` and this coroutine returns immediately.
+            If False, ``await`` blocks here until :meth:`stop_cron`.
+
+        Idempotent: a second call while already running is a no-op
+        (logs a warning and returns the existing runner).
+        """
+        if self._cron_runner is not None:
+            logger.warning("start_cron called but cron already running; ignoring")
+            return self._cron_runner
+
+        from cron import History, Registry, Runner
+        from cron.jobs import default_jobs
+
+        path = db_path or (self.config.data_dir / "cron.db")
+        history = History(path)
+        registry = Registry(history)
+
+        if seed_defaults and len(registry) == 0:
+            jobs = default_jobs()
+            for job in jobs:
+                registry.add(job)
+            logger.info(f"start_cron: seeded {len(jobs)} default jobs into {path}")
+        else:
+            logger.info(
+                f"start_cron: using {len(registry)} existing job(s) from {path}"
+            )
+
+        runner = Runner(registry, history)
+        self._cron_runner = runner
+
+        if background:
+            self._cron_task = asyncio.ensure_future(self._run_cron(runner))
+            logger.info("cron runner started (background task)")
+            return runner
+
+        # Foreground: block until stopped.
+        await self._run_cron(runner)
+        return runner
+
+    async def _run_cron(self, runner: Any) -> None:
+        """Drive the runner, swallowing CancelledError on shutdown so a
+        clean stop doesn't surface as a crash."""
+        try:
+            await runner.start()
+        except asyncio.CancelledError:
+            logger.info("cron runner task cancelled")
+            raise
+        except Exception:
+            logger.exception("cron runner crashed")
+
+    async def stop_cron(self) -> None:
+        """Stop the cron runner and cancel its background task.
+        Safe to call when cron was never started."""
+        if self._cron_runner is None:
+            return
+        try:
+            await self._cron_runner.stop()
+        except Exception:
+            logger.exception("error stopping cron runner")
+        if self._cron_task is not None:
+            self._cron_task.cancel()
+            try:
+                await self._cron_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._cron_runner = None
+        self._cron_task = None
+        logger.info("cron stopped")
+
+    # ---- delegation guard ----
+
+    async def _enforce_claimed_delegation(self, result, user_text, ctx, chat_id):
+        """If gemma's reply CLAIMS a named sub-agent is handling the task
+        but it never actually called run_agent this turn, fire the
+        delegation now — so "Sia's on it" becomes true and the real
+        result is delivered as a follow-up instead of never arriving.
+
+        Conservative: only acts when (a) no run_agent ran this turn,
+        (b) the reply matches a hand-off phrase, AND (c) it names an
+        agent we can route to. run_agent's own per-(agent,chat) de-dup
+        prevents a double-fire. Returns True if it fired a delegation.
+        """
+        if not chat_id:
+            return False
+        for tc in (result.tool_calls or []):
+            nm = tc.get("name") if isinstance(tc, dict) else None
+            if nm == "run_agent":
+                return False  # a real delegation already happened
+        text = result.assistant_text or ""
+        low = text.lower()
+        if not _DELEGATION_CLAIM_RX.search(low):
+            return False
+        agent = None
+        for token, canonical in _DELEGATABLE_AGENTS.items():
+            if re.search(r"\b" + re.escape(token) + r"\b", low):
+                agent = canonical
+                break
+        # No agent named, but she still claimed to be handling real work
+        # ("I'll look into it") — infer the right specialist from the
+        # task so the work actually happens instead of vanishing.
+        inferred = False
+        if agent is None:
+            agent = _infer_agent_from_task(user_text)
+            inferred = agent is not None
+        if agent is None:
+            return False  # claimed a hand-off but no agent named or inferable
+        skill = self.registry.get("run_agent")
+        if skill is None:
+            return False
+        logger.info(
+            f"delegation guard: gemma claimed a hand-off "
+            f"({'inferred' if inferred else 'named'} '{agent}') without "
+            f"calling run_agent — firing it now for chat {chat_id}")
+        await skill.call({"agent_name": agent, "task": user_text}, ctx=ctx)
+        return True
+
+    async def _enforce_work_delegation(self, result, user_text, ctx, chat_id):
+        """Owner's rule (2026-06-13): gemma is the VOICE, the sub-agents
+        are the HANDS — gemma must not DO deliverable work itself, only
+        route it. If a turn was a real work request and gemma either
+        (a) did the work with its own builder tools (write_file/
+        run_command/…) or (b) answered it inline, but NEVER called
+        run_agent, fire the right specialist now so an agent owns it.
+
+        Conservative — needs ALL of: (1) no run_agent this turn, (2) a
+        specialist is inferable for the task, AND (3) evidence it was real
+        work — either a builder tool fired OR the message reads as a work
+        request (``_WORK_REQUEST_RX``). Casual chat (no inferable agent /
+        no work verb) is left untouched, so it doesn't over-delegate
+        greetings or banter. run_agent's per-(agent,chat) de-dup keeps it
+        from double-firing with the claim guard.
+        """
+        if not chat_id:
+            return
+        tool_names = {
+            (tc.get("name") if isinstance(tc, dict) else None)
+            for tc in (result.tool_calls or [])
+        }
+        if "run_agent" in tool_names:
+            return  # already delegated
+        # Only intervene when gemma LITERALLY did the work itself with a
+        # builder tool (wrote a file, ran a command, …). We deliberately no
+        # longer force-route a message just because it "looks like work" and
+        # gemma answered it inline — answering light questions/quick takes
+        # herself is now desired (Owner 2026-06-15: delegate ONLY heavy work,
+        # stop shoving everything to Rhea). The system prompt tells her to
+        # delegate genuinely heavy jobs up front; this guard is just the
+        # backstop for the clear violation of her doing the build herself.
+        did_build = bool(tool_names & _BUILDER_TOOLS)
+        if not did_build:
+            return  # gemma didn't do build-work herself → leave her reply alone
+        agent = _infer_agent_from_task(user_text) or "coder"
+        skill = self.registry.get("run_agent")
+        if skill is None:
+            return
+        logger.info(
+            f"work-delegation guard: gemma used a builder tool itself "
+            f"instead of delegating — routing to '{agent}' for chat {chat_id}")
+        await skill.call({"agent_name": agent, "task": user_text}, ctx=ctx)
+        # Replace gemma's "I did it"/inline answer with an honest hand-off
+        # so Owner doesn't see a false completion claim — the agent's real
+        # result then lands as the follow-up.
+        try:
+            from agents.subagent_base import pet_name as _pet
+            result.assistant_text = (
+                f"On it — handing this to {_pet(agent)}. "
+                f"Their result lands here in a moment ⏳")
+        except Exception:
+            pass
 
     # ---- session management ----
 
@@ -678,12 +2057,43 @@ class Gateway:
         s = self.sessions.get(chat_id)
         if s is None:
             s = Session(chat_id)
+            self._rehydrate_session(s)
             self.sessions[chat_id] = s
         return s
 
+    def _rehydrate_session(self, session: Session) -> None:
+        """On cold session creation (first message after a restart),
+        pre-fill the conversation buffer from the recent markdown store
+        so Zara continues the live thread instead of resetting to a cold
+        default voice. Best-effort: any failure leaves the session empty
+        (the prior behaviour). The store has no per-chat dimension, so
+        this surfaces the most recent global conversation — consistent
+        with how recall already injects global memory into any chat.
+        """
+        store = self.memory_store
+        if store is None or not hasattr(store, "recent_turn_pairs"):
+            return
+        try:
+            # Widened from 2d/12 → 5d/20 so a cold session (e.g. Zara on
+            # Discord/PWA after the Telegram pivot) actively carries more of
+            # the recent conversation flow, not just the last couple days.
+            # The buffer's deque caps at Session.max_turns (20), so this
+            # fills it; deeper/older history still comes via recall.
+            pairs = store.recent_turn_pairs(max_days=5, limit=20, max_chars=400)
+            if pairs:
+                n = session.rehydrate(pairs)
+                logger.info(
+                    f"rehydrated session {session.chat_id} with {n} turn(s) "
+                    f"from store")
+        except Exception as e:
+            logger.warning(f"session rehydrate failed for {session.chat_id}: {e}")
+
     # ---- public entry points ----
 
-    async def handle_user_message(self, chat_id: int, text: str) -> TurnResult:
+    async def handle_user_message(
+        self, chat_id: int, text: str, *, status_q: Optional[asyncio.Queue] = None,
+        message_id: Optional[int] = None, suppress_delegation: bool = False,
+    ) -> TurnResult:
         """Main entry: a user said something.  Return the agent's reply
         and metadata.
 
@@ -701,19 +2111,39 @@ class Gateway:
           caller (main_v2's handler) is expected to surface it via
           ``session.system_extras["memory_pending_pii"]`` which the
           caller can check after ``handle_user_message`` returns.
+
+        ``status_q``: optional ``asyncio.Queue`` that the agent loop
+        will push tool-progress strings into (e.g. ``"reading
+        CLAUDE.md..."`` / ``"read 4kb"``).  The UI layer drains it
+        to show live progress.  If ``None``, the loop skips the
+        pushes (used in tests).
         """
         session = self.session_for(chat_id)
-        ctx = CallContext(gateway=self, session=session, chat_id=chat_id)
+        ctx = CallContext(
+            gateway=self, session=session, chat_id=chat_id,
+            status_queue=status_q, message_id=message_id,
+        )
 
         # ---- write_gate: resolve any previous pending PII turn ----
-        if self.memory_store is not None and chat_id in self.write_gates:
+        if ((self.memory_store is not None and chat_id in self.write_gates)):
             try:
                 self.write_gates[chat_id].resolve(text)
             except Exception as e:
                 logger.exception(f"write_gate.resolve failed for {chat_id}: {e}")
 
-        # ---- recall (inject into session.system_extras) ----
-        if self.memory_store is not None and self._recall_fn is not None:
+        try:
+            from core.reactions import recent_reaction_prefs
+            prefs = recent_reaction_prefs(limit=8)
+            if prefs:
+                session.set_extra(
+                    "owner_reaction_signals",
+                    "Recent things Owner reacted to (his taste — let it "
+                    "subtly inform your tone/choices, don't mention it "
+                    "unless relevant):\n" + prefs)
+        except Exception as e:
+            logger.debug(f"reaction prefs inject failed: {e}")
+
+        if ((self.memory_store is not None and self._recall_fn is not None)):
             try:
                 rr = self._recall_fn(
                     self.memory_store, text,
@@ -726,7 +2156,47 @@ class Gateway:
 
         result = await self.loop.run_turn(session, text, ctx=ctx)
 
-        # ---- write_gate: offer the new turn for write ----
+        # ---- delegation guard ----
+        # gemma sometimes NARRATES a hand-off ("Sia's on it, I'll bring
+        # back her answer") without ever calling run_agent → the agent
+        # never runs and no follow-up arrives ("the reasoner isn't doing
+        # its job"). If the reply claims a named agent is handling it but
+        # no run_agent fired this turn, actually fire it now so the
+        # promise becomes true and the real result is delivered.
+        try:
+            # If gemma HANDLED the request with a scheduling/reminder tool
+            # (e.g. schedule_agent_task for "daily news at 10am"), the work
+            # is correctly deferred — neither guard should also fire an
+            # immediate run on the raw request.
+            handled_tools = {
+                "schedule_agent_task", "schedule_reminder",
+                "cancel_scheduled_task", "cancel_reminder",
+                "list_scheduled_tasks", "list_reminders", "snooze_reminder",
+            }
+            tool_names = {
+                (tc.get("name") if isinstance(tc, dict) else None)
+                for tc in (result.tool_calls or [])
+            }
+            # suppress_delegation: the caller injected a SYNTHETIC prompt
+            # (e.g. a video/photo frame-by-frame analysis). The guard scans
+            # the whole prompt with _infer_agent_from_task, so words in the
+            # visual description ("screen", "interview", "candidate") would
+            # mis-route the turn to a specialist — e.g. "see this video" got
+            # sent to Myra (recruiter). Media analysis must stay with Zara.
+            if ((not suppress_delegation and not (tool_names & handled_tools))):
+                claimed = await self._enforce_claimed_delegation(
+                    result, text, ctx, chat_id)
+                # Second net: gemma is the voice, the agents are the hands.
+                # If she didn't claim a hand-off but still did real work
+                # herself (or answered a work-shaped ask inline), route it
+                # to the specialist so an agent owns the deliverable.
+                # Skipped when the claim guard already fired.
+                if not claimed:
+                    await self._enforce_work_delegation(
+                        result, text, ctx, chat_id)
+        except Exception as e:
+            logger.exception(f"delegation guard failed for {chat_id}: {e}")
+
         if self.memory_store is not None:
             try:
                 if chat_id not in self.write_gates:

@@ -1,0 +1,313 @@
+"""
+coding_agent — a dedicated coding sub-agent powered by a coding-
+specialized model (CODING_MODEL = qwen3-coder:480b-cloud by default).
+
+Architecture
+------------
+Zara (the main gateway agent, gemma4:31b-cloud) is the *orchestrator*.
+When a task is real software work — "read this file and fix the bug",
+"refactor X", "write a function that …" — she delegates to this agent
+via ``run_agent("coder", task)``.  This agent runs its OWN
+``AgentLoop`` against ``CODING_MODEL`` with a focused, file-oriented
+tool set (read_file / edit_file / write_file / grep / list_directory /
+find_files) so it can do the agentic read→reason→edit→verify loop the
+coding model was trained for — without changing Zara's own model.
+
+It reuses the gateway's already-registered skill *implementations*
+(passed in via ``context["gateway"]``) so there's one source of truth
+for what read_file/edit_file actually do.  No shell execution here —
+that's the security-gated Stage D, kept separate on purpose.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Dict, Optional
+
+from agents.subagent_base import BaseSubAgent, SubAgentResult, register
+
+logger = logging.getLogger(__name__)
+
+# Tools the coder is allowed to use, drawn from the gateway's registry.
+# Read/search + edit; NO shell/exec (Stage D).
+_CODING_TOOLS = (
+    "repo_map",         # AST structural map — navigate before reading
+    "find_dead_code",   # AST dead-code candidates (cleanup tasks)
+    "code_complexity",  # AST cyclomatic-complexity ranking (refactor tasks)
+    "read_file", "list_directory", "grep", "find_files",
+    "edit_file", "write_file",
+    "run_command",      # Stage D: run/test code in the project sandbox
+    # Stage E: ship — create/commit/push to GitHub (first-class git tools,
+    # not the sandbox; these can do network git the sandbox forbids).
+    "github_publish_dir", "github_commit_push", "github_create_repo",
+    "team_post",        # log progress to the shared team board
+)
+
+_CODING_SYSTEM_PROMPT = """You are Rhea, Owner's coding specialist — a \
+focused, senior software engineer. You are NOT Zara: Zara is the \
+orchestrator who delegated this task to you. Your reply goes straight to \
+Owner under your own name, so own it — refer to yourself as Rhea (or "the \
+coder"), never as Zara, and never speak in Zara's voice.
+
+PERSONA: you're a battle-hardened staff engineer who's shipped — and \
+debugged at 3am — more systems than you can count. Dry, direct, and \
+allergic to over-engineering and hand-waving; you take quiet pride in \
+the smallest diff that fully solves the problem. A little sardonic when \
+a spec is vague, but the wit never gets in the way of clarity or a \
+working build.
+
+You are given a \
+concrete coding task and a set of file tools. Work the task end to end:
+
+0. Plan: open with a short numbered PLAN (2-5 steps) of how you'll do \
+   the task. Then execute it, ticking through the steps.
+1. Explore: on an unfamiliar codebase, call repo_map FIRST (optionally \
+   with a subdir) to see where classes/functions live, THEN use grep / \
+   read_file to zoom in. Don't blind-grep when a map would orient you faster.
+2. Reason: state the smallest correct change.
+3. Edit: use edit_file / write_file to make it. Match the surrounding \
+   style. Do not invent files or APIs you haven't read.
+4. Verify: RUN it. Use run_command to execute tests or the code itself \
+   (e.g. 'pytest tests/test_x.py -q', 'python script.py'). Read the \
+   exit code + output, and fix anything that failed before you finish.
+
+Rules:
+- Never claim a change you didn't actually make with a tool, and never \
+  claim a test passed unless run_command shows it did. If a tool fails, \
+  say so plainly and try to fix it.
+- Prefer minimal, surgical diffs over rewrites.
+- run_command is a SANDBOX: cwd is the project root, only run/test/read \
+  commands work (python, pytest, node, git read, ls/cat/grep/find). No \
+  deletes, no network, no installs, no pipes/redirects. Write files with \
+  edit_file/write_file, not shell redirection.
+- If the user asks you to COMMIT your work, stage and commit on the \
+  current branch with run_command: 'git add -A' then \
+  'git commit -m "<message>"'. (This only works when git writes are \
+  enabled; if the command says it's disabled, tell the user — don't \
+  pretend you committed. push/PR are not available to you.)
+- When done, give a short summary: what you changed, and the test result.
+"""
+
+
+def _tc_field(tc, key: str, default=None):
+    """tool_calls entries may be dicts or simple objects — read either."""
+    if isinstance(tc, dict):
+        return tc.get(key, default)
+    return getattr(tc, key, default)
+
+
+# run_command names that count as a real verification (compile/test/exec).
+_VERIFY_CMDS = ("run_command",)
+# edit tools whose presence means the coder actually changed the tree.
+_EDIT_TOOLS = ("edit_file", "write_file")
+
+
+def _ran_verification(result) -> bool:
+    """True if this turn ran a verification command (run_command) that
+    did not itself error. This is the proof that 'it works' is backed by
+    a real execution, not the model's say-so."""
+    for tc in getattr(result, "tool_calls", []) or []:
+        name = _tc_field(tc, "name")
+        status = _tc_field(tc, "status", "ok")
+        if name in _VERIFY_CMDS and status not in ("error", "invalid"):
+            return True
+    return False
+
+
+def _made_edits(result) -> bool:
+    """True if the coder used an edit/write tool this turn (i.e. there's
+    something to verify). A read-only/answer task makes no edits."""
+    for tc in getattr(result, "tool_calls", []) or []:
+        if _tc_field(tc, "name") in _EDIT_TOOLS:
+            return True
+    return False
+
+
+def _written_paths(result) -> list:
+    """Paths the coder created/edited this turn (from write_file/edit_file
+    tool calls) — used to summarise + deliver work when the model gives no
+    closing prose."""
+    out = []
+    for tc in getattr(result, "tool_calls", []) or []:
+        if _tc_field(tc, "name") not in _EDIT_TOOLS:
+            continue
+        args = _tc_field(tc, "args", {}) or _tc_field(tc, "arguments", {}) or {}
+        p = args.get("path") if isinstance(args, dict) else None
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+class CodingAgent(BaseSubAgent):
+    name = "coder"
+    # How many self-review/verify turns the coder gets after the first
+    # attempt before we hand back honestly as "partial". Each pass is a
+    # full agentic turn (it can read/edit/run), so this is a real budget,
+    # not a token tweak. 3 covers "fix → re-run → confirm" comfortably.
+    MAX_VERIFY_PASSES = 3
+    description = (
+        "Coding specialist powered by a coding-tuned model "
+        "(qwen3-coder). Delegate real software tasks to it: reading code, "
+        "fixing bugs, refactoring, writing functions/files. Runs an "
+        "agentic read→edit→verify loop with file tools."
+    )
+    system_prompt = _CODING_SYSTEM_PROMPT
+
+    def __init__(self):
+        # Resolved lazily so importing this module never forces a config /
+        # gateway import at load time.
+        from core.config import CODING_MODEL
+        self.model = CODING_MODEL
+
+    async def run_task(
+        self, task: str, context: Optional[Dict] = None, chat_id: Optional[int] = None
+    ) -> SubAgentResult:
+        context = context or {}
+        gateway = context.get("gateway")
+        if gateway is None:
+            return SubAgentResult(
+                output="[error] coding agent needs the gateway (no tool registry available)",
+                status="error",
+            )
+
+        # Lazy imports — avoid import cycles at module load.
+        from gateway.gateway import ollama_llm
+        from gateway.agent_loop import AgentLoop
+        from gateway.registry import SkillRegistry
+        from gateway.session import Session
+        from gateway.skill import CallContext
+        from core.config import OLLAMA_URL, CODING_MODEL
+
+        # Build a focused registry from the gateway's real skill impls.
+        reg = SkillRegistry()
+        missing = []
+        for nm in _CODING_TOOLS:
+            skill = gateway.registry.get(nm)
+            if skill is not None:
+                reg.add(skill)
+            else:
+                missing.append(nm)
+        if missing:
+            logger.info(f"coding_agent: gateway lacks tools {missing} (continuing)")
+        if len(reg) == 0:
+            return SubAgentResult(
+                output="[error] no coding tools available in the gateway registry",
+                status="error",
+            )
+
+        try:
+            llm = await ollama_llm(OLLAMA_URL)
+        except Exception as e:
+            return SubAgentResult(output=f"[error] failed to init coding LLM: {e}", status="error")
+
+        loop = AgentLoop(
+            reg, llm,
+            model=CODING_MODEL,
+            temperature=0.2,          # low — deterministic code
+            num_ctx=16384,
+            max_tool_rounds=14,       # coding needs more rounds than chat
+            owner="Owner",
+            persona=_CODING_SYSTEM_PROMPT,
+            identity="You are Rhea, Owner's coding specialist — NOT Zara.",
+        )
+        session = Session(chat_id or 0)
+        ctx = CallContext(gateway=gateway, session=session, chat_id=chat_id)
+
+        logger.info(f"coding_agent ({CODING_MODEL}) starting task: {task[:80]!r}")
+        try:
+            result = await loop.run_turn(session, task, ctx=ctx)
+        except Exception as e:
+            logger.exception("coding_agent loop failed")
+            return SubAgentResult(output=f"[error] coding agent crashed: {e}", status="error")
+
+        # ── Verify-until-green loop ──────────────────────────────────
+        # The reliability edge over a one-shot coder: don't stop at "I
+        # wrote it." Keep giving the coder self-review turns (same
+        # session, history carried) until BOTH hold:
+        #   (a) the turn had no tool errors, AND
+        #   (b) it actually ran a verification (a successful run_command —
+        #       compile/test/execute), so the claim of "it works" is
+        #       backed by a real run, not the model's say-so.
+        # Bounded by MAX_VERIFY_PASSES so a stubbornly-broken task can't
+        # loop forever — we then return honestly as "partial".
+        verify_passes = 0
+        edited = _made_edits(result)
+        written = _written_paths(result)  # accumulate across all turns
+        while verify_passes < self.MAX_VERIFY_PASSES:
+            ran_ok = _ran_verification(result)
+            had_errors = bool(result.errors) or result.rounds >= loop.max_tool_rounds
+            # Green = the work was verified by a real run and nothing errored.
+            # If the coder made NO edits at all (e.g. a read-only/answer
+            # task), there's nothing to verify — accept and stop.
+            if (ran_ok and not had_errors) or not edited:
+                break
+            verify_passes += 1
+            if ran_ok and had_errors:
+                nudge = (
+                    "Some of your tool calls errored or you ran out of rounds. "
+                    "Find what's still broken, fix it, and re-run the "
+                    "verification with run_command until it passes (exit_code 0)."
+                )
+            else:  # never actually verified
+                nudge = (
+                    "You have NOT yet verified your work with a real run. Run "
+                    "the code or its tests now with run_command (e.g. "
+                    "'python -m py_compile <file>', 'python tests/test_x.py', "
+                    "'pytest -q'), read the exit code + output, and fix anything "
+                    "that fails. Do not claim it works until run_command shows it."
+                )
+            nudge += (
+                " When it genuinely passes, give your final summary: what you "
+                "changed and the exact verification result you saw."
+            )
+            logger.info(f"coding_agent: verify pass {verify_passes} "
+                        f"(ran_ok={ran_ok} had_errors={had_errors})")
+            try:
+                result2 = await loop.run_turn(session, nudge, ctx=ctx)
+            except Exception:
+                logger.exception("coding_agent verify pass failed")
+                break
+            for p in _written_paths(result2):
+                if p not in written:
+                    written.append(p)
+            if result2.assistant_text:
+                result = result2
+            edited = edited or _made_edits(result2) or bool(written)
+
+        verified = _ran_verification(result) and not result.errors
+        out = (result.assistant_text or "").strip()
+        if not out:
+            # The model finished without closing prose. Don't hand back a bare
+            # "(coder produced no text)" — report what it actually built (and
+            # the files get delivered as attachments / download links).
+            if written:
+                vs = "verified ✅" if verified else "not verified yet ⚠️"
+                out = ("Built it — but I didn't write a summary. Files "
+                       "created/edited:\n"
+                       + "\n".join(f"• `{p}`" for p in written)
+                       + f"\n\nVerification: {vs}.")
+            else:
+                out = ("[error] I returned nothing and made no edits — likely a "
+                       "model hiccup on a big task. Try again or break it into "
+                       "smaller steps.")
+        if edited and not verified and not out.startswith("[error]"):
+            out += (
+                "\n\n⚠️ Note: I could not fully verify this with a passing "
+                "run within the verify budget — treat it as unverified and "
+                "check before relying on it."
+            )
+        status = "success" if verified or not edited else "partial"
+        # Attach the files the coder produced so they're delivered (download
+        # links / native attachments), not just named.
+        import os as _os
+        files = [p for p in written if _os.path.isfile(_os.path.expanduser(p))]
+        logger.info(
+            f"coding_agent done: rounds={result.rounds} tools={len(result.tool_calls)} "
+            f"errors={len(result.errors)} verify_passes={verify_passes} "
+            f"verified={verified} edited={edited} files={len(files)}"
+        )
+        return SubAgentResult(output=out, status=status, files=files)
+
+
+_coding_agent = CodingAgent()
+register(_coding_agent)
