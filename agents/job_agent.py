@@ -96,6 +96,9 @@ def _scrape_indeed(role: str, location: str = "India", num: int = 10) -> List[Di
             title   = re.sub(r'<[^>]+>', '', titles[i]).strip()
             snippet = re.sub(r'<[^>]+>', '', snippets[i] if i < len(snippets) else '').strip()
             url_str = re.sub(r'<[^>]+>', '', urls[i]    if i < len(urls)     else '').strip()
+            # DuckDuckGo returns schemeless URLs - ensure https:// prefix
+            if url_str and not url_str.startswith("http"):
+                url_str = "https://" + url_str
             if title:
                 results.append({
                     "title":   title,
@@ -129,6 +132,9 @@ def _scrape_naukri(role: str, location: str = "India", num: int = 10) -> List[Di
             title   = re.sub(r'<[^>]+>', '', titles[i]).strip()
             snippet = re.sub(r'<[^>]+>', '', snippets[i] if i < len(snippets) else '').strip()
             url_str = re.sub(r'<[^>]+>', '', urls[i]    if i < len(urls)     else '').strip()
+            # DuckDuckGo returns schemeless URLs - ensure https:// prefix
+            if url_str and not url_str.startswith("http"):
+                url_str = "https://" + url_str
             if title:
                 results.append({
                     "title":   title,
@@ -166,6 +172,9 @@ def _scrape_linkedin(role: str, location: str = "India", num: int = 10) -> List[
             title   = re.sub(r'<[^>]+>', '', titles[i]).strip()
             snippet = re.sub(r'<[^>]+>', '', snippets[i] if i < len(snippets) else '').strip()
             url_str = re.sub(r'<[^>]+>', '', urls[i]    if i < len(urls)     else '').strip()
+            # DuckDuckGo returns schemeless URLs - ensure https:// prefix
+            if url_str and not url_str.startswith("http"):
+                url_str = "https://" + url_str
             if title and "linkedin" in url_str.lower():
                 results.append({
                     "title":   title,
@@ -198,6 +207,9 @@ def _scrape_glassdoor(role: str, location: str = "India", num: int = 5) -> List[
             title   = re.sub(r'<[^>]+>', '', titles[i]).strip()
             snippet = re.sub(r'<[^>]+>', '', snippets[i] if i < len(snippets) else '').strip()
             url_str = re.sub(r'<[^>]+>', '', urls[i]    if i < len(urls)     else '').strip()
+            # DuckDuckGo returns schemeless URLs - ensure https:// prefix
+            if url_str and not url_str.startswith("http"):
+                url_str = "https://" + url_str
             if title:
                 results.append({
                     "title":   title,

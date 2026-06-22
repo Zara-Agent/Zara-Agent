@@ -1,0 +1,163 @@
+"""test_autonomy.py — Zara's self-directed agency loop (bounded).
+
+Covers the safety rails + intentions, NOT a live model call:
+  - run_autonomy_tick is a no-op unless ZARA_AUTONOMY=1,
+  - skips on quiet hours / no gateway,
+  - cooldown gates a second tick within the window,
+  - intentions read/append round-trips,
+  - _looks_like_action distinguishes real actions from idle introspection.
+
+Run:  python tests/test_autonomy.py
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import core.autonomy as autonomy
+
+
+def _isolate(tmp: Path):
+    """Point the intentions + stamp files at a tmp dir."""
+    autonomy._INTENTIONS_PATH = tmp / "intentions.md"
+    autonomy._STAMP_PATH = tmp / "stamp"
+    # autonomy honours the proactive off-switch; tests that exercise the
+    # tick need it ON regardless of the persisted live state on the box.
+    try:
+        import core.config as _cfg
+        _cfg.PROACTIVE_ENABLED = True
+    except Exception:
+        pass
+
+
+# ── intentions ──────────────────────────────────────────────────────
+
+
+def test_intentions_roundtrip():
+    _isolate(Path(tempfile.mkdtemp()))
+    assert autonomy.read_intentions() == ""
+    assert autonomy.add_intention("check the deploy on Thursday") is True
+    got = autonomy.read_intentions()
+    assert "check the deploy on Thursday" in got
+    assert autonomy.add_intention("") is False  # empty ignored
+
+
+# ── gating ──────────────────────────────────────────────────────────
+
+
+def test_disabled_by_default():
+    os.environ.pop("ZARA_AUTONOMY", None)
+    out = asyncio.run(autonomy.run_autonomy_tick(MagicMock()))
+    assert "disabled" in out
+
+
+def test_skips_without_gateway():
+    os.environ["ZARA_AUTONOMY"] = "1"
+    try:
+        out = asyncio.run(autonomy.run_autonomy_tick(None))
+        assert "no gateway" in out
+    finally:
+        os.environ["ZARA_AUTONOMY"] = "0"
+
+
+def test_cooldown_blocks_second_tick(monkeypatch=None):
+    _isolate(Path(tempfile.mkdtemp()))
+    os.environ["ZARA_AUTONOMY"] = "1"
+    os.environ["ZARA_AUTONOMY_COOLDOWN_H"] = "3"
+
+    # Force non-quiet hours by patching the helper.
+    autonomy._is_quiet_hours = lambda: False
+
+    # A fake gateway whose loop records calls. The first tick ACTS (a
+    # send_message tool call) → it consumes the cooldown.
+    gw = MagicMock()
+    gw.session_for = MagicMock(return_value=_FakeSession())
+    fake_result = MagicMock(assistant_text="checked in with Owner",
+                            tool_calls=[{"name": "send_message", "status": "ok"}])
+    gw.loop = MagicMock()
+    gw.loop.run_turn = AsyncMock(return_value=fake_result)
+
+    try:
+        out1 = asyncio.run(autonomy.run_autonomy_tick(gw))
+        assert out1.startswith("acted=True"), out1
+        # second tick immediately → cooldown (the acting tick locked it)
+        out2 = asyncio.run(autonomy.run_autonomy_tick(gw))
+        assert "cooldown" in out2, out2
+        assert gw.loop.run_turn.await_count == 1  # only the first ran
+    finally:
+        os.environ["ZARA_AUTONOMY"] = "0"
+
+
+def test_idle_tick_does_not_burn_cooldown():
+    """An idle reflection (no real action) must NOT consume the cooldown —
+    she keeps getting fresh chances every tick until she actually acts."""
+    _isolate(Path(tempfile.mkdtemp()))
+    os.environ["ZARA_AUTONOMY"] = "1"
+    os.environ["ZARA_AUTONOMY_COOLDOWN_H"] = "3"
+    autonomy._is_quiet_hours = lambda: False
+
+    gw = MagicMock()
+    gw.session_for = MagicMock(return_value=_FakeSession())
+    idle_result = MagicMock(assistant_text="staying idle, nothing pressing",
+                            tool_calls=[])
+    gw.loop = MagicMock()
+    gw.loop.run_turn = AsyncMock(return_value=idle_result)
+
+    try:
+        out1 = asyncio.run(autonomy.run_autonomy_tick(gw))
+        assert out1.startswith("acted=False"), out1
+        # second tick should ALSO run (idle didn't lock her out)
+        out2 = asyncio.run(autonomy.run_autonomy_tick(gw))
+        assert out2.startswith("acted=False"), out2
+        assert gw.loop.run_turn.await_count == 2  # both ran, no cooldown
+    finally:
+        os.environ["ZARA_AUTONOMY"] = "0"
+
+
+class _FakeSession:
+    def __init__(self):
+        self.system_extras = {}
+    def set_extra(self, k, v):
+        self.system_extras[k] = v
+
+
+# ── action detection ────────────────────────────────────────────────
+
+
+def test_looks_like_action_true_on_send():
+    r = MagicMock(tool_calls=[{"name": "send_message", "status": "ok"}])
+    assert autonomy._looks_like_action(r) is True
+
+
+def test_looks_like_action_false_on_pure_read():
+    r = MagicMock(tool_calls=[{"name": "read_intentions"}, {"name": "recall_facts"}])
+    assert autonomy._looks_like_action(r) is False
+
+
+def test_looks_like_action_false_when_no_tools():
+    r = MagicMock(tool_calls=[])
+    assert autonomy._looks_like_action(r) is False
+
+
+def _run_all():
+    fails = 0
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print(f"PASS {name}")
+            except Exception as e:  # noqa: BLE001
+                fails += 1
+                print(f"FAIL {name}: {e!r}")
+    print(f"\n{'ALL GREEN' if fails == 0 else f'{fails} FAILURES'}")
+    return fails
+
+
+if __name__ == "__main__":
+    sys.exit(1 if _run_all() else 0)

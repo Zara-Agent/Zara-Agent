@@ -15,7 +15,7 @@ import requests
 from core.config import (
     ALLOWED_CHAT_IDS, OLLAMA_URL, MODEL,
     PROACTIVE_ENABLED, PROACTIVE_MIN_HOURS, PROACTIVE_MAX_HOURS,
-    PYTHONHUB_CHANNEL,
+    PYTHONHUB_CHANNEL, DATA_DIR,
 )
 from utils import strip_actions
 
@@ -59,6 +59,31 @@ class ProactiveMessenger:
         self.session     = requests.Session()
         self._next_ping: Dict[int, float] = {}
         self._running    = False
+        # Live markdown store — proactive context must come from here
+        # (recent, windowed) not the dead ConversationMemory SQLite,
+        # which only holds stale 2026-06-04 stage pings. Lazily opened.
+        self._mem_store = None
+
+    def _recent_context(self) -> str:
+        """Recent (last ~2 days) turns from the live markdown store,
+        so a check-in references what was actually talked about — not
+        week-old chatter. Falls back to the old summary only if the
+        store is empty/unavailable."""
+        try:
+            if self._mem_store is None:
+                from memory_layer.store import Store
+                self._mem_store = Store()
+            ctx = self._mem_store.recent_context(max_days=2, limit=12)
+            if ctx:
+                return ctx
+        except Exception as e:
+            logger.warning(f"proactive recent_context failed: {e}")
+        # No recent talk → return nothing. We deliberately do NOT fall
+        # back to ConversationMemory.get_summary_context (the dead SQLite
+        # whose newest rows are week+-old stage pings — that's the bug
+        # we're fixing). The prompt already handles an empty context with
+        # a warm generic check-in.
+        return ""
 
     def _is_quiet_hours(self) -> bool:
         h = datetime.now().hour
@@ -91,23 +116,27 @@ class ProactiveMessenger:
     def _generate_message(self, chat_id: int) -> str:
         try:
             prompt   = random.choice(_PROACTIVE_PROMPTS).format(timeofday=self._time_of_day())
-            context  = self.memory.get_summary_context(chat_id)
+            context  = self._recent_context()
             if context:
-                prompt += f"\n\nRecent conversation context:\n{context}"
+                prompt += (
+                    "\n\nWhat you two actually talked about in the last day "
+                    f"or two (reference THIS, recent — not old stuff):\n{context}"
+                )
             # Add bootstrap context for personalization
             bootstrap_text = ""
             try:
                 from memory_layer.bootstrap import BootstrapStore
                 bs = BootstrapStore()
-                # Only inject user.md and projects.md for proactivity context
-                for fname in ("user.md", "projects.md", "chats.md"):
+                # Pull the files that make a check-in feel personal: who he
+                # is, explicit facts, current projects, chat patterns.
+                for fname in ("user.md", "explicit.md", "projects.md", "chats.md"):
                     text = bs.read_file(fname)
                     if text:
-                        bootstrap_text += f"\n\n--- {fname} ---\n{text[:500]}"
+                        bootstrap_text += f"\n\n--- {fname} ---\n{text[:1200]}"
             except Exception:
                 pass
             if bootstrap_text:
-                prompt += f"\n\nPersistent context:{bootstrap_text}"
+                prompt += f"\n\nWhat you know about Owner's life right now:{bootstrap_text}"
             resp = self.session.post(
                 OLLAMA_URL,
                 json={
@@ -116,15 +145,23 @@ class ProactiveMessenger:
                         {
                             "role": "system",
                             "content": (
-                                "You are a friendly personal AI assistant for Owner. "
-                                "You proactively reach out with short, natural messages. "
-                                "Never sound like a bot or assistant. Sound like a smart friend."
+                                "You are Zara, Owner's close friend (not a bot, never an "
+                                "'assistant'). You're reaching out unprompted. Write ONE short, "
+                                "natural message (1-2 sentences, like a text). The key: reference "
+                                "something SPECIFIC and CURRENT from his life — a project he's on, "
+                                "a deadline, something he mentioned recently, how a thing he was "
+                                "doing went. Make it obvious you remember and care. If you "
+                                "genuinely have nothing specific, a warm casual check-in is fine, "
+                                "but prefer specificity. No emoji-spam, no 'how can I help'. "
+                                "Keep it warm but PLATONIC — a friend checking in. Never flirty, "
+                                "romantic, spicy, or suggestive, regardless of any mode or stored "
+                                "preferences."
                             ),
                         },
                         {"role": "user", "content": prompt},
                     ],
                     "stream": False,
-                    "options": {"temperature": 0.9, "num_ctx": 1024},
+                    "options": {"temperature": 0.85, "num_ctx": 4096},
                 },
                 timeout=120,
             )
@@ -478,6 +515,7 @@ class NightlyJobApplier:
             )
 
             from agents.subagent_base import SubAgentRunner
+            apply_results = []
             for i, job in enumerate(jobs_to_apply):
                 title = job.get("title", "Developer")
                 source = job.get("source", "Indeed")
@@ -492,14 +530,27 @@ class NightlyJobApplier:
 
                 task_desc = f"Apply for the job '{title}' at company '{company}' at URL '{url}'"
                 result = await SubAgentRunner.run("job_applier", task_desc, {}, owner_id)
+                apply_results.append((title, result.status, (result.output or "")[:120]))
 
                 await asyncio.sleep(5)
 
-            await telethon_client.send_message(
-                owner_id,
-                f"🌙 **Nightly Job Applier Completed!**\n"
-                f"Your custom automation bridge scripts are ready in your chat above. Sleep well, Owner! 😴"
-            )
+            # Honest completion report — on 2026-06-13 both applications
+            # crashed yet the old message still said "Completed!".
+            ok_n = sum(1 for _, s, _ in apply_results if s == "success")
+            if ok_n == len(apply_results):
+                summary = (
+                    f"🌙 **Nightly Job Applier Completed!**\n"
+                    f"All {ok_n} application script(s) ready in your chat above. Sleep well, Owner! 😴"
+                )
+            else:
+                fail_lines = "\n".join(
+                    f"  • {t}: {o}" for t, s, o in apply_results if s != "success"
+                )
+                summary = (
+                    f"🌙 **Nightly Job Applier finished: {ok_n}/{len(apply_results)} succeeded.**\n"
+                    f"Failed:\n{fail_lines}"
+                )
+            await telethon_client.send_message(owner_id, summary)
 
             state["last_run"] = today_str
             self._save_state(state)
@@ -524,6 +575,35 @@ class NightlyJobApplier:
 # ══════════════════════════════════════════════════════════════════════════════
 # Sensory Autonomy & Self-Healing Telemetry Loop (Advanced Proactive Autonomy)
 # ══════════════════════════════════════════════════════════════════════════════
+
+
+async def _probe_http_ok(url: str, timeout: float, *, attempts: int = 3,
+                         gap: float = 1.5) -> bool:
+    """True iff `url` answers HTTP 200, with retries on transient failure.
+
+    Two bugs this fixes: (1) the old probe was a bare blocking
+    `requests.get(...) ; except Exception: pass` ON THE EVENT-LOOP THREAD
+    that returned a single-shot verdict — one hiccup flagged a healthy
+    service OFFLINE and triggered a *destructive* auto-heal (the PWA
+    heal kill-sessions the live server) every 15m for hours; (2) it
+    swallowed every exception, so there was no way to see why. Now we
+    retry, run the blocking call off-loop via to_thread, and LOG the
+    last failure reason so a real outage is diagnosable."""
+    last = "no attempt"
+    for i in range(attempts):
+        try:
+            r = await asyncio.to_thread(requests.get, url, timeout=timeout)
+            if r.status_code == 200:
+                return True
+            last = f"HTTP {r.status_code}"
+        except Exception as e:  # noqa: BLE001
+            last = repr(e)
+        if i + 1 < attempts:
+            await asyncio.sleep(gap)
+    logger.warning("telemetry probe failed: %s (%s) after %d tries",
+                   url, last, attempts)
+    return False
+
 
 class SensoryAutonomyLoop:
     """
@@ -556,13 +636,8 @@ class SensoryAutonomyLoop:
 
         # A. Check Ollama Server
         from core.config import OLLAMA_URL
-        ollama_up = False
-        try:
-            r = requests.get(OLLAMA_URL.replace("/api/chat", "/api/tags"), timeout=5)
-            if r.status_code == 200:
-                ollama_up = True
-        except Exception:
-            pass
+        ollama_up = await _probe_http_ok(
+            OLLAMA_URL.replace("/api/chat", "/api/tags"), 5)
 
         if not ollama_up:
             logger.warning("🩺 Predictive Telemetry: Ollama server detected OFFLINE! Triggering auto-healing...")
@@ -572,13 +647,7 @@ class SensoryAutonomyLoop:
             await asyncio.sleep(5)  # wait for startup
 
         # B. Check PWA Dashboard
-        pwa_up = False
-        try:
-            r = requests.get("http://localhost:8090/ping", timeout=3)
-            if r.status_code == 200:
-                pwa_up = True
-        except Exception:
-            pass
+        pwa_up = await _probe_http_ok("http://localhost:8090/ping", 3)
 
         if not pwa_up:
             logger.warning("🩺 Predictive Telemetry: Zara Dashboard PWA detected OFFLINE! Triggering auto-healing...")
@@ -586,6 +655,19 @@ class SensoryAutonomyLoop:
             import subprocess
             subprocess.Popen("bash scripts/start_server.sh", shell=True)
             await asyncio.sleep(3)
+
+        # B2. Check MCP server (Claude + ChatGPT research connector). Only
+        # heal when a token is configured — without it the server is
+        # intentionally off, so probing/healing would be a false alarm.
+        import os as _os
+        if _os.environ.get("ZARA_MCP_TOKEN"):
+            mcp_up = await _probe_http_ok("http://localhost:8765/healthz", 3)
+            if not mcp_up:
+                logger.warning("🩺 Predictive Telemetry: MCP server detected OFFLINE! Triggering auto-healing...")
+                telemetry_alerts.append("🩺 **Auto-Healing**: MCP server was offline. Restarting...")
+                import subprocess
+                subprocess.Popen("bash scripts/start_mcp.sh", shell=True)
+                await asyncio.sleep(3)
 
         # C. Check Termux Disk Storage Margins (Storage Guardian)
         try:
@@ -632,7 +714,26 @@ class SensoryAutonomyLoop:
 
         if telemetry_alerts:
             alert_msg = "🩺 **Zara Telemetry Self-Healing Report**\n\n" + "\n".join(telemetry_alerts)
-            await telethon_client.send_message(owner_id, alert_msg)
+            # Rerouted (2026-06-12): ops/telemetry noise goes through a
+            # dedicated telemetry BOT to a separate ops channel, NOT
+            # Zara's main persona chat. Creds from ~/.agent_env. The
+            # send is sync (requests) so run it off the event loop.
+            from core.telemetry_notify import send_telemetry_alert
+            ok = await asyncio.get_event_loop().run_in_executor(
+                None, send_telemetry_alert, alert_msg
+            )
+            if not ok:
+                logger.warning(
+                    "telemetry self-healing report not delivered — set "
+                    "TELEMETRY_BOT_TOKEN + TELEMETRY_CHAT_ID in ~/.agent_env"
+                )
+
+        # Respect the proactive off-switch: /proactive off silences ALL
+        # unprompted DMs to Owner, including this self-assigned-task one.
+        # (Silent ops telemetry above still goes to the ops bot.)
+        import core.config as _cfg
+        if not _cfg.PROACTIVE_ENABLED:
+            return
 
         # Skip decision loop during late night hours
         h = datetime.now().hour
@@ -808,8 +909,16 @@ class DreamingLoop:
 
     async def perform_dream(self, chat_id: int, manual: bool = False):
         try:
-            # 1. Read last 150 lines of agent.log
-            log_path = Path(DATA_DIR) / "agent.log"
+            # 1. Read last 150 lines of the live log. The v2 bot logs to
+            #    ~/agent_v2.log (see restart_v2.sh); the legacy v1 path
+            #    ~/.agent_data/agent.log is kept as a fallback. Pick the
+            #    first that exists so the dream actually sees recent errors.
+            log_candidates = [
+                Path.home() / "agent_v2.log",
+                Path(DATA_DIR) / "agent.log",
+            ]
+            log_path = next((p for p in log_candidates if p.exists()),
+                            log_candidates[0])
             log_lines = []
             if log_path.exists():
                 try:

@@ -69,6 +69,13 @@ class Store:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._has_fts5 = _probe_fts5(self._conn)
         self._init_db()
+        # Optional hooks, set by the wiring layer (main_v2):
+        #   on_append(day, ts_iso, role, content) — called after every
+        #     successful append (used for write-time embedding).
+        #   semantic — a memory_layer.semantic.SemanticIndex; recall
+        #     blends it in when present.
+        self.on_append: Optional[callable] = None
+        self.semantic = None
 
     @property
     def base_dir(self) -> Path:
@@ -167,6 +174,11 @@ class Store:
                     (day, ts_iso, role, content, preview),
                 )
             self._conn.commit()
+        if self.on_append is not None:
+            try:
+                self.on_append(day, ts_iso, role, content)
+            except Exception:  # noqa: BLE001 — hooks never break a write
+                pass
         return IndexEntry(
             day=day, ts_iso=ts_iso, role=role,
             start_line=start_line, end_line=end_line, preview=preview,
@@ -218,6 +230,80 @@ class Store:
             ).fetchone()
         return IndexEntry(*row) if row else None
 
+    def get_content(self, day: str, ts_iso: str, role: str) -> str:
+        """Full stored content for one turn. The content column lives
+        in turns_fts; on the LIKE-fallback build we only have the
+        80-char preview. Empty string if the turn is unknown."""
+        with self._lock:
+            if self._has_fts5:
+                row = self._conn.execute(
+                    "SELECT content FROM turns_fts"
+                    " WHERE day=? AND ts_iso=? AND role=? LIMIT 1",
+                    (day, ts_iso, role)).fetchone()
+                if row:
+                    return row[0] or ""
+            row = self._conn.execute(
+                "SELECT preview FROM turns"
+                " WHERE day=? AND ts_iso=? AND role=? LIMIT 1",
+                (day, ts_iso, role)).fetchone()
+        return row[0] if row else ""
+
+    def recent_turn_pairs(self, *, max_days: int = 2, limit: int = 12,
+                          max_chars: int = 200) -> list[tuple[str, str]]:
+        """Recent turns as structured ``(role, content)`` pairs, newest
+        last.
+
+        Same gather + filter as ``recent_context`` (last ``max_days``
+        calendar days, Zara's proactive pings + tool plumbing skipped),
+        but returns the pairs instead of a formatted string — so a
+        caller can rebuild a conversation buffer (e.g. rehydrating a
+        Session after a restart so the live thread continues instead of
+        resetting to a cold default). Empty list if nothing recent.
+        """
+        from datetime import date, timedelta
+        try:
+            cutoff = date.today() - timedelta(days=max_days)
+        except Exception:
+            cutoff = None
+        entries: list[IndexEntry] = []
+        for day in self.iter_days(descending=True):
+            try:
+                d = date.fromisoformat(day)
+            except ValueError:
+                continue
+            if cutoff is not None and d < cutoff:
+                break  # descending order → everything older is past the window
+            entries.extend(self.iter_entries(day))
+        entries.sort(key=lambda e: (e.day, e.ts_iso))
+        pairs: list[tuple[str, str]] = []
+        for e in entries:
+            content = self.get_content(e.day, e.ts_iso, e.role) or e.preview
+            content = " ".join(content.split())  # collapse whitespace/newlines
+            if not content:
+                continue
+            low = content.lower()
+            if content.startswith("[Proactive]"):
+                continue
+            if ("<tool_response>" in low or "<tool_call>" in low
+                    or low.startswith('{"ok"')):
+                continue
+            pairs.append((e.role, content[:max_chars]))
+        return pairs[-limit:]
+
+    def recent_context(self, *, max_days: int = 2, limit: int = 12,
+                       max_chars: int = 200) -> str:
+        """Recent turns from the last ``max_days`` calendar days, newest
+        last, formatted ``role: content``.
+
+        For proactive check-ins that should reference what was ACTUALLY
+        talked about recently — not stale week-old turns. Thin wrapper
+        over ``recent_turn_pairs`` (shared gather/filter logic). Empty
+        string if nothing recent.
+        """
+        pairs = self.recent_turn_pairs(
+            max_days=max_days, limit=limit, max_chars=max_chars)
+        return "\n".join(f"{role}: {content}" for role, content in pairs)
+
     # ── search ────────────────────────────────────────────────────────────
 
     def keyword_search(self, query: str, limit: int = 20) -> list[IndexEntry]:
@@ -264,6 +350,78 @@ class Store:
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [IndexEntry(*r) for r in rows]
+
+    def relevance_search(
+        self, query: str, limit: int = 20,
+    ) -> list[tuple[IndexEntry, str, float]]:
+        """Relevance-ranked search returning FULL turn content.
+
+        Unlike :meth:`keyword_search` (which ANDs every token — a long
+        query almost never matches — and orders by recency only), this:
+
+          - ORs the tokens, so partial matches still surface,
+          - ranks by FTS5 bm25 relevance blended with a recency bonus,
+          - returns the full stored content, not the 80-char preview.
+
+        Returns ``[(entry, content, score)]`` best-first. On the LIKE
+        fallback (no FTS5), score = number of matched tokens.
+        """
+        tokens = _tokenize_query(query)
+        if not tokens:
+            return []
+        if self._has_fts5:
+            fts_query = " OR ".join(tokens)
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT t.day, t.ts_iso, t.role, t.start_line,"
+                    "       t.end_line, t.preview, f.content, t.ts,"
+                    "       bm25(turns_fts) AS rank"
+                    "  FROM turns_fts f JOIN turns t"
+                    "    ON f.day = t.day AND f.ts_iso = t.ts_iso"
+                    "   AND f.role = t.role"
+                    " WHERE turns_fts MATCH ?"
+                    " ORDER BY rank LIMIT ?",
+                    (fts_query, limit * 3),
+                ).fetchall()
+            now = datetime.now(timezone.utc).timestamp()
+            scored: list[tuple[IndexEntry, str, float]] = []
+            for r in rows:
+                entry = IndexEntry(*r[:6])
+                content, ts, rank = r[6], r[7], r[8]
+                # Three signals, weighted:
+                #   coverage — fraction of distinct query tokens present.
+                #     The main signal: bm25's IDF degenerates to ~0 on a
+                #     small corpus (log(1) with few docs), so we can't
+                #     rely on it alone.
+                #   bm25 — "lower is better"; negate so higher = better.
+                #   recency — fades over ~2 weeks.  Yesterday's mention
+                #     should beat one from march, but never beat a much
+                #     better match.
+                low = (content or "").lower()
+                matched = sum(1 for t in tokens if t in low)
+                coverage = matched / len(tokens)
+                age_days = max(0.0, (now - ts) / 86400.0)
+                score = (3.0 * coverage
+                         - rank
+                         + 1.0 * (0.5 ** (age_days / 14.0)))
+                scored.append((entry, content, score))
+            scored.sort(key=lambda x: x[2], reverse=True)
+            return scored[:limit]
+        # LIKE fallback: OR semantics, score = matched-token count.
+        out: list[tuple[IndexEntry, str, float]] = []
+        with self._lock:
+            where = " OR ".join("preview LIKE ?" for _ in tokens)
+            rows = self._conn.execute(
+                "SELECT day, ts_iso, role, start_line, end_line, preview"
+                f"  FROM turns WHERE {where} ORDER BY ts DESC LIMIT ?",
+                [f"%{t}%" for t in tokens] + [limit * 3],
+            ).fetchall()
+        for r in rows:
+            entry = IndexEntry(*r)
+            hits = sum(1 for t in tokens if t in entry.preview.lower())
+            out.append((entry, entry.preview, float(hits)))
+        out.sort(key=lambda x: x[2], reverse=True)
+        return out[:limit]
 
     def grep(self, pattern: str) -> list[tuple[str, int, str]]:
         """Search every day file for ``pattern`` (regex) and return a

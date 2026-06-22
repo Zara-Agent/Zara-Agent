@@ -170,22 +170,17 @@ def _archive_unsafe(
     if not (clone_dir / ".git").is_dir():
         # We need to be able to write the clone dir's parent.
         clone_dir.parent.mkdir(parents=True, exist_ok=True)
-        url = _build_clone_url(repo, pat)
-        # The PAT goes in the URL. We log the masked form only.
+        # SECRET-FREE clone URL — the PAT is supplied via GIT_ASKPASS (pat=),
+        # NOT embedded in the URL. Embedding it put the token on the command
+        # line (/proc) AND leaked it verbatim into git's error output on a
+        # failed clone. The stored origin is therefore already PAT-free.
+        url = _build_clone_url(repo)
         logger.info(f"cloning {repo} into {clone_dir} (pat={_mask(pat)})")
-        _run_git(["clone", url, str(clone_dir)], cwd=clone_dir.parent)
+        _run_git(["clone", url, str(clone_dir)], cwd=clone_dir.parent, pat=pat)
 
         # 1b. Install the PII pre-commit hook into the clone so every
         #     commit is scanned.  The clone starts with zero hooks.
         _install_precommit_hook(clone_dir)
-
-        # 1c. Strip the PAT from the stored remote URL so it doesn't
-        #     sit on disk in .git/config in plain text.
-        safe_url = f"https://github.com/{repo}.git"
-        try:
-            _run_git(["remote", "set-url", "origin", safe_url], cwd=clone_dir)
-        except Exception as e:
-            logger.warning(f"could not redact remote url: {e}")
 
     # 2. Make sure we're on the right branch.  Use ``-B`` so the
     #    branch is created if the clone is empty / has no commits
@@ -229,12 +224,34 @@ def _archive_unsafe(
             if child.is_file():
                 shutil.copy2(child, bootstrap_dst / child.name)
 
-    # 5. git add + diff
+    # 4b. Keep the pre-commit hook's audit log out of the archive. The hook
+    #     writes .memory/agent_commits.jsonl INSIDE the clone during the
+    #     commit, so a naive `git add -A` would (a) leak the audit trail into
+    #     the backup repo and (b) defeat dedup — the file grows every run, so
+    #     every archive looked "new" and never skipped. `.git/info/exclude`
+    #     is per-clone and never committed.
+    exclude_file = clone_dir / ".git" / "info" / "exclude"
+    try:
+        exclude_file.parent.mkdir(parents=True, exist_ok=True)
+        existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
+        if ".memory/" not in existing:
+            with exclude_file.open("a", encoding="utf-8") as f:
+                f.write("\n# Zara: hook audit log — never archive it\n.memory/\n")
+    except Exception as e:
+        logger.warning(f"could not set archive exclude: {e}")
+
+    # 5. git add + diff. Decide "is there anything new?" IGNORING the
+    #    derived index.sqlite: SQLite rewrites its header on every open, so
+    #    the index bytes differ run-to-run even when the logical content is
+    #    identical. Counting it would defeat dedup and spam the archive with
+    #    idle commits. The .md files are the source of truth (the index is
+    #    rebuildable and nothing restores from it).
     _run_git(["add", "-A"], cwd=clone_dir)
-    diff = _run_git(["diff", "--cached", "--quiet"], cwd=clone_dir,
-                    check=False, capture=True)
+    diff = _run_git(
+        ["diff", "--cached", "--quiet", "--", ".", ":(exclude)data/index.sqlite"],
+        cwd=clone_dir, check=False, capture=True)
     if diff.returncode == 0:
-        # nothing to commit
+        # nothing meaningful to commit
         res.skipped = True
         res.duration_ms = int((time.perf_counter() - t0) * 1000)
         logger.info(f"archive: nothing to commit (no diff)")
@@ -245,9 +262,11 @@ def _archive_unsafe(
     ts = _dt.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
     msg = f"[agent] archive {ts}"
     try:
-        _run_git(["commit", "-m", msg], cwd=clone_dir)
+        _run_git(["commit", "-m", msg], cwd=clone_dir, capture=True)
     except subprocess.CalledProcessError as e:
-        res.error = f"commit blocked (PII guard?): {e.stderr}"
+        # capture=True so the hook's reason (PII span / scan error) is in
+        # e.stderr — otherwise this was an opaque "(PII guard?): None".
+        res.error = f"commit blocked (PII guard?): {(e.stderr or e.stdout or '').strip()}"
         res.duration_ms = int((time.perf_counter() - t0) * 1000)
         return res
     res.committed = True
@@ -264,9 +283,10 @@ def _archive_unsafe(
                 ["push", "origin", f"HEAD:{branch}"],
                 cwd=clone_dir,
                 pat=pat,
+                capture=True,
             )
         except subprocess.CalledProcessError as e:
-            res.error = f"push failed: {e.stderr}"
+            res.error = f"push failed: {(e.stderr or e.stdout or '').strip()}"
             res.duration_ms = int((time.perf_counter() - t0) * 1000)
             return res
         res.pushed = True
@@ -310,7 +330,7 @@ def _install_precommit_hook(clone_dir: Path) -> None:
         logger.warning("could not install pre-commit hook: %s", e)
 
 
-def _build_clone_url(repo: str, pat: str) -> str:
+def _build_clone_url(repo: str, pat: str = "") -> str:
     """Build the clone/push URL for the given repo + PAT.
 
     For a github.com repo (``owner/name``), returns
@@ -320,11 +340,20 @@ def _build_clone_url(repo: str, pat: str) -> str:
     containing a path separator that isn't github-shaped), returns
     the path unchanged. Tests use this with a bare repo on disk.
     """
-    if "/" not in repo or repo.startswith(("/", "./", "../")):
-        # local path
+    if _is_local_repo(repo):
         return repo
-    # assume github
-    return f"https://x-access-token:{pat}@github.com/{repo}.git"
+    # github — NO secret in the URL. The PAT is supplied via GIT_ASKPASS
+    # (the pat= arg to _run_git), so it never lands on the command line, in
+    # /proc, in .git/config, or in git's error output. `pat` is accepted for
+    # backwards-compat but intentionally unused.
+    return f"https://x-access-token@github.com/{repo}.git"
+
+
+def _is_local_repo(repo: str) -> bool:
+    """True if ``repo`` is a local path / file URL rather than a github
+    ``owner/name``. Local repos (the tests, or archiving to a local bare
+    repo) must NOT be rewritten to a github.com URL."""
+    return ("/" not in repo) or repo.startswith(("/", "./", "../", "file://"))
 
 
 def _run_git(
@@ -349,10 +378,27 @@ def _run_git(
     """
     cmd = ["git"] + args
     env = os.environ.copy()
+    # Never let git block on an interactive credential prompt (it would hang
+    # the archive); fail fast instead so the error is visible.
+    env["GIT_TERMINAL_PROMPT"] = "0"
     env.setdefault("GIT_AUTHOR_NAME", "Zara Memory")
     env.setdefault("GIT_AUTHOR_EMAIL", "zara@localhost")
     env.setdefault("GIT_COMMITTER_NAME", "Zara Memory")
     env.setdefault("GIT_COMMITTER_EMAIL", "zara@localhost")
+    # The pre-commit hook runs in the archive CLONE, which lives OUTSIDE the
+    # project tree — it can't auto-detect memory_layer/ to import the PII
+    # scanner and would fail-open (guard silently off). Point it at the
+    # project root so the PII scan actually runs on every archive commit.
+    env.setdefault("ZARA_PYTHONPATH",
+                   str(Path(__file__).resolve().parent.parent))
+    # git's pre-commit hook gets no access to the commit message, so pass it
+    # explicitly — the hook reads ZARA_COMMIT_MSG to scan the message for PII
+    # and to derive the actor ([agent]/[cron] prefix).
+    if args and args[0] == "commit" and "-m" in args:
+        try:
+            env.setdefault("ZARA_COMMIT_MSG", args[args.index("-m") + 1])
+        except (ValueError, IndexError):
+            pass
 
     askpass_path: Optional[Path] = None
     if pat:

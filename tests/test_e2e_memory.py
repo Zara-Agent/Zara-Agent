@@ -261,7 +261,14 @@ def test_e2e_dedupes_when_no_new_turns():
         memory_dir = tmp / "memory"
         memory_dir.mkdir()
         store = Store(base_dir=memory_dir)
-        # no turns added
+        # Add a real turn so the FIRST archive has actual .md content to
+        # commit. (Previously this test relied on index.sqlite alone being
+        # the commit trigger AND being byte-stable across runs — but SQLite
+        # rewrites its header on every open, so the dedup never held. The
+        # archiver now ignores the derived index for the "anything new?"
+        # decision, so dedup must be driven by real content.)
+        store.append_turn("2026-06-04", "2026-06-04T14:00:00", "user",
+                          "the deploy is on track")
         remote = tmp / "remote.git"
         _run(["git", "init", "--bare", "--initial-branch=main", str(remote)])
         env = os.environ.copy()
@@ -270,14 +277,14 @@ def test_e2e_dedupes_when_no_new_turns():
         env.setdefault("GIT_COMMITTER_NAME", "Zara Memory")
         env.setdefault("GIT_COMMITTER_EMAIL", "zara@localhost")
         _run(["git", "-C", str(remote), "symbolic-ref", "HEAD", "refs/heads/main"], env=env)
-        # first archive — commits the (empty store's) index.sqlite
+        # first archive — commits the day's .md file
         r1 = archive_to_github(
             store, pat="dummy", repo=str(remote),
             remote="origin", branch="main",
             prune_after_push=True,
             clone_dir=tmp / "archive_clone",
         )
-        assert r1.committed, f"first archive should commit index.sqlite: {r1}"
+        assert r1.committed, f"first archive should commit the day file: {r1}"
         # second archive — nothing new → skipped
         r2 = archive_to_github(
             store, pat="dummy", repo=str(remote),

@@ -137,9 +137,12 @@ def test_recall_prompt_block_format():
                         ollama_url="http://0.0.0.0:0",
                         final_limit=3)
     if r.entries:
+        # rich format: header + "**<day> <time>** <role>: <content>"
+        # (the citation suffix "memory/<day>.md:<line>" was dropped when
+        # render_prompt_block_rich replaced the 80-char-preview format)
         assert "## Relevant past conversations" in r.prompt_block
-        assert "memory/" in r.prompt_block
-        assert ".md:" in r.prompt_block
+        assert "**" in r.prompt_block
+        assert "user:" in r.prompt_block or "assistant:" in r.prompt_block
 
 
 def test_recall_strips_pii_from_block():
@@ -187,9 +190,10 @@ def test_recall_uses_ollama_when_available():
 
 
 def test_recall_swallows_unexpected_exceptions():
-    # Patch keyword_search to raise; recall_for_turn must not crash.
+    # Patch relevance_search (the path recall actually uses now) to
+    # raise; recall_for_turn must not crash.
     s = _seeded_store()
-    with patch.object(s, "keyword_search",
+    with patch.object(s, "relevance_search",
                       side_effect=RuntimeError("boom")):
         r = recall_for_turn(s, "sqlite migration",
                             ollama_url="http://0.0.0.0:0")

@@ -48,6 +48,21 @@ class Session:
         self._turns: deque[BufferedTurn] = deque(maxlen=max_turns)
         # Free-form context the agent can read this turn
         self.system_extras: dict[str, str] = {}
+        # Persistent persona overlay for this chat (e.g. "sparring").
+        # Survives across turns (Session lives per chat_id). None = default.
+        self.persona_mode: Optional[str] = None
+        # Sticky per-chat toggle: when True, Zara's replies to TEXT messages
+        # are also sent as a voice note (voice notes already get voice
+        # replies regardless). Flipped by the ``set_voice_mode`` skill
+        # ("talk to me" / "voice mode on"). Read by main_v2's send path.
+        self.voice_mode: bool = False
+        # Sticky per-chat STT language for incoming voice notes:
+        #   "auto" (try both, pick by confidence — unreliable across langs),
+        #   "hi"   (force Hindi model), "en" (force English model).
+        # Set via the set_stt_language skill ("hindi mode" / "english mode").
+        # Two small single-language Vosk models can't reliably auto-detect,
+        # so the explicit modes are the dependable path.
+        self.stt_lang: str = "auto"
         # Facts the agent surfaced this turn (will be persisted at end of turn)
         self.turn_facts: list[dict[str, Any]] = []
         # Last error encountered, for the reprompt path
@@ -71,6 +86,37 @@ class Session:
         if limit is None:
             return list(self._turns)
         return list(self._turns)[-limit:]
+
+    def rehydrate(self, pairs: list[tuple[str, str]]) -> int:
+        """Pre-fill the conversation buffer from stored ``(role, content)``
+        pairs (newest last) after a restart, so the live thread continues
+        instead of resetting to a cold default voice.
+
+        Folds the flat role-tagged stream into BufferedTurns: a ``user``
+        entry opens a turn; the following ``assistant`` entry completes
+        it. Consecutive same-role entries (e.g. two user messages in a
+        row, or a stray assistant ping) each get their own turn so
+        nothing is dropped. The deque's ``maxlen`` trims to the buffer
+        cap automatically. Idempotent only in the sense that it appends —
+        call once, on cold session creation. Returns turns added.
+        """
+        cur: Optional[BufferedTurn] = None
+        added = 0
+        for role, content in pairs:
+            if not content:
+                continue
+            if role == "user":
+                cur = BufferedTurn(user_text=content, user_ts=0.0)
+                self._turns.append(cur)
+                added += 1
+            else:  # assistant (or anything non-user)
+                if cur is None or cur.assistant_text:
+                    cur = BufferedTurn(user_text="", user_ts=0.0)
+                    self._turns.append(cur)
+                    added += 1
+                cur.assistant_text = content
+                cur.assistant_ts = 0.0
+        return added
 
     def last_turn(self) -> Optional[BufferedTurn]:
         return self._turns[-1] if self._turns else None

@@ -140,19 +140,30 @@ def test_pii_allows_owner_case_insensitive():
     assert PIIKind.NAME not in _kind_set(r)
 
 
+# Names are detected only when the operator lists them explicitly via
+# extra_blocked_names (generic first-name guessing was removed — it
+# false-positived on ordinary words and fired the gate on every message).
+
 def test_pii_blocks_unapproved_name():
-    r = scan("John said the migration is on track.")
+    r = scan("John said the migration is on track.", extra_blocked_names=("john",))
     assert PIIKind.NAME in _kind_set(r)
 
 
 def test_pii_blocks_unapproved_name_case_insensitive():
-    r = scan("JOHN said hi from the office.")
+    r = scan("JOHN said hi from the office.", extra_blocked_names=("john",))
     assert PIIKind.NAME in _kind_set(r)
 
 
 def test_pii_blocks_unapproved_name_mid_sentence():
-    r = scan("yesterday Priya sent the file over.")
+    r = scan("yesterday Priya sent the file over.", extra_blocked_names=("priya",))
     assert PIIKind.NAME in _kind_set(r)
+
+
+def test_pii_generic_name_not_flagged_without_config():
+    # The whole point of the fix: a bare first name is NOT PII by default.
+    r = scan("John said the migration is on track.")
+    assert PIIKind.NAME not in _kind_set(r)
+    assert r.clean is True
 
 
 # ---------------------------------------------------------------------------
@@ -161,12 +172,12 @@ def test_pii_blocks_unapproved_name_mid_sentence():
 
 def test_pii_multi_match():
     text = "Email alice@x.com or call (415) 555-1234; cc Bob too."
-    r = scan(text)
+    r = scan(text, extra_blocked_names=("bob",))
     assert r.clean is False
     kinds = _kind_set(r)
     assert PIIKind.EMAIL in kinds
     assert PIIKind.PHONE in kinds
-    assert PIIKind.NAME in kinds  # alice and/or bob
+    assert PIIKind.NAME in kinds  # bob (explicitly blocked)
     # spans sorted by start
     starts = [s.start for s in r.spans]
     assert starts == sorted(starts)
@@ -209,7 +220,7 @@ def test_redact_replaces_phone():
 
 def test_redact_replaces_name():
     text = "John said hello"
-    r = scan(text)
+    r = scan(text, extra_blocked_names=("john",))
     out = redact(text, r)
     assert "John" not in out
     # "John" is 4 chars, <name> is 6, so the marker is truncated to <nam
@@ -232,7 +243,7 @@ def test_redact_preserves_length_layout():
 def test_redact_no_pii_leak():
     # regardless of marker shape, the original PII value must not appear
     text = "Email alice@x.com or call (415) 555-1234; cc Bob too."
-    r = scan(text)
+    r = scan(text, extra_blocked_names=("bob",))
     out = redact(text, r)
     for forbidden in ("alice@x.com", "415) 555-1234", "Bob"):
         assert forbidden not in out, f"leak: {forbidden!r} in {out!r}"
@@ -246,7 +257,7 @@ def test_redact_on_clean_text_is_identity():
 
 def test_redact_multiple_spans():
     text = "alice@x.com and Bob"
-    r = scan(text)
+    r = scan(text, extra_blocked_names=("bob",))
     out = redact(text, r)
     assert "alice@x.com" not in out
     assert "Bob" not in out

@@ -37,7 +37,7 @@ def consolidate(
     bootstrap: BootstrapStore,
     *,
     ollama_url: str,
-    model: str = "qwen2.5:0.5b",
+    model: str | None = None,
     days_back: int = 3,
     max_lines_per_day: int = 200,
     timeout_seconds: float = 60.0,
@@ -51,6 +51,17 @@ def consolidate(
     Any exception is swallowed and returned as ``error`` in the dict.
     """
     t0 = time.perf_counter()
+    if model is None:
+        # Default to the main chat model.  The old default
+        # (qwen2.5:0.5b) was never installed, so fact extraction
+        # silently returned [] on every dream cycle.  These transcripts
+        # already go to the chat model during normal conversation, so
+        # this adds no new data exposure.
+        try:
+            from core.config import MODEL as _chat_model
+            model = _chat_model
+        except Exception:
+            model = "qwen2.5:0.5b"
     try:
         return _consolidate_unsafe(
             store, bootstrap,
@@ -180,24 +191,37 @@ def _extract_facts(
         "  old_text: (only for replace) the substring to find\n\n"
         "Be conservative. Only extract things that are true and unlikely to change. "
         "Do not include greetings, small talk, or ephemeral details.\n\n"
-        f"TRANSCRIPTS:\n{transcript[:4000]}\n\n"
+        f"TRANSCRIPTS:\n{transcript[:9000]}\n\n"
         "JSON array:"
     )
 
-    payload = json.dumps({
-        "model": model,
-        "prompt": prompt,
-        "stream": False,
-        "options": {"num_predict": 512, "temperature": 0.0},
-    }).encode("utf-8")
-
-    url = urljoin(ollama_url.rstrip("/") + "/", "api/generate")
+    # OLLAMA_URL in config is the full CHAT url (…/api/chat).  The old
+    # code naively appended api/generate to it, producing
+    # …/api/chat/api/generate → 404 → silent [].  Handle both shapes.
+    base = ollama_url.rstrip("/")
+    if base.endswith("/api/chat"):
+        url = base
+        payload = json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "options": {"num_predict": 512, "temperature": 0.0},
+        }).encode("utf-8")
+    else:
+        url = urljoin(base + "/", "api/generate")
+        payload = json.dumps({
+            "model": model,
+            "prompt": prompt,
+            "stream": False,
+            "options": {"num_predict": 512, "temperature": 0.0},
+        }).encode("utf-8")
     req = Request(url, data=payload, headers={"Content-Type": "application/json"})
 
     try:
         with urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8")
     except Exception:
+        logger.warning("consolidation: llm call failed (%s)", url)
         return []
 
     try:
@@ -205,7 +229,8 @@ def _extract_facts(
     except json.JSONDecodeError:
         return []
 
-    text = data.get("response", "").strip()
+    text = (data.get("response")
+            or data.get("message", {}).get("content", "")).strip()
     # extract JSON array from possibly-chatty output
     start = text.find("[")
     end = text.rfind("]")

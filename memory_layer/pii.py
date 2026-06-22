@@ -118,18 +118,16 @@ _PHONE_INTL_RE = re.compile(
 # or "Jordan" (the country) are not PII. Operators can extend via
 # ``extra_blocked_names``. The match is whole-word, case-insensitive.
 
-_BUILTIN_BLOCKED_NAMES: tuple[str, ...] = (
-    # add common first names here as needed; keep small + curated
-    "alice", "bob", "carol", "dave", "eve", "frank",
-    "grace", "heidi", "ivan", "judy", "mallory", "oscar",
-    "peggy", "trent", "victor",
-    # common first names that often appear in conversation
-    "john", "jane", "michael", "mike", "sarah", "david",
-    "emily", "james", "robert", "linda", "mary", "mark",
-    "kumar", "raj", "priya", "amit", "anita", "rahul",
-    "wei", "ming", "li", "chen", "wang", "zhang",
-    "mohammed", "ahmed", "fatima", "yusuf",
-)
+# Generic first-name detection was removed: single first names ("mark",
+# "li", "grace", "frank", "victor", "raj"…) collide with ordinary English
+# words and proper nouns, so a static list flags nearly every message —
+# a false-positive storm that made the PII gate fire constantly.
+#
+# Email and phone numbers ARE reliably detectable and stay gated.  To
+# block specific *people's* names, the operator passes them explicitly
+# via ``extra_blocked_names`` (real contacts), which are matched
+# whole-word — no guessing.
+_BUILTIN_BLOCKED_NAMES: tuple[str, ...] = ()
 
 
 def _build_name_pattern(extra: Iterable[str]) -> re.Pattern[str]:
@@ -163,13 +161,27 @@ def scan(text: str, *, extra_blocked_names: Iterable[str] = ()) -> ScanResult:
     for m in _EMAIL_RE.finditer(text):
         spans.append(PIISpan(PIIKind.EMAIL, m.start(), m.end(), m.group(0)))
 
-    # phones: try US pattern, then intl; accept any match with 7-15 digits
+    # phones: try US pattern, then intl; accept a match with 7-15 digits
+    # that actually looks like a phone. The US pattern's separators are all
+    # optional, so it matched ANY bare 9-11 digit run — flagging telegram
+    # chat_ids (123456789), sequence junk (123456789) and timestamps as
+    # "phones", which blocked ALL memory archiving. Require real phone
+    # STRUCTURE (a +country prefix, parens, or a separator between digit
+    # groups), and reject matches that bled into a date (a 19xx/20xx year,
+    # e.g. "124567 2026-06"). Formatted phones + emails are still caught.
     for pattern in (_PHONE_US_RE, _PHONE_INTL_RE):
         for m in pattern.finditer(text):
             value = m.group(0)
             digit_count = sum(c.isdigit() for c in value)
-            if 7 <= digit_count <= 15:
-                spans.append(PIISpan(PIIKind.PHONE, m.start(), m.end(), value))
+            if not (7 <= digit_count <= 15):
+                continue
+            has_structure = ("+" in value or "(" in value
+                             or re.search(r"\d[\s\-.]\d", value))
+            if not has_structure:
+                continue
+            if re.search(r"\b(?:19|20)\d{2}\b", value):  # date bleed
+                continue
+            spans.append(PIISpan(PIIKind.PHONE, m.start(), m.end(), value))
 
     name_re = _build_name_pattern(extra_blocked_names)
     for m in name_re.finditer(text):

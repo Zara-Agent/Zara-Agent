@@ -141,13 +141,55 @@ def _validate_code(name: str, code: str) -> str:
     if not has_return:
         raise ValidationError("Function must contain at least one 'return' statement")
 
-    # 4. Banned patterns
-    banned = ["__import__", "eval(", "exec(", "open(", "subprocess", "shutil.rmtree"]
-    for b in banned:
-        if b in code:
-            raise ValidationError(f"Banned pattern detected: '{b}'")
-
+    # 4. STRICT AST FIREWALL — a generated skill runs on a box holding Owner's
+    # credentials, so this is deterministic (can't be talked around like the old
+    # string match). Allowed: pure compute, json/math/re/hashlib/base64, urllib
+    # fetch, Path() construction + reads of given paths, os.path joins. Blocked:
+    # imports, eval/exec/compile/open, shell/process, env + secret access, file
+    # writes/deletes, and dunder escapes (__class__/__globals__/__builtins__).
+    _firewall_check(tree)
     return full_src, fn_name
+
+
+# attribute names blocked anywhere they appear (so it doesn't matter how the
+# object is reached): shell, process, env/secrets, file mutation, file reads.
+_FW_ATTRS = {
+    "system", "popen", "spawn", "spawnl", "spawnv", "fork", "forkpty",
+    "environ", "putenv", "getenv", "unsetenv",
+    "remove", "unlink", "rmdir", "removedirs", "rmtree", "rename", "renames",
+    "replace", "chmod", "chown", "mkdir", "makedirs", "symlink", "link",
+    "write_text", "write_bytes", "writelines", "truncate",
+    "read_text", "read_bytes",   # block local reads → no secret-file exfil
+    "kill", "killpg", "abort",
+}
+# bare names blocked (dangerous modules; also belt-and-suspenders w/ no-imports)
+_FW_NAMES = {
+    "subprocess", "sys", "shutil", "socket", "ctypes", "multiprocessing",
+    "threading", "signal", "pty", "importlib", "pickle", "marshal", "builtins",
+    "globals", "locals", "vars",
+}
+# called builtins blocked
+_FW_CALLS = {
+    "eval", "exec", "compile", "open", "input", "breakpoint", "__import__",
+    "getattr", "setattr", "delattr", "memoryview", "globals", "locals", "vars",
+    "help", "exit", "quit", "getenv",
+}
+
+
+def _firewall_check(tree) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise ValidationError("imports are not allowed in a skill — use the "
+                                  "pre-provided helpers (json, math, re, urllib, Path…)")
+        if isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") or node.attr in _FW_ATTRS:
+                raise ValidationError(f"firewall: attribute '{node.attr}' is not allowed")
+        if isinstance(node, ast.Name):
+            if node.id.startswith("__") or node.id in _FW_NAMES:
+                raise ValidationError(f"firewall: name '{node.id}' is not allowed")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in _FW_CALLS:
+                raise ValidationError(f"firewall: call to '{node.func.id}' is not allowed")
 
 
 def _compile_tool(name: str, code: str, sandbox: Dict):
@@ -168,7 +210,11 @@ You are ZaraToolsmith — an expert Python developer writing async tools for a T
 RULES (non-negotiable):
 1. Write ONLY the function BODY. No 'def' line. No imports. No markdown fences.
 2. The function signature is: async def _tool_NAME(client, params) -> dict
-   You write only the indented body (starting at column 0, will be indented automatically).
+   Write a CORRECTLY-INDENTED Python body: top-level statements at column 0, and
+   indent the inside of EVERY block (try/except/if/for/while/with) by 4 MORE
+   spaces — exactly like normal Python. The body is placed inside the function
+   automatically. Mis-indented code (e.g. a flat try-block) is the #1 failure —
+   double-check your indentation before finishing.
 3. Use ONLY these pre-imported names — do NOT import anything:
    - _ok(data=None, msg="ok")  → success dict
    - _err(msg)                 → error dict
@@ -187,7 +233,7 @@ EXAMPLE (a tool that sends a daily reminder):
 try:
     target = params.get("target", "me")
     text   = params.get("text", "Don't forget!")
-    result = await call_tool("send_message", target=target, text=f"⏰ Reminder: {text}")
+    result = await call_tool("send_message", target=target, text=f"⏰ Reminder: {{text}}")
     return _ok(result, "Reminder sent")
 except Exception as e:
     return _err(e)
@@ -238,28 +284,27 @@ async def _ollama_generate(
 
 
 def _clean_generated_code(raw: str) -> str:
-    """Strip markdown fences, leading def lines, etc."""
-    # Remove ```python / ``` fences
+    """Strip markdown fences and any wrapping `def` line.
+
+    IMPORTANT: only dedent the body by one level when the model actually
+    wrapped it in a `def`/`async def`. The old version stripped 4 spaces off
+    EVERY indented line unconditionally, which flattened correctly-indented
+    body-only output (the common case) into a broken flat `try:` block — the
+    real cause of the 'expected an indented block' failures.
+    """
     raw = raw.replace("```python", "").replace("```", "").strip()
-    # If LLM included the def line anyway, strip it
     lines = raw.splitlines()
-    cleaned = []
-    skip_def = False
+    has_def = any(l.strip().startswith(("async def ", "def ")) for l in lines)
+    out = []
     for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("async def ") or stripped.startswith("def "):
-            skip_def = True
-            continue
-        if skip_def and stripped == "":
-            skip_def = False
-            continue
-        skip_def = False
-        # Remove one level of indentation if LLM indented the body
-        if line.startswith("    "):
-            cleaned.append(line[4:])
+        s = line.strip()
+        if s.startswith("async def ") or s.startswith("def "):
+            continue  # drop the wrapper signature
+        if has_def and line.startswith("    "):
+            out.append(line[4:])   # dedent the body that was nested under def
         else:
-            cleaned.append(line)
-    return "\n".join(cleaned).strip()
+            out.append(line)       # body-only: keep its indentation intact
+    return "\n".join(out).strip()
 
 
 def _tool_list_summary(registry: Dict) -> str:
@@ -302,7 +347,8 @@ async def _generate_and_heal(
 
     for attempt in range(1, max_retries + 1):
         if attempt == 1:
-            raw = await _ollama_generate(ollama_url, model, user_prompt, system=system)
+            raw = await _ollama_generate(ollama_url, model, user_prompt, system=system,
+                                         temperature=0.2)  # deterministic code
         else:
             fix_prompt = _FIX_PROMPT.format(name=name, error=last_error, code=code)
             raw = await _ollama_generate(

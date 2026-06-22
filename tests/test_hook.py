@@ -122,13 +122,17 @@ def test_hook_blocks_phone_in_staged_file():
         assert "PII" in err
 
 
-def test_hook_blocks_name_in_staged_file():
+def test_hook_allows_generic_name():
+    # Generic first-name detection was REMOVED from pii.py (a static name
+    # list false-positived on ordinary words). Policy now: PII = email/phone
+    # + names the operator lists EXPLICITLY (extra_blocked_names). The hook
+    # scans with no extra names, so a bare generic name must NOT block.
     with tempfile.TemporaryDirectory() as d:
         repo, _audit = _make_repo(Path(d))
         _stage(repo, "data/2026-06-04.md",
                "## 14:00 — user\n> John said the deploy is on track\n")
         rc, _out, err = _run_hook(repo, "[agent] archive 2026-06-04")
-        assert rc != 0
+        assert rc == 0, f"generic name should not block, got rc={rc}, err={err}"
 
 
 # ---------------------------------------------------------------------------

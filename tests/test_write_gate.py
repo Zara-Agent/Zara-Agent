@@ -31,10 +31,38 @@ from memory_layer.write_gate import WriteGate
 # helpers
 # ---------------------------------------------------------------------------
 
-def _fresh_gate() -> tuple[WriteGate, Store]:
+def _fresh_gate(mode: str = "ask") -> tuple[WriteGate, Store]:
+    # These tests exercise the legacy interactive flow, so default to
+    # mode="ask". The live default is now "redact" (see _redact tests).
     s = Store(base_dir=Path(tempfile.mkdtemp(prefix="gate_test_")))
-    g = WriteGate(s, session_id=1)
+    g = WriteGate(s, session_id=1, mode=mode)
     return g, s
+
+
+def test_redact_mode_is_default_and_silent():
+    """Default mode auto-redacts PII and writes silently — no prompt."""
+    s = Store(base_dir=Path(tempfile.mkdtemp(prefix="gate_redact_")))
+    g = WriteGate(s, session_id=1)  # no mode → env default 'redact'
+    # (guard against an env override in the test environment)
+    g.mode = "redact"
+    blocked, msg = g.offer("ping me at owner@example.com about it", "ok")
+    assert blocked is False
+    assert msg == ""
+    assert not g.has_pending
+    entries = list(s.iter_entries())
+    assert len(entries) == 2  # written, not held
+    day_text = s.read_day(entries[0].day)
+    assert "owner@example.com" not in day_text  # redacted
+    assert "<email" in day_text
+
+
+def test_drop_mode_writes_nothing_silently():
+    s = Store(base_dir=Path(tempfile.mkdtemp(prefix="gate_drop_")))
+    g = WriteGate(s, session_id=1, mode="drop")
+    blocked, msg = g.offer("call 415-555-1234 now", "ok")
+    assert blocked is False
+    assert msg == ""
+    assert list(s.iter_entries()) == []  # nothing written
 
 
 # ---------------------------------------------------------------------------

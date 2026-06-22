@@ -422,15 +422,20 @@ def test_gateway_handle_user_message():
 
 def test_gateway_builtin_read_file_skill_works():
     cfg = GatewayConfig(model="test", data_dir=Path(tempfile.mkdtemp()))
+    # Use a file we KNOW exists on any platform — /etc/hostname doesn't
+    # exist on Android/Termux, which made this test fail on the phone.
+    target = Path(tempfile.mkdtemp()) / "hello.txt"
+    target.write_text("hello world", encoding="utf-8")
+    tpath = str(target).replace("\\", "/")
     async def llm(req):
         # First call: ask to read file.  Second call: respond to result.
         if not req.messages or "read_file" not in req.messages[-1].get("content", ""):
             return LLMResponse(
-                content='<tool_call>\n{"name": "read_file", "arguments": {"path": "/etc/hostname"}}\n</tool_call>',
+                content='<tool_call>\n{"name": "read_file", "arguments": {"path": "%s"}}\n</tool_call>' % tpath,
             )
         return LLMResponse(content="got it")
     gw = Gateway(cfg, llm)
-    result = asyncio.run(gw.handle_user_message(chat_id=1, text="read /etc/hostname"))
+    result = asyncio.run(gw.handle_user_message(chat_id=1, text="read a file"))
     # Tool was called and succeeded
     assert any(tc["name"] == "read_file" and tc["status"] == "ok" for tc in result.tool_calls)
 

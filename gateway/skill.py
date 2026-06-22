@@ -17,6 +17,7 @@ a future tool like `recall_memory` can reach the Session without one.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
@@ -37,7 +38,17 @@ class CallContext:
     gateway: Any = None       # gateway.Gateway (avoid import cycle)
     session: Any = None       # gateway.session.Session
     chat_id: Optional[int] = None
+    # The id of the incoming message this turn is responding to. Lets
+    # tools that act ON that message (e.g. send_reaction) target it
+    # instead of the model guessing an id. None when not message-driven
+    # (autonomy ticks, PWA, tests).
+    message_id: Optional[int] = None
     extras: dict[str, Any] = field(default_factory=dict)
+    # status_queue: the agent_loop pushes "I'm doing X" / "X done" strings
+    # here during a turn.  The UI (main_v2._with_thinking) drains it and
+    # edits the spinner.  Optional — if None, the agent_loop skips pushes
+    # (test runs, callers that don't show a spinner).
+    status_queue: Optional[asyncio.Queue] = None
 
 
 # ---------------------------------------------------------------------------

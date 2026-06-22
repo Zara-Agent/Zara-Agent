@@ -257,7 +257,15 @@ class Runner:
                         _call_maybe_async(fn),
                         timeout=job.timeout_seconds,
                     )
-                    log_lines.append(f"attempt {attempt} ok")
+                    # Capture the job's return value (e.g. autonomy's
+                    # "acted=True :: …", reminders' "agents: …") so the
+                    # run history is actually diagnosable instead of an
+                    # opaque "ok" for every job.
+                    detail = str(result).strip() if result is not None else ""
+                    log_lines.append(
+                        f"attempt {attempt} ok"
+                        + (f": {detail[:300]}" if detail else "")
+                    )
                     self.history.finish_run(
                         run_id, status="ok", attempts=attempts,
                         log="\n".join(log_lines),

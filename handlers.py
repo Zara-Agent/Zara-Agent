@@ -305,10 +305,10 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         arg = event.pattern_match.group(1).strip()
         import core.config as config
         if arg == "on":
-            config.PROACTIVE_ENABLED = True
+            config.set_proactive_enabled(True)   # persists across restarts
             await event.reply("✅ Proactive messaging ON")
         elif arg == "off":
-            config.PROACTIVE_ENABLED = False
+            config.set_proactive_enabled(False)  # persists across restarts
             await event.reply("⏸️ Proactive messaging OFF")
         else:
             state = "ON ✅" if config.PROACTIVE_ENABLED else "OFF ⏸️"
@@ -1520,7 +1520,17 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                     # Fallback to direct WebP if Pillow conversion fails
                     image_path = str(webp_path)
 
-            text = f"{reply_ctx}[User sent a sticker. Emoji/alt text: {emoji}. A high-resolution image representation of the sticker has been attached directly to this message. Please view and reply to the sticker's visual content.]"
+            # Owner doesn't want a visual essay every time he sends a sticker.
+            # Treat it like a friend would: glance, react in ONE short, natural
+            # line (or just a few words), and move on — don't describe or
+            # analyse the sticker, don't send multiple messages about it.
+            text = (
+                f"{reply_ctx}[Owner sent a sticker (emoji: {emoji or '—'}). "
+                f"React to it the way a friend would — one short, natural line "
+                f"at most, matching its vibe. Do NOT describe or analyse the "
+                f"sticker, and do not send more than one message about it. If it "
+                f"doesn't need a reply, a tiny acknowledgement is fine.]"
+            )
             await agent.process_message(event, text, image_path=image_path)
             
             # Cleanup temp files after a short delay
@@ -1566,6 +1576,13 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             return False
         if e.voice:
             return False
+        # Videos/gifs are handled by the v2 gateway_video_path (frame
+        # vision). Skip them here so they aren't double-handled.
+        import os as _os
+        if (_os.environ.get("ZARA_GATEWAY_PRIMARY", "1") == "1"
+                and (getattr(e, "video", None) or getattr(e, "gif", None)
+                     or (getattr(e.document, "mime_type", "") or "").startswith("video/"))):
+            return False
         # Avoid stickers
         try:
             from telethon.tl.types import DocumentAttributeSticker
@@ -1582,6 +1599,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             return
         try:
             import os
+            import core.config as config
             fname     = event.file.name or "file"
             safe_name = re.sub(r"[^\w\-\.]", "_", fname)
             dl_dir    = Path(os.path.expanduser("~")) / "zara_uploads"
@@ -1589,7 +1607,29 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             path = dl_dir / safe_name
             await event.download_media(str(path))
             size_kb = path.stat().st_size // 1024
-            
+
+            # Audio files: gemma4:31b-cloud is NOT an audio model — handing it
+            # a path to a .mp3/.m4a/etc just makes it hallucinate. Route audio
+            # through STT (Vosk) and feed the TRANSCRIPT instead, same as a
+            # voice note. (voice notes are caught earlier by handle_voice;
+            # this covers audio sent as a *document*.)
+            _mime = (getattr(event.document, "mime_type", "") or "").lower()
+            _is_audio = _mime.startswith("audio/") or safe_name.lower().endswith(
+                (".mp3", ".m4a", ".ogg", ".oga", ".wav", ".flac", ".aac", ".opus"))
+            if _is_audio:
+                transcript = ""
+                try:
+                    transcript = VoiceHandler.transcribe(path)
+                except Exception as te:
+                    logger.warning(f"audio-doc transcribe failed: {te}")
+                if transcript and transcript.strip():
+                    await agent.process_message(
+                        event, f"{reply_ctx}[Audio]: {transcript.strip()}",
+                        voice_reply=config.VOICE_REPLY)
+                else:
+                    await event.reply("❌ Couldn't transcribe that audio. Send it as text?")
+                return
+
             text = f"{reply_ctx}[File received: {safe_name} ({size_kb}KB) saved to {path}]"
             if safe_name.lower().endswith(".pdf"):
                 extracted = extract_pdf_text(str(path))
@@ -1614,6 +1654,13 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         func=lambda e: (e.is_private or e.chat_id == GROUP_ID) and e.voice and e.sender_id in ALLOWED_CHAT_IDS
     ))
     async def handle_voice(event):
+        # When the v2 gateway is primary it owns voice notes
+        # (main_v2.gateway_voice_path). Returning early here prevents the
+        # old v1 path from ALSO firing on the same voice note — they were
+        # double-handling, which is why voice "didn't work" in v2.
+        import os as _os
+        if _os.environ.get("ZARA_GATEWAY_PRIMARY", "1") == "1":
+            return
         should_reply, reply_ctx = await _should_reply_in_chat(event, client)
         if not should_reply:
             return
@@ -1679,8 +1726,18 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                 ocr_desc = f"\n\n[Extracted text from attached photo via OCR]:\n{extracted}"
             
             prompt_text = f"{reply_ctx}{caption}{ocr_desc}".strip()
-            if not prompt_text:
-                prompt_text = f"{reply_ctx}[Photo received]"
+            if not caption.strip():
+                # No caption = no explicit question. Owner doesn't want a
+                # two-paragraph visual breakdown of every photo — react
+                # briefly like a friend and keep the image in mind as
+                # context, don't narrate everything you see.
+                prompt_text = (
+                    f"{reply_ctx}[Owner sent a photo with no caption.{ocr_desc} "
+                    f"React naturally and briefly — a line or two, like a friend "
+                    f"glancing at it. Note what's in it for context, but don't "
+                    f"write a detailed visual description or multiple messages "
+                    f"unless he actually asks.]"
+                )
                 
             import core.config as config
             # Pass both the constructed prompt text (including OCR) and the image path to Ollama Vision!

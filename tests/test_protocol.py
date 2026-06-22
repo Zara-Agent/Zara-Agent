@@ -482,6 +482,91 @@ def test_error_reprompt_message_format():
 
 
 # ---------------------------------------------------------------------------
+# Stage A: multi-format tool-call parsing
+# ---------------------------------------------------------------------------
+
+def test_parse_openai_arguments_as_json_string():
+    """OpenAI native: arguments is a JSON *string*, not an object."""
+    raw = '<tool_call>{"name": "send_file", "arguments": "{\\"file_path\\": \\"a.py\\"}"}</tool_call>'
+    r = parse(raw)
+    assert len(r.calls) == 1 and r.calls[0].ok
+    assert r.calls[0].name == "send_file"
+    assert r.calls[0].arguments == {"file_path": "a.py"}
+
+
+def test_parse_openai_function_wrapper():
+    """OpenAI shape: {"type":"function","function":{"name","arguments"}}."""
+    raw = '{"type": "function", "function": {"name": "grep", "arguments": {"pattern": "foo"}}}'
+    r = parse(raw)
+    assert len(r.calls) == 1 and r.calls[0].ok
+    assert r.calls[0].name == "grep"
+    assert r.calls[0].arguments == {"pattern": "foo"}
+
+
+def test_parse_parameters_alias():
+    """`parameters` is accepted as an alias for `arguments` (was a latent bug)."""
+    raw = '<tool_call>{"name": "read_file", "parameters": {"path": "x"}}</tool_call>'
+    r = parse(raw)
+    assert len(r.calls) == 1 and r.calls[0].ok
+    assert r.calls[0].arguments == {"path": "x"}
+
+
+def test_parse_llama_python_tag():
+    """Llama 3.x: <|python_tag|>{...}<|eom_id|>."""
+    raw = '<|python_tag|>{"name": "web_fetch", "arguments": {"url": "http://x"}}<|eom_id|>'
+    r = parse(raw)
+    assert len(r.calls) == 1 and r.calls[0].ok
+    assert r.calls[0].name == "web_fetch"
+    assert r.calls[0].arguments == {"url": "http://x"}
+
+
+def test_parse_function_xml():
+    """Qwen/Llama <function=name>{json}</function>."""
+    raw = '<function=send_message>{"text": "hi"}</function>'
+    r = parse(raw)
+    assert len(r.calls) == 1 and r.calls[0].ok
+    assert r.calls[0].name == "send_message"
+    assert r.calls[0].arguments == {"text": "hi"}
+
+
+def test_parse_tool_calls_envelope_array():
+    """{"tool_calls": [ {...}, {...} ]} yields multiple calls."""
+    raw = ('{"tool_calls": ['
+           '{"name": "a", "arguments": {"x": 1}}, '
+           '{"name": "b", "arguments": {"y": 2}}]}')
+    r = parse(raw)
+    assert len(r.calls) == 2
+    assert [c.name for c in r.calls] == ["a", "b"]
+    assert r.calls[1].arguments == {"y": 2}
+
+
+def test_parse_bare_json_array_of_calls():
+    raw = '[{"name": "a", "arguments": {}}, {"name": "b", "arguments": {}}]'
+    r = parse(raw)
+    assert [c.name for c in r.calls] == ["a", "b"]
+
+
+def test_parse_still_handles_canonical_hermes():
+    """Regression: the canonical single Hermes call still works."""
+    raw = '<tool_call>{"name": "x", "arguments": {"a": 1}}</tool_call>'
+    r = parse(raw)
+    assert len(r.calls) == 1 and r.calls[0].name == "x"
+    assert r.calls[0].arguments == {"a": 1}
+
+
+def test_parse_prose_is_not_a_call():
+    """Plain text with no call shape yields zero calls (no false positives)."""
+    r = parse("Sure, I'll help you with that — what file did you mean?")
+    assert r.calls == []
+
+
+def test_parse_data_json_without_name_is_not_a_call():
+    """A JSON object that isn't a tool call (no name key) is left alone."""
+    r = parse('{"temperature": 21, "humidity": 80}')
+    assert r.calls == []
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 

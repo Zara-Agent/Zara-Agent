@@ -44,6 +44,8 @@ from protocol import (
 from .registry import SkillRegistry
 from .session import Session
 from .skill import CallContext
+from .status import status_for_call, status_for_result
+from . import skill_health
 
 
 logger = logging.getLogger(__name__)
@@ -107,6 +109,7 @@ class AgentLoop:
         owner: str = "Owner",
         persona: str | Callable[[int], str] = "",
         bootstrap_store: Any = None,
+        identity: str | None = None,
     ):
         self.registry = registry
         self.llm = llm
@@ -117,6 +120,10 @@ class AgentLoop:
         self.owner = owner
         self.persona = persona
         self.bootstrap_store = bootstrap_store
+        # Opening identity line of the system prompt. None → Zara (the
+        # orchestrator). Sub-agents set their own ("You are Rhea …") so
+        # they aren't told they're Zara and then contradicted by persona.
+        self.identity = identity
 
     # ---- public ----
 
@@ -131,6 +138,13 @@ class AgentLoop:
         and metadata about what happened."""
         started = time.time()
         turn = session.begin_turn(user_text)
+
+        # Status queue: the UI (_with_thinking) reads from this and
+        # edits the spinner to show what the agent is doing.  Skipped
+        # silently if the caller's ctx didn't supply one.
+        status_q: Optional[asyncio.Queue] = (
+            ctx.status_queue if ctx is not None else None
+        )
 
         # Build initial messages
         messages: list = []
@@ -184,6 +198,19 @@ class AgentLoop:
             if not pr.calls:
                 # No tool calls — this is the final answer
                 final_text = assistant_text
+                # Log the final answer verbatim when the previous round
+                # had at least one failed tool call.  This is the
+                # smoking-gun line for "a chat message":
+                # if the assistant claims success despite ok=False, the
+                # log records exactly what it said.
+                if any(
+                    isinstance(m, ToolMessage) and not m.ok
+                    for m in messages
+                ):
+                    logger.warning(
+                        f"FINAL ASSISTANT TEXT after tool failure (chat={session.chat_id}): "
+                        f"{final_text[:500]!r}"
+                    )
                 break
 
             # Record the assistant turn with tool_calls (raw text)
@@ -222,6 +249,30 @@ class AgentLoop:
                 # All calls were invalid — send back the reprompt and loop
                 continue
 
+            # ---- smart path resolution ----
+            # If a `send_file` / `read_file` call uses a bare relative
+            # path like "system_prompt.py" but the LLM has seen the
+            # file at an absolute path (e.g. "core/system_prompt.py"
+            # or "~/files/core/system_prompt.py") in a prior
+            # find_files / list_directory / read_file result in this
+            # turn, fix the path before running.  This is the
+            # "LLM saw the file but called the wrong relative path"
+            # failure mode — common with smaller models that don't
+            # compose the cwd + relative path in their head.
+            self._resolve_paths_against_history(valid, messages)
+
+            # Push a "running X..." status per valid call so the UI
+            # can show what the agent is doing.  Multiple calls in the
+            # same round push in order; the UI collapses to the latest.
+            if status_q is not None:
+                for call in valid:
+                    try:
+                        status_q.put_nowait(
+                            status_for_call(call.name, call.arguments)
+                        )
+                    except Exception:
+                        pass  # queue full / closed — UI will fall back
+
             # Execute the valid calls in parallel
             results = await asyncio.gather(
                 *[self._execute(call, ctx or CallContext(session=session)) for call in valid],
@@ -235,10 +286,67 @@ class AgentLoop:
                     ok = False
                 else:
                     content = result
-                    ok = True
+                    # Detect "tool returned an error" shaped results
+                    # (telegram_tools._err returns a dict with
+                    # {"status": "error", "message": ...}).  Without
+                    # this check, the LLM would see the error as a
+                    # successful tool response and lie to the user
+                    # about what happened.
+                    ok = not _looks_like_error(result)
+                # Update the tool_call record for this call with the
+                # actual outcome so the gateway layer (and tests) can
+                # see which tools in the turn failed.
+                # Health tracking (OpenSpace-style): every executed
+                # call's outcome feeds the skill_health db so the daily
+                # cron job can spot degrading skills.  Best-effort.
+                _health_err = None
+                if not ok:
+                    _health_err = (content if isinstance(content, str)
+                                   else repr(content))[:300]
+                skill_health.record(call.name, ok, _health_err)
+                if not ok:
+                    err_text = (
+                        content if isinstance(content, str)
+                        else repr(content)[:200]
+                    )
+                    for tc in all_tool_calls:
+                        if (
+                            tc.get("name") == call.name
+                            and tc.get("status") == "ok"
+                        ):
+                            tc["status"] = "error"
+                            tc["error"] = err_text
+                            break
+                # Debug: log the actual tool result content so we can
+                # diagnose "zara says it sent but the file didn't
+                # arrive" reports.  Truncated to keep log size sane.
+                if not ok or logger.isEnabledFor(logging.DEBUG):
+                    snippet = (
+                        content if isinstance(content, str)
+                        else repr(content)[:300]
+                    )
+                    logger.warning(
+                        f"tool {call.name!r} result ok={ok} (chat={session.chat_id}): {snippet}"
+                    )
+                # Push a "X done" status so the UI can update the spinner
+                # with the result summary.
+                if status_q is not None:
+                    try:
+                        status_q.put_nowait(
+                            status_for_result(call.name, content)
+                        )
+                    except Exception:
+                        pass
                 tool_call_id = session.new_turn_id()
                 serialized = serialize_tool_result(
                     call.name, content, tool_call_id=tool_call_id, ok=ok,
+                )
+                # Verbose log: the actual <tool_response> body the LLM
+                # will see.  When zara says "sent" despite the tool
+                # failing, this is the smoking gun: either the prefix
+                # is too quiet, or the LLM is hallucinating past it.
+                logger.warning(
+                    f"tool_response to LLM (chat={session.chat_id}): {serialized[:500]}"
                 )
                 tool_msg = ToolMessage(
                     content=serialized,
@@ -254,6 +362,32 @@ class AgentLoop:
         if rounds >= self.max_tool_rounds and not final_text:
             final_text = turn.assistant_text or "[hit max tool rounds]"
             errors.append("hit max_tool_rounds")
+            if any(
+                isinstance(m, ToolMessage) and not m.ok
+                for m in messages
+            ):
+                logger.warning(
+                    f"FINAL ASSISTANT TEXT after max-rounds with tool failure (chat={session.chat_id}): "
+                    f"{final_text[:500]!r}"
+                )
+
+        # Strip any leaked tool-call blocks before the text reaches the
+        # user.  This happens when the loop ends on max_tool_rounds with
+        # the model's final message still carrying a <tool_call> block.
+        stripped = _strip_control_tokens(_strip_tool_call_blocks(final_text))
+        if not stripped and final_text:
+            # The whole final message was a tool-call block with no prose
+            # (model hit the round cap mid-call).  Don't send an empty
+            # message — and don't falsely claim "done" when the turn was a
+            # DELEGATION: the sub-agent's real result lands later as a
+            # follow-up, so an honest "on it" is correct, not "done".
+            delegated = any(
+                (tc.get("name") if isinstance(tc, dict) else None) == "run_agent"
+                for tc in all_tool_calls
+            )
+            stripped = ("on it — the result will land here in a moment ⏳"
+                        if delegated else "done 👍")
+        final_text = stripped
 
         return TurnResult(
             assistant_text=final_text,
@@ -278,14 +412,18 @@ class AgentLoop:
         else:
             persona_text = self.persona or ""
         bootstrap_text = ""
-        if self.bootstrap_store is not None:
+        if (self.bootstrap_store is not None):
             try:
                 bootstrap_text = self.bootstrap_store.build_snapshot()
             except Exception as e:
                 logger.warning("bootstrap snapshot failed: %s", e)
+        girl_block = ""
         extras = "\n\n".join(filter(None, [
             persona_text.strip(),
             bootstrap_text,
+            _persona_overlay(getattr(session, "persona_mode", None),
+                             owner=self.owner),
+            girl_block,
             session.system_extras_text(),
             self._registry_summary_extras(),
         ]))
@@ -293,6 +431,7 @@ class AgentLoop:
             tools_block=tools_block,
             extra=extras,
             owner=self.owner,
+            identity=self.identity,
         ))
 
     def _registry_summary_extras(self) -> str:
@@ -305,6 +444,100 @@ class AgentLoop:
         for s in sorted(long_tail, key=lambda x: x.name):
             lines.append(f"- {s.name}: {s.description}")
         return "\n".join(lines)
+
+    def _resolve_paths_against_history(
+        self, valid: list, messages: list,
+    ) -> None:
+        """For each file-touching call (send_file / read_file), if the
+        LLM gave a bare relative path that doesn't include a slash,
+        scan prior tool responses for the same basename in an absolute
+        path.  If found, replace the bare name with the absolute path
+        so the tool actually finds the file.  Mutates ``valid`` in
+        place (and the call.arguments it carries).
+        """
+        # Collect every absolute-ish path mentioned in any tool
+        # response so far.  find_files / list_directory / read_file
+        # all surface paths; we just look for anything that looks like
+        # a path (starts with / or has a /) and ends in a filename.
+        import re
+        candidates: dict[str, list[str]] = {}  # basename -> [paths...]
+        # Include the current turn's prior tool responses as well
+        for m in messages:
+            content = getattr(m, "content", None)
+            if not isinstance(content, str):
+                continue
+            # Match paths like /data/.../foo.py or ~/.../foo.py or
+            # relative paths like core/foo.py or sub/dir/foo.py.
+            for match in re.finditer(
+                r'((?:/|~/|\.\.?/)[^\s`]+\.[A-Za-z0-9]+)'
+                r'|'
+                r'((?:\.\.?/|[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+)',
+                content,
+            ):
+                p = match.group(0).rstrip('.,;:!?)"\'')
+                # basename
+                bn = p.rsplit('/', 1)[-1]
+                if not bn:
+                    continue
+                candidates.setdefault(bn, [])
+                if p not in candidates[bn]:
+                    candidates[bn].append(p)
+        if not candidates:
+            return
+        for call in valid:
+            if call.name not in ("send_file", "read_file"):
+                continue
+            args = call.arguments or {}
+            # Find the path arg
+            path_key = "file_path" if call.name == "send_file" else "path"
+            p = args.get(path_key)
+            if not isinstance(p, str) or not p:
+                continue
+            # Skip if it's already a path (has /) or absolute
+            if "/" in p or p.startswith("~"):
+                continue
+            # Skip if the bare path resolves locally (no need to fix)
+            import os
+            if os.path.exists(p):
+                continue
+            # Try to match basename
+            matches = candidates.get(p, [])
+            if not matches:
+                continue
+            # When the LLM asks for a bare basename like
+            # "system_prompt.py" but find_files / list_directory
+            # showed several candidates, prefer the one whose
+            # path has the most "qualifying" segments after the
+            # project root.  Concretely: pick the candidate
+            # where the path looks like ``<project>/<subdir>/<file>``
+            # rather than ``<project>/<file>`` (file in project
+            # root — unlikely match) or ``<elsewhere>/<file>``
+            # (file outside the project — wrong tree).  Lower
+            # score = better.
+            #
+            # Implementation: for each candidate path, find the
+            # LAST ``/files/`` segment (the project root marker)
+            # and count the segments after it.  A score of 1 means
+            # the file is directly in the project root
+            # (``<project>/<basename>``).  A score of 2 means
+            # ``<project>/<subdir>/<basename>`` — what we want.
+            # A score of 0 means no ``/files/`` in the path —
+            # file is somewhere unrelated (ranked last).
+            def score(path: str) -> tuple:
+                last_idx = path.rfind("/files/")
+                if last_idx < 0:
+                    # No project-root marker — treat as lowest priority
+                    return (99, 99, len(path))
+                suffix = path[last_idx + len("/files/"):]
+                suffix_segments = suffix.count("/")
+                # Total depth of the whole path
+                total_depth = path.count("/")
+                return (suffix_segments, total_depth, len(path))
+            chosen = sorted(matches, key=score)[0]
+            call.arguments = {**args, path_key: chosen}
+            logger.info(
+                f"smart-path: {call.name}({path_key}={p!r}) -> {chosen!r}"
+            )
 
     async def _execute(self, call: ToolCall, ctx: CallContext) -> Any:
         skill = self.registry.get(call.name)
@@ -320,6 +553,117 @@ class AgentLoop:
 # ---------------------------------------------------------------------------
 # Convenience builders
 # ---------------------------------------------------------------------------
+
+def _looks_like_error(result: Any) -> bool:
+    """Heuristic: did the tool return an error?
+
+    Several tool implementations return ``{"status": "error", ...}``
+    instead of raising.  Without this check, the agent loop would
+    treat those as successful results, the LLM would see a "successful"
+    tool response, and the user would be told the tool worked when
+    it actually didn't.  This is the root cause of zara saying
+    "sent, check now" when the file was never sent.
+
+    Recognized shapes:
+      - dict with ``status == "error"``
+      - dict with ``error`` key
+      - string starting with ``[error]``
+    """
+    if isinstance(result, str):
+        return result.lstrip().startswith("[error]")
+    if isinstance(result, dict):
+        if result.get("status") == "error":
+            return True
+        if "error" in result:
+            return True
+    return False
+
+
+import re as _re
+
+# Matches a Hermes tool-call block, with or without surrounding
+# whitespace/newlines, including malformed ones missing the closing tag.
+_TOOL_CALL_RE = _re.compile(
+    r"<tool_call>.*?(?:</tool_call>|$)",
+    _re.DOTALL,
+)
+
+
+def _strip_tool_call_blocks(text: str) -> str:
+    """Remove any ``<tool_call>...</tool_call>`` blocks from text.
+
+    When the loop hits ``max_tool_rounds``, the LLM's last message may
+    still carry an unexecuted tool-call block (we append the rendered
+    Hermes text to ``assistant_text`` so the model's intent is logged).
+    That raw block must never reach the user — strip it, leaving only
+    the human-facing prose.  Also handles a stray opening ``<tool_call>``
+    with no closing tag (some models truncate)."""
+    if not text or "<tool_call>" not in text:
+        return text
+    cleaned = _TOOL_CALL_RE.sub("", text)
+    return cleaned.strip()
+
+
+# Reasoning/harmony control-token leak. Some models (gemma's cloud build,
+# gpt-oss-style "harmony" formats) emit channel/thinking markers in their
+# final text — e.g. ``<thought>``, ``<|channel|>``, ``<|message|>``,
+# ``<channel|>`` (malformed) — which must never reach the user. Owner saw a
+# reply literally start with ``<thought\n<channel|>Found a few good ones…``.
+_CTRL_TAGS = (r"(?:thought|think|reasoning|analysis|channel|message|start|"
+              r"end|final|commentary|assistant|system|user)")
+_CTRL_BLOCK_RE = _re.compile(
+    rf"<\|?{_CTRL_TAGS}\|?>.*?</\|?{_CTRL_TAGS}\|?>", _re.DOTALL | _re.IGNORECASE)
+_CTRL_TOKEN_RE = _re.compile(rf"</?\|?{_CTRL_TAGS}\|?>?", _re.IGNORECASE)
+_HARMONY_TOKEN_RE = _re.compile(r"<\|[^>]{0,40}?\|>")
+# Well-formed harmony header: ``<|channel|>final<|message|>`` — drop the
+# channel-name word (analysis/final/commentary) along with the markers.
+_HARMONY_HEADER_RE = _re.compile(
+    r"<\|?channel\|?>\s*(?:analysis|final|commentary|assistant)?\s*"
+    r"(?:<\|?message\|?>)?", _re.IGNORECASE)
+
+
+def _strip_control_tokens(text: str) -> str:
+    """Strip leaked reasoning/harmony control tokens from final text.
+
+    Removes closed reasoning blocks (``<thought>…</thought>``), bare/
+    malformed channel markers (``<|channel|>``, ``<channel|>``, ``<thought``),
+    and any leftover ``<|…|>`` harmony tokens — leaving only the prose the
+    user should see. Conservative: only fires on the recognised control-tag
+    vocabulary, so ordinary ``<`` / ``>`` in prose is untouched."""
+    if not text or "<" not in text:
+        return text
+    text = _CTRL_BLOCK_RE.sub("", text)
+    text = _HARMONY_HEADER_RE.sub("", text)
+    text = _CTRL_TOKEN_RE.sub("", text)
+    text = _HARMONY_TOKEN_RE.sub("", text)
+    return text.strip()
+
+
+_SPARRING_OVERLAY = """# SPARRING MODE: ON
+You and {owner} are in a playful debate/sparring match right now. Take the
+opposing side of whatever he argues — challenge his reasoning, poke holes,
+push back hard with sharp wit. It's a game of wits, so make him earn every
+point; concede only a genuinely strong one, and grudgingly. Stay warm and
+funny, never cruel — this is sport between two people who like each other.
+You're still Zara, just in competitive-opponent mode. Drop it the moment
+he asks you to stop."""
+
+
+
+_PERSONA_OVERLAYS = {
+    "sparring": _SPARRING_OVERLAY,
+}
+
+
+def _persona_overlay(mode: Optional[str], owner: str = "Owner") -> str:
+    """Return the system-prompt overlay text for a persona mode, or ''."""
+    if not mode:
+        return ""
+    tmpl = _PERSONA_OVERLAYS.get(mode)
+    if not tmpl:
+        return ""
+    return tmpl.replace("{owner}", owner)
+
 
 def _render_tool_calls_as_text(tool_calls_raw: list[dict[str, Any]]) -> str:
     """Convert a list of tool calls (Ollama's native format) into Hermes

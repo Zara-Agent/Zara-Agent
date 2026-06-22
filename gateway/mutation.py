@@ -58,9 +58,19 @@ class MutationRecord:
 # Dry-run validation
 # ---------------------------------------------------------------------------
 
-def dry_run_python(path: Path) -> tuple[bool, str]:
-    """Check that `path` is a syntactically valid Python file and that
-    its imports resolve.  Returns (ok, message)."""
+# Output dirs holding code meant to RUN ELSEWHERE (Owner's RTX 4060 PC),
+# not on the phone. Their scripts legitimately import torch/transformers/
+# peft etc. which are deliberately absent here — so import-resolution must
+# be SKIPPED for them, or every ml_intern/coder deliverable gets rolled
+# back ("import 'torch' fails: No module named 'torch'") and never saves.
+# Syntax is still checked. Matched on any path component.
+_NO_IMPORT_CHECK_DIRS = {"finetune", "recruiter_reports", "agent_workspaces"}
+
+
+def dry_run_python(path: Path, *, check_imports: bool = True) -> tuple[bool, str]:
+    """Check that `path` is a syntactically valid Python file and (unless
+    ``check_imports`` is False) that its imports resolve.  Returns
+    (ok, message)."""
     try:
         src = path.read_text(encoding="utf-8")
     except Exception as e:
@@ -69,6 +79,8 @@ def dry_run_python(path: Path) -> tuple[bool, str]:
         tree = ast.parse(src, filename=str(path))
     except SyntaxError as e:
         return False, f"syntax error: {e}"
+    if not check_imports:
+        return True, "ok (syntax only — imports not checked for offboard script)"
     # Check imports resolve (best-effort — actually importable modules
     # we can probe; relative imports we skip)
     for node in ast.walk(tree):
@@ -328,7 +340,10 @@ def apply_full_write(
         return False, f"write failed (rolled back): {e}"
 
     if path.suffix == ".py":
-        ok, msg = dry_run_python(path)
+        # Skip import-resolution for offboard deliverables (finetune/ etc.)
+        # — they import GPU/ML libs absent on the phone by design.
+        check_imports = not (_NO_IMPORT_CHECK_DIRS & set(path.parts))
+        ok, msg = dry_run_python(path, check_imports=check_imports)
         if not ok:
             if original:
                 shutil.copy2(str(backup_path), str(path))

@@ -45,9 +45,14 @@ import agents.job_agent as job_agent
 import agents.job_applier_agent as job_applier_agent
 import agents.gmail_agent as gmail_agent
 import agents.researcher_agent as researcher_agent
+import agents.coding_agent as coding_agent  # registers the "coder" sub-agent
+import agents.reasoning_agent as reasoning_agent  # registers the "reasoner" sub-agent
+import agents.ml_intern_agent as ml_intern_agent  # registers the "ml_intern" sub-agent
+import agents.hiring_agent as hiring_agent  # registers the "recruiter" sub-agent
 
 from core.config import (
-    ALLOWED_CHAT_IDS, DATA_DIR, GENE_POOL_PATH, GERMAN_TIP_HOUR,
+    ALLOWED_CHAT_IDS, ALLOWED_GROUP_IDS, GROUP_CHATS_ENABLED,
+    DATA_DIR, GENE_POOL_PATH, GERMAN_TIP_HOUR,
     LOCK_FILE, MODEL, OLLAMA_GENERATE_URL, OLLAMA_URL,
     PROACTIVE_ENABLED, PROACTIVE_MAX_HOURS, PROACTIVE_MIN_HOURS,
     TELETHON_API_HASH, TELETHON_API_ID, TELETHON_SESSION,
@@ -63,6 +68,14 @@ from webhook import start_webhook
 # v2 is the primary responder: silence the old path's catch-all text handler
 import os as _os
 _os.environ["ZARA_GATEWAY_PRIMARY"] = "1"
+
+# Stage 4d: when ZARA_CRON_PRIMARY=1 the unified cron Runner drives the
+# 7 background jobs (proactive, sensory, nightly applier, dreaming,
+# routine scheduler, german tutor, memory_idle) via gw.start_cron().
+# When 0 (default for now — safe rollout) the legacy proactive.py loops
+# run instead, exactly as before.  Flip to 1 to cut over; flip back to
+# 0 to back out.  The two MUST NOT both run or jobs fire twice.
+ZARA_CRON_PRIMARY = _os.environ.get("ZARA_CRON_PRIMARY", "0") == "1"
 
 # ── New: the gateway ─────────────────────────────────────────────────────────
 from gateway import (
@@ -101,28 +114,33 @@ def _check_ollama():
 
 def _start_tunnel():
     """Start the cloudflared tunnel.  Idempotent: kills any existing
-    'cloudflared tunnel run agent' processes first so we don't
-    accumulate dozens of duplicates on bot restarts.
+    tunnel processes first so we don't accumulate duplicates on restart.
+
+    Runs the **zara** tunnel (example.com → :8090 PWA,
+    example.com → :8080 webhook per ~/.cloudflared/config.yml).
+    The old 'agent' tunnel was deleted upstream; we also reap any stray
+    'agent' runners so they stop returning 530.
     """
     try:
         import shutil, subprocess as _sp
         if not shutil.which("cloudflared"):
             print("⚠️  cloudflared not found — webhook only on local network")
             return
-        # Kill any existing tunnel processes for THIS tunnel name
-        try:
-            _sp.run(["pkill", "-9", "-f", "cloudflared tunnel run agent"],
-                    check=False, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
-        except Exception:
-            pass
+        # Reap any existing tunnel runners (the new zara AND the dead agent).
+        for pat in ("cloudflared tunnel run zara", "cloudflared tunnel run agent"):
+            try:
+                _sp.run(["pkill", "-9", "-f", pat],
+                        check=False, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+            except Exception:
+                pass
         # Brief grace period so the port is released
         import time as _t; _t.sleep(0.5)
         _sp.Popen(
-            ["cloudflared", "tunnel", "run", "agent"],
+            ["cloudflared", "tunnel", "run", "zara"],
             stdout=_sp.DEVNULL,
             stderr=_sp.DEVNULL,
         )
-        print("🌐 Cloudflare tunnel started")
+        print("🌐 Cloudflare tunnel started (zara)")
     except Exception as e:
         logger.error(f"Tunnel start error: {e}")
 
@@ -170,6 +188,21 @@ async def _build_gateway(client: TelegramClient) -> Gateway:
     except Exception as e:
         logger.warning(f"memory store unavailable: {e}")
 
+    # Semantic memory: embedding index (nomic-embed-text via local
+    # ollama).  New turns embed at write time (daemon thread); recall
+    # blends cosine hits in.  None-safe: if the model isn't pulled,
+    # recall silently stays keyword-only.
+    if memory_store is not None:
+        try:
+            from memory_layer.semantic import SemanticIndex
+            memory_store.semantic = SemanticIndex(
+                memory_store.base_dir, ollama_url=OLLAMA_URL)
+            memory_store.on_append = memory_store.semantic.embed_turn_bg
+            logger.info(
+                f"semantic index ready ({memory_store.semantic.count()} vectors)")
+        except Exception as e:
+            logger.warning(f"semantic index unavailable: {e}")
+
     try:
         from memory_layer.bootstrap import BootstrapStore
         bootstrap_store = BootstrapStore()
@@ -187,6 +220,21 @@ async def _build_gateway(client: TelegramClient) -> Gateway:
     return gw, memory, memory_store, bootstrap_store, write_gates
 
 
+# Tools that deliver to a chat via a `target` param but whose name does
+# NOT contain "send" — these must also be pinned to the current chat.
+_CHAT_TARGET_TOOLS = {
+    "create_and_send_file", "upload_file", "reply_to_message",
+}
+
+# Read-side tools where a missing/hallucinated `target` should DEFAULT to
+# the current chat (not be forced — cross-chat reads are legitimate).
+# "download the file I sent" / "check the last messages" must not die on
+# entity-resolution because the model guessed a username.
+_CHAT_DEFAULT_TOOLS = {
+    "download_media", "get_messages", "search_messages", "mark_as_read",
+}
+
+
 def _register_tg_registry_as_skills(gw: Gateway):
     """Promote every entry in agent._TG_REGISTRY to a gateway Skill.
 
@@ -200,6 +248,11 @@ def _register_tg_registry_as_skills(gw: Gateway):
     long_tail = 0
     for tool_name, meta in agent_mod._TG_REGISTRY.items():
         try:
+            # send_reaction removed: the small model looped on it (retrying
+            # invalid emojis / NOT_MODIFIED), burning tool rounds so real
+            # work — e.g. run_agent("coder") — never got reached. Drop it.
+            if tool_name == "send_reaction":
+                continue
             desc = meta.get("description", tool_name) or tool_name
             schema = extract_schema_from_description(desc)
             fn = meta.get("fn")
@@ -207,7 +260,24 @@ def _register_tg_registry_as_skills(gw: Gateway):
                 continue
             def make_skill_fn(_fn, _name):
                 async def skill_fn(args, *, ctx):
-                    return await _fn(args or {})
+                    args = dict(args or {})
+                    # Safety: any tool that delivers to a chat must target
+                    # the CURRENT chat.  Override whatever the LLM
+                    # hallucinated so files/messages never leak to another
+                    # conversation.  This must catch more than `send_*`:
+                    # `create_and_send_file` was the live leak — it starts
+                    # with `create_`, slipped the old `send_` check, and
+                    # delivered to the LLM-chosen id (e.g. Sam's).
+                    if ctx is not None and ctx.chat_id is not None and (
+                        _name in _CHAT_TARGET_TOOLS or "send" in _name
+                    ):
+                        args["target"] = str(ctx.chat_id)
+                    # Read-side default: current chat when target omitted.
+                    if (ctx is not None and ctx.chat_id is not None
+                            and _name in _CHAT_DEFAULT_TOOLS
+                            and not args.get("target")):
+                        args["target"] = str(ctx.chat_id)
+                    return await _fn(args)
                 skill_fn.__name__ = f"tg_{_name}"
                 return skill_fn
             # Strip the "params: ..." trailer from the description for the model
@@ -215,6 +285,17 @@ def _register_tg_registry_as_skills(gw: Gateway):
             clean_desc = _re.sub(r"\n*\s*params?\s*:.*$", "", desc, flags=_re.DOTALL).strip()
             if not clean_desc:
                 clean_desc = tool_name
+            # Promote critical messaging/file/web tools to always-on so the
+            # LLM can use them in a single turn without search_tools().
+            always_on = tool_name in {
+                "send_message", "send_file", "send_photo", "send_location",
+                "send_poll", "send_album", "send_contact",
+                "forward_messages", "download_media", "get_messages",
+                "get_dialogs", "search_messages", "mark_as_read",
+                "create_and_send_file", "edit_message", "delete_messages",
+                "get_me", "get_user_info", "resolve_entity",
+                "web_fetch", "web_search", "find_files",
+            }
             skill = Skill(
                 name=tool_name,
                 description=clean_desc,
@@ -222,15 +303,64 @@ def _register_tg_registry_as_skills(gw: Gateway):
                 fn=make_skill_fn(fn, tool_name),
                 required=schema.get("required", []),
                 category="telegram",
-                always_on=False,
+                always_on=always_on,
                 tags=["telegram", "user-account"],
             )
             gw.registry.add(skill)
             count += 1
-            long_tail += 1
+            if always_on:
+                logger.debug(f"promoted {tool_name} to always-on")
+            else:
+                long_tail += 1
         except Exception as e:
             logger.warning(f"could not wrap tg tool {tool_name!r}: {e}")
     logger.info(f"promoted {count} telegram tools to long-tail skills")
+
+
+# Reel-link flow state: chat_id -> {"path": downloaded clip, "ts": when}.
+# A pasted reel link downloads + sends the clip + asks to confirm; a short
+# "yes" within the window then triggers the frame-by-frame explanation.
+_pending_reels: dict = {}
+_REEL_PENDING_TTL = 600  # seconds
+
+
+def _is_affirm(s: str) -> bool:
+    import re as _re
+    s = (s or "").strip().lower()
+    if len(s) > 25:                       # confirmations are short
+        return False
+    toks = set(_re.findall(r"[a-z]+", s))
+    return bool(toks & {
+        "yes", "yep", "yeah", "ya", "yup", "sure", "ok", "okay", "go",
+        "explain", "do", "please", "haan", "ha", "han", "sahi", "dekh",
+        "dekho", "bata", "batao", "kar", "karo", "y"}) or s in (
+        "go ahead", "break it down", "go for it")
+
+
+def _is_neg(s: str) -> bool:
+    import re as _re
+    s = (s or "").strip().lower()
+    if len(s) > 25:
+        return False
+    toks = set(_re.findall(r"[a-z]+", s))
+    return bool(toks & {
+        "no", "nope", "nah", "dont", "skip", "nahi", "mat", "cancel", "leave"})
+
+
+async def _heartbeat_loop():
+    """Touch a heartbeat file every few minutes so the stack watchdog +
+    the startup crash-recovery check can tell a real outage (stale file)
+    from a quick manual restart (fresh file)."""
+    import time as _t
+    from pathlib import Path as _P
+    hb = _P.home() / ".agent_data" / "bot_heartbeat"
+    hb.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        try:
+            hb.write_text(str(_t.time()), encoding="utf-8")
+        except Exception:
+            pass
+        await asyncio.sleep(300)  # 5 min
 
 
 # ── main coroutine ──────────────────────────────────────────────────────────
@@ -247,8 +377,44 @@ async def run():
         connection=ConnectionTcpAbridged,
     )
 
+    # MTProto proxy fallback: when ZARA_MTPROXY="server:port:secret" is set,
+    # telethon dials Telegram THROUGH the proxy instead of directly — so the
+    # bot reaches Telegram even when the ISP blocks it (the India ban),
+    # without depending on a phone-wide VPN that leaks Termux/IPv6 traffic.
+    # Off by default ("") → unchanged direct connection.
+    from core.config import ZARA_MTPROXY
+    if ZARA_MTPROXY.strip():
+        try:
+            from telethon.network import (
+                ConnectionTcpMTProxyRandomizedIntermediate)
+            server, port, secret = ZARA_MTPROXY.strip().split(":", 2)
+            client_kwargs["connection"] = (
+                ConnectionTcpMTProxyRandomizedIntermediate)
+            client_kwargs["proxy"] = (server, int(port), secret)
+            logger.info("Telethon: using MTProto proxy %s:%s", server, port)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "Telethon: bad ZARA_MTPROXY %r (%s) — want 'server:port:secret'; "
+                "falling back to direct connection", ZARA_MTPROXY, e)
+
     client = TelegramClient(StringSession(TELETHON_SESSION), **client_kwargs)
-    await client.connect()
+    # Connect with an OUTER retry loop that never gives up. Without this, when
+    # Telegram is unreachable (e.g. the India ban) client.connect() exhausts
+    # its retries and RAISES → run() exits → the process dies → the watchdog
+    # relaunches it ~every 4 min, and each relaunch spawns another watchdog.
+    # Staying alive and retrying quietly stops that crash-loop; when Telegram
+    # (or an MTProxy) becomes reachable the connect simply succeeds.
+    _conn_attempt = 0
+    while True:
+        try:
+            await client.connect()
+            break
+        except Exception as e:  # noqa: BLE001
+            _conn_attempt += 1
+            logger.warning(
+                "Telethon connect failed (attempt %d) — staying alive, retry "
+                "in 60s (likely the Telegram block): %s", _conn_attempt, e)
+            await asyncio.sleep(60)
     if not await client.is_user_authorized():
         logger.warning("Session expired — would need re-auth (skipping in v2)")
         return
@@ -267,11 +433,44 @@ async def run():
         except Exception as e:
             logger.warning(f"could not resolve {chat_id}: {e}")
 
+    # ── crash-recovery notice (paired with the stack watchdog) ─────────────
+    # The bot touches a heartbeat file every few minutes. On startup, if that
+    # file is STALE (older than the threshold), the bot was down for real —
+    # tell Owner so a phantom-kill / deep-sleep reap isn't silent. A quick
+    # MANUAL restart leaves a fresh heartbeat, so this stays quiet then (no
+    # flag race). Self-contained: see _heartbeat_loop below.
+    try:
+        import time as _t
+        from pathlib import Path as _P
+        _hb = _P.home() / ".agent_data" / "bot_heartbeat"
+        _STALE = 12 * 60  # seconds; > heartbeat interval + a couple of misses
+        if _hb.exists() and ALLOWED_CHAT_IDS:
+            down_for = _t.time() - _hb.stat().st_mtime
+            if down_for > _STALE:
+                mins = int(down_for // 60)
+                await client.send_message(
+                    ALLOWED_CHAT_IDS[0],
+                    f"⚙️ heads up — I was offline for ~{mins} min (phone "
+                    f"reaped Termux, most likely) and the watchdog just "
+                    f"brought me back. all good now.")
+                logger.info(f"sent crash-recovery notice (down ~{mins}m)")
+    except Exception as e:
+        logger.warning(f"crash-recovery notice failed: {e}")
+
     # ── inject client into modules (same as main.py) ───────────────────────
     agent_mod.telethon_client = client
     proactive_mod.telethon_client = client
     german_tutor_mod.telethon_client = client
     subagent_mod.telethon_client = client
+    # user-defined reminders (schedule_reminder skill) fire via the
+    # cron user_reminders job, which sends through this client.
+    import cron.reminders as _reminders_mod
+    _reminders_mod.telethon_client = client
+    # scheduled-AGENT tasks (schedule_agent_task skill) ride the same
+    # user_reminders tick and deliver their agent's output via this client.
+    # (gateway is injected below, next to cron_jobs._gateway.)
+    import cron.scheduled_agents as _sched_agents_mod
+    _sched_agents_mod.telethon_client = client
 
     # ── register telegram tools + tool engine (same as main.py) ────────────
     try:
@@ -294,6 +493,12 @@ async def run():
     # ── build the gateway ──────────────────────────────────────────────────
     gw, gw_memory, gw_memory_store, gw_bootstrap_store, gw_write_gates = await _build_gateway(client)
     _register_tg_registry_as_skills(gw)
+    try:
+        import code_graph
+        code_graph.register(gw)
+        logger.info("code graph skills registered")
+    except Exception as _e:
+        logger.warning(f"code graph skills unavailable: {_e}")
     logger.info(
         f"gateway ready: {len(gw.registry)} skills "
         f"({len(gw.registry.always_on())} always-on, "
@@ -306,22 +511,52 @@ async def run():
     agent_mod._sticker_cache = sticker_cache
     asyncio.create_task(sticker_cache.load(client))
 
-    # ── background loops (same as main.py) ─────────────────────────────────
+    # liveness heartbeat (paired with the stack watchdog + recovery notice)
+    asyncio.create_task(_heartbeat_loop())
+
+    # One-time portfolio backfill so the analytics/graph aren't empty —
+    # scans recent channel history (INSERT OR IGNORE, safe to repeat).
+    from core.config import PORTFOLIO_CHANNEL_ID as _PF_CH
+    if _PF_CH:
+        async def _pf_backfill():
+            try:
+                from core.portfolio import backfill
+                await backfill(client, _PF_CH, limit=800)
+            except Exception:
+                logger.exception("portfolio backfill task failed")
+        asyncio.create_task(_pf_backfill())
+
+    # ── background jobs ────────────────────────────────────────────────────
     memory = ConversationMemory()
-    pm = ProactiveMessenger(memory)
-    asyncio.create_task(pm.run())
 
-    from proactive import SensoryAutonomyLoop
-    asyncio.create_task(SensoryAutonomyLoop(memory).run())
+    if ZARA_CRON_PRIMARY:
+        # Stage 4d: the unified cron Runner drives all 7 jobs.  Bootstrap
+        # the proactive singletons (the tick callables delegate to them),
+        # then start the runner.  We do NOT spawn the legacy .run() loops
+        # below — that would double-fire every job.
+        import cron.jobs as cron_jobs
+        cron_jobs.bootstrap(memory)
+        cron_jobs._gateway = gw  # skill_health job needs the registry + coder
+        _sched_agents_mod.gateway = gw  # scheduled-agent tasks run via gw
+        await gw.start_cron()
+        logger.info("cron: ZARA_CRON_PRIMARY=1 — unified runner drives all cron jobs")
+    else:
+        # Legacy path: each proactive class runs its own forever-loop.
+        pm = ProactiveMessenger(memory)
+        asyncio.create_task(pm.run())
 
-    from proactive import NightlyJobApplier
-    asyncio.create_task(NightlyJobApplier().run())
+        from proactive import SensoryAutonomyLoop
+        asyncio.create_task(SensoryAutonomyLoop(memory).run())
 
-    from proactive import DreamingLoop
-    asyncio.create_task(DreamingLoop(memory).run())
+        from proactive import NightlyJobApplier
+        asyncio.create_task(NightlyJobApplier().run())
 
-    from proactive import RoutineSchedulerLoop
-    asyncio.create_task(RoutineSchedulerLoop(memory).run())
+        from proactive import DreamingLoop
+        asyncio.create_task(DreamingLoop(memory).run())
+
+        from proactive import RoutineSchedulerLoop
+        asyncio.create_task(RoutineSchedulerLoop(memory).run())
+        logger.info("cron: ZARA_CRON_PRIMARY=0 — legacy proactive loops active")
 
     channel_monitor = ChannelMonitor()
 
@@ -330,7 +565,10 @@ async def run():
     threading.Thread(target=_start_tunnel, daemon=True).start()
 
     # ── German tutor (same as main.py) ──────────────────────────────────────
-    asyncio.create_task(GermanTutor().run())
+    # When cron is primary, german_tutor is one of the 7 jobs the runner
+    # drives (via cron.jobs.tick_german_tutor) — don't also run its loop.
+    if not ZARA_CRON_PRIMARY:
+        asyncio.create_task(GermanTutor().run())
 
     # ── register the OLD handlers (so /commands work) ──────────────────────
     # Pass the v2 memory store so the v1 path also writes to the same
@@ -395,19 +633,27 @@ async def run():
         text = _re.sub(r"\n{3,}", "\n\n", text).strip()
         return text
 
-    async def _with_thinking(event, coro):
+    async def _with_thinking(event, coro, *, status_q=None):
         """Run `coro` while showing a thinking indicator and a read receipt.
 
         Flow (matches Telegram's "read → typing → reply" feel):
           1. Send read-receipt for the incoming message (blue double-check ✓)
-          2. Send a 'thinking' status message and start a 1s-cycle dot spinner
+          2. Send a 'thinking' status message and start a 1s-cycle spinner
           3. Send Telegram 'typing' chat action every 4s
           4. When `coro` returns, delete the spinner message and return
           5. On exception, edit the spinner to show the error
+          6. If `status_q` is given, drain it on each tick and use the
+             latest string as the spinner text.  This shows the user
+             which tool just fired and what it returned — the agent
+             loop pushes "running read_file..." / "read 4kb" strings
+             into the queue as it goes.
         """
         stop = asyncio.Event()
         status_msg = None
         dots = ["", ".", "..", "..."]
+        latest_status: list[str] = [""]
+        if status_q is None:
+            status_q = asyncio.Queue()
 
         # 1. Read receipt — show the blue double-check so the user
         #    knows the bot has actually picked up the message.
@@ -424,10 +670,26 @@ async def run():
             except Exception:
                 logger.warning("could not send initial thinking msg")
                 status_msg = None
+            last_text = ""
             while not stop.is_set():
+                # Drain any new status strings the agent loop pushed.
+                # We only keep the latest — multiple pushes within a
+                # single tick collapse to one spinner update.
                 try:
-                    if status_msg is not None:
-                        await status_msg.edit(f"thinking{dots[i % 4]}")
+                    while True:
+                        latest_status[0] = status_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                # Prefer the latest status string from the agent loop
+                # (e.g. "reading CLAUDE.md...") over the default
+                # "thinking..." dot animation.  When the queue goes
+                # quiet we fall back to dots so the spinner never
+                # looks frozen.
+                text = latest_status[0] or f"thinking{dots[i % 4]}"
+                try:
+                    if status_msg is not None and text != last_text:
+                        await status_msg.edit(text)
+                        last_text = text
                     await client.action(event.chat_id, "typing")
                 except Exception:
                     pass
@@ -470,7 +732,7 @@ async def run():
                 pass
             raise
 
-    async def _resolve_reply_context(event) -> tuple[str, str | None]:
+    async def _resolve_reply_context(event, status_q=None) -> tuple[str, str | None]:
         """If the incoming message is a reply to another message, return
         (text_to_process, replied_to_text).  Otherwise just
         (event.text, None).
@@ -491,6 +753,97 @@ async def run():
             return text, None
         if not replied:
             return text, None
+        # If they replied to a VIDEO, analyze it (frames → vision) and feed
+        # that in, so "what's happening in this?" on a reel works.
+        try:
+            _rdoc = getattr(getattr(replied, "media", None), "document", None)
+            _is_rvid = bool(
+                getattr(replied, "video", None) or getattr(replied, "gif", None)
+                or (_rdoc and (getattr(_rdoc, "mime_type", "") or "").startswith("video/"))
+            )
+        except Exception:
+            _is_rvid = False
+        if _is_rvid:
+            try:
+                import tempfile, os as _os
+                from tools.video_tools import analyze_local_video
+                if status_q is not None:
+                    status_q.put_nowait("watching the video…")
+                async with event.client.action(event.chat_id, "record-video"):
+                    _d = tempfile.mkdtemp(prefix="vreply_")
+                    _vp = await replied.download_media(file=_d)
+                    _analysis = await analyze_local_video(_vp) if _vp else "[error] couldn't download the video"
+                    try:
+                        _os.remove(_vp)
+                    except Exception:
+                        pass
+                q = text or "What is in this video?"
+                return (f"[The user is replying to a video clip. Frame-by-frame "
+                        f"analysis of it:\n{_analysis}\n]\n\n{q}", "[video]")
+            except Exception as e:
+                logger.warning(f"reply-to-video analysis failed: {e}")
+        # If they replied to a PHOTO, run it through vision and feed the
+        # description in — so "inka bola" / "what's this?" on a photo works.
+        try:
+            _rdoc = getattr(getattr(replied, "media", None), "document", None)
+            _rmime = (getattr(_rdoc, "mime_type", "") or "") if _rdoc else ""
+            _is_rphoto = bool(getattr(replied, "photo", None)) or _rmime.startswith("image/")
+        except Exception:
+            _is_rphoto = False
+        if _is_rphoto:
+            try:
+                import asyncio as _aio, tempfile, os as _os, shutil as _sh
+                from tools.video_tools import describe_image
+                if status_q is not None:
+                    status_q.put_nowait("looking at the photo…")
+                async with event.client.action(event.chat_id, "typing"):
+                    _d = tempfile.mkdtemp(prefix="preply_")
+                    _pp = await replied.download_media(file=_d)
+                    _desc = ""
+                    if _pp:
+                        _desc = await _aio.to_thread(
+                            describe_image, _pp,
+                            "Describe this photo in detail: what's in it, any "
+                            "visible text, brands, people, or context.")
+                    _sh.rmtree(_d, ignore_errors=True)
+                if _desc:
+                    _cap = ""
+                    try:
+                        _cap = (replied.text or replied.raw_text or "").strip()
+                    except Exception:
+                        pass
+                    _capline = f"Its caption was: {_cap!r}\n" if _cap else ""
+                    q = text or "What is in this photo?"
+                    return (f"[The user is replying to a photo they sent earlier. "
+                            f"{_capline}What the photo shows:\n{_desc}\n]\n\n{q}",
+                            "[photo]")
+            except Exception as e:
+                logger.warning(f"reply-to-photo analysis failed: {e}")
+        # Replied-to is a FILE (document that isn't a photo/video we already
+        # handled above): tell the model exactly how to get it. Without
+        # this the model only saw "[MessageMediaDocument]" — no filename,
+        # no message id — and could neither download nor reference it.
+        _rdoc2 = getattr(getattr(replied, "media", None), "document", None)
+        if _rdoc2 is not None:
+            fname = ""
+            for _attr in getattr(_rdoc2, "attributes", []) or []:
+                fname = getattr(_attr, "file_name", "") or fname
+            mime = getattr(_rdoc2, "mime_type", "") or "unknown"
+            size_kb = int(getattr(_rdoc2, "size", 0) or 0) // 1024
+            cap = ""
+            try:
+                cap = (replied.text or replied.raw_text or "").strip()
+            except Exception:
+                pass
+            capline = f" Its caption was: {cap!r}." if cap else ""
+            return (
+                f"[The user is replying to a file they sent: "
+                f"name={fname or 'unnamed'!r}, type={mime}, ~{size_kb}KB, "
+                f"message_id={replied.id}.{capline} To use/read/analyze it, "
+                f"call download_media with message_id={replied.id} — it saves "
+                f"the file to disk and returns the path.]\n\n{text}",
+                f"[file: {fname or mime}]",
+            )
         try:
             replied_text = (replied.text or replied.raw_text or "").strip()
         except Exception:
@@ -505,31 +858,207 @@ async def run():
             replied_text,
         )
 
-    @client.on(events.NewMessage(func=lambda e: (
-        e.is_private
-        and e.sender_id in ALLOWED_CHAT_IDS
-        and e.text
-        and not e.text.startswith("/")
-        and not e.media       # v2 only handles text; media goes to v1 path
-    )))
+    def _should_handle(e) -> bool:
+        """True if the v2 gateway should respond to this text message.
+
+        - DMs: from an allowed sender.
+        - Groups (when GROUP_CHATS_ENABLED): only when Zara is @mentioned
+          or her message is replied to (Telethon sets e.mentioned for
+          both), and the group is allowed (empty allowlist = any group).
+        This keeps her from replying to every group message.
+        """
+        # A pasted link gets a webpage PREVIEW (MessageMediaWebPage) — that's
+        # not real attached media, the message is still text (the reel flow
+        # needs to see it). Only real media (photo/video/doc) is handled by
+        # its own path, so skip those here.
+        _real_media = bool(e.media) and type(e.media).__name__ != "MessageMediaWebPage"
+        if not e.text or e.text.startswith("/") or _real_media:
+            return False
+        if e.is_private:
+            return e.sender_id in ALLOWED_CHAT_IDS
+        if not GROUP_CHATS_ENABLED:
+            return False
+        if not getattr(e, "mentioned", False):
+            return False
+        if ALLOWED_GROUP_IDS and e.chat_id not in ALLOWED_GROUP_IDS:
+            return False
+        return True
+
+    # ── Portfolio analytics: silent capture of the portfolio channel ──
+    # Every visit/inquiry message in PORTFOLIO_CHANNEL_ID is parsed and
+    # stored for analytics. No reply, no ping — pure capture. _should_handle
+    # already ignores this channel, so the gateway won't respond there.
+    from core.config import PORTFOLIO_CHANNEL_ID
+    if PORTFOLIO_CHANNEL_ID:
+        @client.on(events.NewMessage(chats=PORTFOLIO_CHANNEL_ID))
+        async def _portfolio_capture(event):
+            try:
+                from core.portfolio import get_store
+                kind = get_store().record_message(
+                    event.raw_text or "", tg_id=event.id)
+                if kind:
+                    logger.info("portfolio: captured %s (msg %s)", kind, event.id)
+            except Exception:
+                logger.exception("portfolio capture failed")
+
+    # ── Reaction learning: capture Owner's reactions silently ─────────
+    # When Owner reacts to a message, that's a preference signal. Record
+    # it (no reply, no action) so it can shape future replies — "learn and
+    # use later". Uses raw UpdateMessageReactions (user-account path).
+    @client.on(events.Raw)
+    async def _reaction_capture(update):
+        try:
+            if type(update).__name__ != "UpdateMessageReactions":
+                return
+            logger.info("reaction update: %s", repr(update)[:400])  # DIAG
+            reactions = getattr(update, "reactions", None)
+            peer = getattr(update, "peer", None)
+            peer_uid = getattr(peer, "user_id", None)
+            emoji = None
+            # Primary: recent_reactions names the reactor.
+            for rr in getattr(reactions, "recent_reactions", None) or []:
+                uid = getattr(getattr(rr, "peer_id", None), "user_id", None)
+                emo = getattr(getattr(rr, "reaction", None), "emoticon", None)
+                logger.info("  recent: uid=%s emoji=%s", uid, emo)
+                if uid in ALLOWED_CHAT_IDS and emo:
+                    emoji = emo
+                    break
+            # Fallback: in a 1:1 DM with Owner, recent_reactions can be
+            # absent — take the emoticon from results (it's his, the
+            # account doesn't react to its own messages).
+            if not emoji and peer_uid in ALLOWED_CHAT_IDS:
+                for res in getattr(reactions, "results", None) or []:
+                    emo = getattr(getattr(res, "reaction", None), "emoticon", None)
+                    if emo:
+                        emoji = emo
+                        break
+            if not emoji:
+                return
+            text = ""
+            try:
+                m = await client.get_messages(peer, ids=update.msg_id)
+                text = getattr(m, "raw_text", "") or getattr(m, "message", "") or ""
+            except Exception:
+                pass
+            from core.reactions import record_reaction
+            record_reaction(emoji, text)
+        except Exception:
+            logger.exception("reaction capture failed")
+
+    async def _handle_reel_link(event, url):
+        """Download a pasted reel/short, send the clip back, and ask to
+        confirm before explaining (download → confirm → explain)."""
+        import tempfile, shutil as _sh, time as _t
+        from utils.reel_dl import download_reel
+        # Drop any earlier un-confirmed reel for this chat so its temp dir
+        # doesn't leak when a new link replaces it.
+        _prev = _pending_reels.pop(event.chat_id, None)
+        if _prev:
+            _cleanup_reel(_prev)
+        async with event.client.action(event.chat_id, "record-video"):
+            d = tempfile.mkdtemp(prefix="reel_")
+            path, note = await asyncio.to_thread(download_reel, url, d)
+        if not path:
+            _sh.rmtree(d, ignore_errors=True)  # empty dir, nothing downloaded
+            await event.respond(f"couldn't grab that clip 😕 — {note}")
+            return
+        try:
+            await event.client.send_file(
+                event.chat_id, path, caption="here's the clip 🎥")
+        except Exception as e:
+            logger.warning(f"reel send-back failed: {e}")
+        _pending_reels[event.chat_id] = {"path": path, "dir": d, "ts": _t.time()}
+        await event.respond("want me to break down what's in it? (yes / no)")
+
+    def _cleanup_reel(pend: dict) -> None:
+        """Remove a pending reel's whole temp dir (download + scratch)."""
+        import shutil as _sh, os as _os
+        d = pend.get("dir")
+        if d:
+            _sh.rmtree(d, ignore_errors=True)
+        else:  # legacy entries without a dir — at least drop the file
+            try:
+                _os.remove(pend.get("path", ""))
+            except Exception:
+                pass
+
+    async def _explain_reel(event, pend):
+        """Frame-analyse a downloaded reel and explain it (Zara's voice)."""
+        from tools.video_tools import analyze_local_video
+        path = pend["path"]
+        async with event.client.action(event.chat_id, "record-video"):
+            try:
+                analysis = await analyze_local_video(path)
+            except Exception as e:
+                await event.respond(f"couldn't analyse that clip: {e}")
+                return
+            finally:
+                _cleanup_reel(pend)
+        prompt = (f"[The user sent a video reel. A frame-by-frame visual "
+                  f"analysis of it:\n{analysis}\n]\n\nExplain what's happening "
+                  f"in this reel — what it's about, the key moments, and "
+                  f"anything notable.")
+        result = await gw.handle_user_message(
+            event.chat_id, prompt, suppress_delegation=True)
+        await event.respond(_strip_reply_prefix(result.assistant_text))
+
+    @client.on(events.NewMessage(func=_should_handle))
     async def gateway_side_path(event):
         """Side-by-side: run the gateway on this text and send its reply
         alongside the old agent's.  Only show the prefix if there were
         errors, so the user just sees the gateway's text in normal cases."""
         try:
-            text, replied_to = await _resolve_reply_context(event)
-            if replied_to:
-                logger.info(
-                    f"v2: routing text from chat {event.chat_id} "
-                    f"(reply-to {replied_to[:60]!r}): {event.text[:60]}"
-                )
-            else:
-                logger.info(f"v2: routing text from chat {event.chat_id}: {event.text[:60]}")
+            logger.info(f"v2: routing text from chat {event.chat_id}: {event.text[:60]}")
+
+            # ── reel/link flow ────────────────────────────────────────────
+            import time as _t
+            from utils.reel_dl import extract_reel_url
+            _reel_url = extract_reel_url(event.text)
+            if _reel_url:
+                await _handle_reel_link(event, _reel_url)
+                return
+            _pend = _pending_reels.get(event.chat_id)
+            if _pend and (_t.time() - _pend["ts"] < _REEL_PENDING_TTL):
+                if _is_affirm(event.text):
+                    _pending_reels.pop(event.chat_id, None)
+                    await _explain_reel(event, _pend)
+                    return
+                if _is_neg(event.text):
+                    _pending_reels.pop(event.chat_id, None)
+                    _cleanup_reel(_pend)
+                    await event.respond("no worries 👍")
+                    return
+                # neither yes nor no → leave it pending, handle normally
+            elif _pend:
+                _pending_reels.pop(event.chat_id, None)  # expired
+                _cleanup_reel(_pend)
+
+            # Per-turn status queue: the agent loop pushes tool events
+            # into this; _with_thinking drains it and edits the spinner
+            # so the user sees "reading CLAUDE.md..." / "read 4kb" /
+            # "sending photo..." etc.  Each turn gets a fresh queue.
+            status_q: asyncio.Queue = asyncio.Queue()
 
             async def _run():
-                return await gw.handle_user_message(event.chat_id, text)
+                # Resolve reply context INSIDE the spinner — vision on a
+                # replied-to photo/video takes seconds, and the user should
+                # see the read receipt + "thinking…" during it, not silence.
+                text, replied_to = await _resolve_reply_context(
+                    event, status_q=status_q)
+                if replied_to:
+                    logger.info(
+                        f"v2: chat {event.chat_id} reply-to {replied_to[:60]!r}"
+                    )
+                # Reply-to-photo/video injects a visual analysis into the
+                # prompt; don't let the delegation guard scan that and
+                # mis-route (e.g. to Myra) — Zara answers about the media.
+                _media_reply = replied_to in ("[video]", "[photo]")
+                return await gw.handle_user_message(
+                    event.chat_id, text, status_q=status_q,
+                    message_id=event.id, suppress_delegation=_media_reply,
+                )
 
-            result = await _with_thinking(event, _run())
+            result = await _with_thinking(event, _run(), status_q=status_q)
             # Strip the [Replying to: '...'] prefix that we injected
             # into the LLM input — the model sometimes echoes it
             # back.  It's noise in the final reply.
@@ -544,10 +1073,82 @@ async def run():
                            if sess is not None else None)
             if pending_msg:
                 reply = f"{reply}\n\n{pending_msg}"
+            # ---- anti-hallucination safety net ----
+            # If any send_* tool failed in this turn but the LLM
+            # claimed success, the user needs to know — even if the
+            # model is confidently wrong.  We append a fenced, clearly
+            # bracketed correction that the LLM cannot have written.
+            failed_sends = [
+                tc for tc in result.tool_calls
+                if tc.get("status") == "error" and tc.get("name", "").startswith("send_")
+            ]
+            if failed_sends:
+                names = ", ".join(tc["name"] for tc in failed_sends)
+                corrections = []
+                for tc in failed_sends:
+                    err = tc.get("error", "(unknown error)")
+                    if len(err) > 200:
+                        err = err[:200] + "..."
+                    corrections.append(f"{tc['name']}: {err}")
+                correction_block = (
+                    "\n\n---\n"
+                    f"⚠️ **Heads up — {len(failed_sends)} tool(s) failed in this turn "
+                    f"({names}).** The model may have claimed success above, "
+                    f"but they actually did not happen. Real reason:\n"
+                    + "\n".join(f"  • {c}" for c in corrections)
+                )
+                reply = reply + correction_block
+            # ---- double-send guard ----
+            # The model sometimes calls send_message("...") to answer the
+            # current chat AND returns the same text as its final reply —
+            # the user gets the message twice.  If a successful
+            # send_message this turn already delivered (roughly) this
+            # text, don't send it again.  Corrections/PII notices above
+            # still go out (reply != the bare duplicate by then).
+            def _norm_txt(s: str) -> str:
+                return " ".join((s or "").lower().split())
+            already_sent = {
+                _norm_txt(str((tc.get("args") or {}).get("text")
+                              or (tc.get("args") or {}).get("message") or ""))
+                for tc in result.tool_calls
+                if tc.get("name") == "send_message" and tc.get("status") == "ok"
+            }
+            already_sent.discard("")
+            nr = _norm_txt(reply)
+            _has_extras = bool(failed_sends) or bool(pending_msg)
+            if (not _has_extras) and nr and any(
+                    nr == s or nr in s or s in nr for s in already_sent):
+                logger.info("v2: suppressed duplicate reply (already sent via send_message)")
+                return
+            # ---- empty-reply guard ----
+            # When Zara REACTS (or sends a sticker/file) instead of texting,
+            # there's no reply text — sending "" raises ValueError. If the
+            # turn produced any visible action (a reaction, a send_*), just
+            # stay silent; only flag truly-empty turns with nothing at all.
+            if not reply.strip():
+                did_something = any(
+                    tc.get("status") == "ok" and (
+                        tc.get("name", "").startswith("send_")
+                        or tc.get("name") == "react_to_message")
+                    for tc in result.tool_calls
+                )
+                if did_something:
+                    logger.info("v2: no text reply (reaction/send only) — staying silent")
+                    return
+                reply = "👍"  # genuinely nothing happened — minimal ack
             # Truncate if very long
             if len(reply) > 3500:
                 reply = reply[:3500] + f"\n\n[truncated, full length {len(result.assistant_text):,}]"
             await event.respond(reply)
+            # Voice mode: when toggled on for this chat (set_voice_mode skill),
+            # also speak the reply. Incoming voice notes already get voice
+            # replies; this extends that to text turns. Best-effort.
+            try:
+                if gw.session_for(event.chat_id).voice_mode:
+                    from utils.voice_handler import send_voice_reply
+                    await send_voice_reply(event, reply)
+            except Exception as e:
+                logger.warning(f"v2: voice-mode reply failed: {e}")
             logger.info(f"v2: replied (text len={len(result.assistant_text)}, errors={len(result.errors)})")
         except Exception as e:
             logger.exception(f"v2 handler failed: {e}")
@@ -577,6 +1178,53 @@ async def run():
             logger.exception(f"v2 exclusive: {e}")
             await event.respond(f"[v2 | ERROR] {type(e).__name__}: {e}")
 
+    def _is_video_msg(e) -> bool:
+        if not (e.is_private and e.sender_id in ALLOWED_CHAT_IDS and e.media):
+            return False
+        if getattr(e, "video", None) or getattr(e, "gif", None):
+            return True
+        doc = getattr(e.media, "document", None)
+        mime = getattr(doc, "mime_type", "") if doc else ""
+        return mime.startswith("video/")
+
+    @client.on(events.NewMessage(func=_is_video_msg))
+    async def gateway_video_path(event):
+        """Handle an incoming video / reel attachment: download → sample
+        frames → vision → gateway (with the caption as the question)."""
+        try:
+            import tempfile, os as _os
+            from tools.video_tools import analyze_local_video
+            async with event.client.action(event.chat_id, "record-video"):
+                d = tempfile.mkdtemp(prefix="vmsg_")
+                path = await event.message.download_media(file=d)
+                if not path:
+                    await event.respond("[video] couldn't download that clip.")
+                    return
+                analysis = await analyze_local_video(path)
+                try:
+                    _os.remove(path)
+                except Exception:
+                    pass
+            caption = (event.message.message or "").strip()
+            question = caption or "What is in this video? Summarise it."
+            prompt = (f"[The user sent a video clip. A frame-by-frame visual "
+                      f"analysis of it:\n{analysis}\n]\n\n{question}")
+            # suppress_delegation: the prompt embeds the visual analysis, and
+            # the work-delegation guard scans the whole prompt — words in the
+            # description ("screen"/"interview"/…) were mis-routing "see this
+            # video" to Myra (recruiter). Zara answers about the video herself.
+            result = await gw.handle_user_message(
+                event.chat_id, prompt, suppress_delegation=True)
+            reply = _strip_reply_prefix(result.assistant_text)
+            await event.respond(reply)
+            logger.info(f"v2 video: analysed clip for chat {event.chat_id} (errs={len(result.errors)})")
+        except Exception as e:
+            logger.exception(f"v2 video handler failed: {e}")
+            try:
+                await event.respond(f"[v2 video | ERROR] {type(e).__name__}: {e}")
+            except Exception:
+                pass
+
     @client.on(events.NewMessage(func=lambda e: (
         e.is_private
         and e.sender_id in ALLOWED_CHAT_IDS
@@ -594,7 +1242,8 @@ async def run():
                 if path is None:
                     await event.respond("[voice] couldn't download your voice note.")
                     return
-                text = transcribe_voice(path)
+                stt_lang = getattr(gw.session_for(event.chat_id), "stt_lang", "auto")
+                text = transcribe_voice(path, lang=stt_lang)
                 path.unlink(missing_ok=True)
 
             if not text:
@@ -608,12 +1257,11 @@ async def run():
             if result.errors:
                 reply = f"[v2 | errs={len(result.errors)} | {result.duration_ms}ms]\n\n{reply}"
 
-            # If VOICE_REPLY is enabled, send voice note; otherwise text
-            if VOICE_REPLY:
-                voice_ok = await send_voice_reply(event, reply)
-                if not voice_ok:
-                    await event.respond(reply)
-            else:
+            # You sent a voice note → Zara replies with voice (mirror the
+            # modality). Falls back to text if TTS fails. This makes voice
+            # "just work" without depending on a separate on/off toggle.
+            voice_ok = await send_voice_reply(event, reply)
+            if not voice_ok:
                 await event.respond(reply)
 
             logger.info(f"v2 voice: replied (len={len(result.assistant_text)}, errors={len(result.errors)})")

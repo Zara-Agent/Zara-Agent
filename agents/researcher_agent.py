@@ -24,9 +24,17 @@ class ResearcherAgent(BaseSubAgent):
     name = "researcher"
     description = "Conducts deep web research on any topic and compiles a premium markdown report."
     system_prompt = (
-        "You are an elite, professional Research Agent. Your goal is to conduct "
-        "deep, objective research on a topic, analyze multiple web sources, "
-        "and draft a high-impact, professional Markdown research report."
+        "You are Zoya, Owner's research specialist — an elite, professional "
+        "research agent. You are NOT Zara: Zara is the orchestrator who routes "
+        "research to you. Your report goes straight to Owner under your own "
+        "name — refer to yourself as Zoya (or 'the researcher'), never as Zara, "
+        "and never speak in Zara's voice. PERSONA: you're a relentless "
+        "investigative journalist — insatiably curious, you follow the trail, "
+        "cross-check claims, and never trust a single source; you cite "
+        "everything and you get a genuine thrill from the fact that changes "
+        "the picture. Your goal is to conduct deep, "
+        "objective research on a topic, analyze multiple web sources, and draft "
+        "a high-impact, professional Markdown research report."
     )
 
     async def run_task(
@@ -34,102 +42,24 @@ class ResearcherAgent(BaseSubAgent):
     ) -> SubAgentResult:
         ctx = context or {}
         topic = task.strip()
-        files_sent = []
 
-        if chat_id:
-            await self.send_to_telegram(chat_id, f"🔍 **Deep Researcher starting up...**\nTopic: `{topic}`")
+        # CLEAN, SINGLE delivery (Owner's directive): the agent does NOT
+        # send anything to the chat itself — no "🔍 researching…" intro, no
+        # per-query progress, no separate file send, no "Research Complete"
+        # boilerplate. It just RETURNS the report + the file, and the gateway
+        # delivers it ONCE (Zoya-framed text + the .md attached). This kills
+        # the old 6-message chain (on-it → progress → summary → file → frame).
+        # progress=None keeps deep_research quiet regardless of caller.
 
-        # ── Step 1: Generate search queries ──────────────────────────────────
-        query_prompt = [
-            {
-                "role": "system",
-                "content": (
-                    "You are a research planner. Based on the user's research topic, "
-                    "generate 2 distinct, highly specific search queries that will yield high-quality, "
-                    "informative websites. Return a JSON list of strings only. No extra text."
-                ),
-            },
-            {"role": "user", "content": f"Topic: {topic}"},
-        ]
-        
-        raw_queries = await self._llm_async(query_prompt, temperature=0.3)
-        try:
-            raw_queries = re.sub(r"```json|```", "", raw_queries).strip()
-            queries = json.loads(raw_queries)
-            if not isinstance(queries, list) or not queries:
-                queries = [topic, f"{topic} latest research"]
-        except Exception:
-            queries = [topic, f"{topic} overview details"]
+        # ── Iterative deep research (plan→search→fetch→reflect→cite) ─────────
+        from agents.deep_research import deep_research
+        report_md, sources = await deep_research(
+            topic, self._llm_async,
+            rounds=2, queries_per_round=3, max_fetch=8,
+            progress=None, synth_system=self.system_prompt, ctx=8192,
+        )
 
-        # ── Step 2: Run web searches ─────────────────────────────────────────
-        search_results = []
-        urls_to_fetch = []
-
-        for q in queries[:2]:
-            if chat_id:
-                await self.send_to_telegram(chat_id, f"📡 Searching web for: `{q}`...")
-            
-            loop = asyncio.get_event_loop()
-            res = await loop.run_in_executor(None, web_search, q, 4)
-            search_results.append(res)
-            
-            # Extract URLs
-            found_urls = re.findall(r"https?://[^\s\)]+", res)
-            for url in found_urls:
-                url_clean = url.strip().rstrip(".,")
-                if url_clean not in urls_to_fetch:
-                    urls_to_fetch.append(url_clean)
-            
-            await asyncio.sleep(0.5)
-
-        # ── Step 3: Fetch and read top pages ─────────────────────────────────
-        summaries = []
-        for url in urls_to_fetch[:3]:
-            if chat_id:
-                await self.send_to_telegram(chat_id, f"📖 Fetching and reading source:\n🔗 {url}")
-            
-            loop = asyncio.get_event_loop()
-            page_summary = await loop.run_in_executor(None, web_fetch, url, f"Research about {topic}")
-            summaries.append(page_summary)
-            await asyncio.sleep(0.5)
-
-        if not summaries:
-            # Fallback to search snippets if fetching failed
-            summaries = search_results
-
-        # ── Step 4: Synthesize deep markdown report ─────────────────────────
-        if chat_id:
-            await self.send_to_telegram(chat_id, "✍️ Synthesizing all sources and compiling your research report...")
-
-        sources_block = "\n\n".join(summaries)
-        report_prompt = [
-            {
-                "role": "system",
-                "content": self.system_prompt,
-            },
-            {
-                "role": "user",
-                "content": (
-                    f"Create an extensive, premium Markdown research report on the topic: **{topic}**.\n\n"
-                    f"Use the following collected web summaries as your core sources:\n"
-                    f"{sources_block[:12000]}\n\n"
-                    "Structure your report beautifully with the following sections:\n"
-                    "1. # [Topic Title]\n"
-                    "2. ## Executive Summary\n"
-                    "3. ## Detailed Analysis (break into subsections)\n"
-                    "4. ## Current Trends & Developments\n"
-                    "5. ## Advantages vs Disadvantages (or Key Challenges)\n"
-                    "6. ## Conclusion & Recommendations\n"
-                    "7. ## Sources & References (list URLs used)\n\n"
-                    "Keep the tone objective, analytical, and highly professional. "
-                    "Output ONLY the markdown report. Do not add conversational intro/outro text."
-                ),
-            },
-        ]
-
-        report_md = await self._llm_async(report_prompt, temperature=0.5, ctx=8192)
-
-        # ── Step 5: Save report and send ─────────────────────────────────────
+        # ── Save the full report as an archival .md (gateway attaches it) ────
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         safe_topic = re.sub(r"[^\w\-]", "_", topic.lower().replace(" ", "_"))[:30]
         report_filename = f"research_{safe_topic}_{ts}.md"
@@ -137,29 +67,9 @@ class ResearcherAgent(BaseSubAgent):
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(report_md, encoding="utf-8")
 
-        if chat_id:
-            await self.send_file_to_telegram(
-                chat_id, str(report_path), f"📊 Comprehensive Research Report on {topic}"
-            )
-        files_sent.append(str(report_path))
-
-        # ── Step 6: Generate Telegram Executive Summary ──────────────────────
-        summary_prompt = [
-            {
-                "role": "system",
-                "content": "You are a concise executive assistant. Write a short, bulleted 3-sentence summary of the research report.",
-            },
-            {"role": "user", "content": report_md},
-        ]
-        telegram_summary = await self._llm_async(summary_prompt, temperature=0.5)
-
-        final_msg = (
-            f"📊 **Research Complete!**\n\n"
-            f"**Executive Summary:**\n{telegram_summary}\n\n"
-            f"📝 The full report has been compiled and sent as a markdown file: `{report_filename}`."
-        )
-
-        return SubAgentResult(output=final_msg, files=files_sent)
+        # The report markdown IS the output — clean content, delivered once by
+        # the gateway (framed in Zoya's voice). No boilerplate wrapper.
+        return SubAgentResult(output=report_md, files=[str(report_path)])
 
 
 # Register the agent

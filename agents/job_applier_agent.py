@@ -274,8 +274,21 @@ class JobApplierAgent(BaseSubAgent):
                 await self.send_to_telegram(chat_id, f"🔍 Searching web for the job application page...")
             try:
                 from utils.web_utils import web_search
+                # web_search returns a FORMATTED STRING ("1. **Title**\n  url\n
+                # snippet"), not a dict — treating it as a dict was the
+                # "string indices must be integers" crash that killed every
+                # nightly application on 2026-06-13. Pull the first URL out.
                 search_results = web_search(search_query)
-                if search_results and "results" in search_results:
+                if isinstance(search_results, str):
+                    m = re.search(r"https?://[^\s*`]+", search_results)
+                    if not m:
+                        # result__url is the displayed url (often schemeless)
+                        m = re.search(r"^\s+((?:www\.)?[a-z0-9.-]+\.[a-z]{2,}/\S*)", search_results, re.MULTILINE)
+                    if m:
+                        url = m.group(0 if m.re.pattern.startswith("http") else 1)
+                        if not url.startswith("http"):
+                            url = "https://" + url
+                elif search_results and "results" in search_results:
                     url = search_results["results"][0].get("url", "")
             except Exception as se:
                 logger.error(f"Search failed: {se}")

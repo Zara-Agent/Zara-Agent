@@ -43,6 +43,113 @@ from aiohttp import web
 
 logger = logging.getLogger(__name__)
 
+# ── lazy gateway singleton (v2 path) ──────────────────────────────────────────
+# The PWA chat used to instantiate legacy.agent.AndroidAgent per request.
+# That path is deprecated; we route through the v2 Gateway instead.
+_gw = None
+
+def _get_gateway():
+    global _gw
+    if _gw is None:
+        from gateway.gateway import Gateway
+        _gw = Gateway.from_config()
+    return _gw
+
+
+_agents_loaded = False
+
+
+def _load_subagents():
+    """Import the sub-agent modules so they self-register into
+    subagent_base._AGENT_REGISTRY. main_v2 imports these at startup; the
+    PWA process must do it too or '@rhea/@sia/…' returns 'agent not found'."""
+    global _agents_loaded
+    if _agents_loaded:
+        return
+    for mod in ("agents.coding_agent", "agents.reasoning_agent",
+                "agents.researcher_agent", "agents.ml_intern_agent",
+                "agents.hiring_agent"):
+        try:
+            __import__(mod)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"could not import {mod} for PWA agents: {e}")
+    _agents_loaded = True
+
+
+async def _build_pwa_gateway():
+    """Build a FULLY memory-wired Gateway for the PWA — the SAME Zara the
+    Telegram bot runs: persona (build_system_prompt), per-day markdown
+    memory + semantic recall, bootstrap memory (who Owner is), and the
+    write-gate. Without this the PWA was a blank-slate bot with no history
+    or persona. Mirrors main_v2._build_gateway, minus the Telegram-only
+    tools (which need a live TelegramClient and don't apply to the web).
+    All memory pieces are None-safe."""
+    from gateway.gateway import Gateway, GatewayConfig, ollama_llm
+    from core.config import MODEL, OLLAMA_URL, DATA_DIR as _DD
+    from core.system_prompt import build_system_prompt
+
+    cfg = GatewayConfig(
+        model=MODEL, temperature=0.7, num_ctx=8192, max_tool_rounds=6,
+        owner="Owner", persona=build_system_prompt,
+        data_dir=Path(_DD), ollama_url=OLLAMA_URL,
+    )
+    llm = await ollama_llm(cfg.ollama_url)
+
+    memory = None
+    try:
+        from legacy.memory import ConversationMemory
+        memory = ConversationMemory()
+    except Exception as e:
+        logger.warning(f"PWA: ConversationMemory unavailable: {e}")
+
+    memory_store = None
+    bootstrap_store = None
+    write_gates: dict = {}
+    try:
+        from memory_layer.store import Store
+        memory_store = Store()
+        try:
+            from memory_layer.semantic import SemanticIndex
+            memory_store.semantic = SemanticIndex(
+                memory_store.base_dir, ollama_url=OLLAMA_URL)
+            memory_store.on_append = memory_store.semantic.embed_turn_bg
+        except Exception as e:
+            logger.warning(f"PWA: semantic index unavailable: {e}")
+    except Exception as e:
+        logger.warning(f"PWA: memory store unavailable: {e}")
+    try:
+        from memory_layer.bootstrap import BootstrapStore
+        bootstrap_store = BootstrapStore()
+    except Exception as e:
+        logger.warning(f"PWA: bootstrap store unavailable: {e}")
+
+    gw = Gateway(cfg, llm, memory=memory, memory_store=memory_store,
+                 bootstrap_store=bootstrap_store, write_gates=write_gates)
+    try:
+        from gateway.gateway import register_web_skills
+        register_web_skills(gw)
+    except Exception as e:
+        logger.warning(f"PWA: register_web_skills failed: {e}")
+    return gw
+
+
+async def _ensure_gateway():
+    """Build the memory-wired PWA Gateway once (inside the running loop —
+    the sync _get_gateway's run_until_complete throws 'event loop is already
+    running' mid-request). Falls back to the bare async factory if the full
+    build fails, so chat still works."""
+    global _gw
+    if _gw is None:
+        try:
+            _gw = await _build_pwa_gateway()
+            logger.info("PWA: full memory-wired gateway built")
+        except Exception as e:
+            logger.warning(f"PWA: full gateway build failed ({e}); using bare gateway")
+            from gateway.gateway import Gateway
+            _gw = await Gateway.from_config_async()
+    _load_subagents()
+    return _gw
+
 # ── Configuration ─────────────────────────────────────────────────────────────
 ZARA_PORT       = int(os.environ.get("ZARA_PORT",       "8090"))
 ZARA_PASSWORD   = os.environ.get("ZARA_PASSWORD",       "owner2024")
@@ -620,6 +727,13 @@ async def auth_middleware(request: web.Request, handler):
     # Service worker and PWA files MUST be served without auth redirect —
     # browsers fetch them unauthenticated; a redirect breaks SW registration.
     if path in _NO_AUTH or path.startswith("/icon"):
+        return await handler(request)
+    if path in ("/api/morning", "/api/sleep", "/api/wakeup", "/api/zara-game"):
+        return await handler(request)  # iPhone shortcuts + game brain (own check)
+    # Download links: the unguessable token in the URL IS the secret, so a
+    # tapped /dl/<token> link works without a dashboard login cookie. The
+    # handler validates the token + expiry and refuses sensitive paths.
+    if path.startswith("/dl/"):
         return await handler(request)
     # Session cookie (dashboard) — the dashboard embeds no secret.
     if _get_session(request):
@@ -1413,6 +1527,10 @@ textarea {
     <svg viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><polyline points="9 22 9 12 15 12 15 22"></polyline></svg>
     <span>Home</span>
   </button>
+  <button class="bottom-nav-btn" data-tab="chat" onclick="switchTab('chat')">
+    <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+    <span>Chat</span>
+  </button>
   <button class="bottom-nav-btn" data-tab="notifications" onclick="switchTab('notifications')">
     <svg viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>
     <span>Notifs</span>
@@ -1556,6 +1674,29 @@ textarea {
     </div>
   </section>
 
+  <!-- TAB: Chat -->
+  <section class="tab-content" id="tab-chat">
+    <div class="card" style="display:flex;flex-direction:column;height:calc(100vh - 210px);min-height:420px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px">
+        <h2 style="margin:0">💬 Chat</h2>
+        <select id="chat-agent" class="input-field" style="width:auto;padding:6px 10px;font-size:0.82rem">
+          <option value="">Zara</option>
+          <option value="rhea">Rhea · coder</option>
+          <option value="sia">Sia · reasoner</option>
+          <option value="zoya">Zoya · researcher</option>
+          <option value="nova">Nova · ml</option>
+          <option value="myra">Myra · recruiter</option>
+        </select>
+      </div>
+      <p style="font-size:0.72rem;color:var(--text-muted);margin:0 0 10px">Pick who to talk to above, or type <b>@rhea</b> / <b>@sia</b> / <b>@zoya</b> / <b>@nova</b> / <b>@myra</b> to call an agent directly. Files come back as download links.</p>
+      <div id="chat-messages" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding:4px 2px"></div>
+      <div style="display:flex;gap:8px;margin-top:10px">
+        <input type="text" class="input-field" id="chat-input" placeholder="Message Zara…" style="flex:1" onkeydown="if(event.key==='Enter'){event.preventDefault();sendChat();}">
+        <button class="btn-primary" onclick="sendChat()" style="width:auto;padding:0 18px"><span>Send</span></button>
+      </div>
+    </div>
+  </section>
+
   <!-- TAB: Code Sandbox -->
   <section class="tab-content" id="tab-sandbox">
     <div class="card">
@@ -1645,6 +1786,7 @@ function switchTab(tabId) {
   });
   
   // Custom actions per tab load
+  if(tabId === 'chat') loadChat();
   if(tabId === 'subagents') loadSubAgents();
   if(tabId === 'tools') loadTools();
   if(tabId === 'logs') loadLogs();
@@ -1661,6 +1803,59 @@ async function loadWeather() {
   } catch { document.getElementById('w-desc').textContent='Unavailable'; }
 }
 loadWeather(); setInterval(loadWeather, 900000);
+
+// ── Chat ─────────────────────────────────────────────────────────────────────
+function chatEsc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function chatLinkify(s){
+  return chatEsc(s).replace(/(https?:\\/\\/[^\\s]+)/g,
+    '<a href="$1" target="_blank" rel="noopener" style="color:#7dd3fc;word-break:break-all">$1</a>');
+}
+function chatBubble(role, content){
+  const wrap=document.createElement('div');
+  const me = role==='user';
+  wrap.style.cssText='max-width:85%;padding:9px 12px;border-radius:14px;font-size:0.9rem;'+
+    'white-space:pre-wrap;word-break:break-word;line-height:1.4;'+
+    (me?'align-self:flex-end;background:#2563eb;color:#fff;border-bottom-right-radius:4px'
+       :'align-self:flex-start;background:#1c1c1e;color:#e5e5e7;border-bottom-left-radius:4px');
+  wrap.innerHTML=chatLinkify(content);
+  return wrap;
+}
+let chatBusy=false;
+async function loadChat(){
+  const box=document.getElementById('chat-messages');
+  if(box.dataset.loaded) return;
+  box.innerHTML='<div style="color:var(--text-dim);text-align:center;padding:20px">Loading…</div>';
+  try{
+    const h=await(await safeFetch('/api/chat/history')).json();
+    box.innerHTML='';
+    (h||[]).forEach(m=>box.appendChild(chatBubble(m.role==='user'?'user':'assistant', m.content||'')));
+    if(!box.children.length) box.innerHTML='<div style="color:var(--text-dim);text-align:center;padding:20px">No messages yet — say hi 👋</div>';
+    box.dataset.loaded='1';
+    box.scrollTop=box.scrollHeight;
+  }catch{ box.innerHTML='<div style="color:var(--text-dim);text-align:center;padding:20px">Could not load history</div>'; }
+}
+async function sendChat(){
+  if(chatBusy) return;
+  const inp=document.getElementById('chat-input');
+  const box=document.getElementById('chat-messages');
+  const agent=document.getElementById('chat-agent').value;
+  const msg=inp.value.trim();
+  if(!msg) return;
+  if(box.querySelector('div[style*="text-align:center"]')) box.innerHTML='';
+  chatBusy=true; inp.value='';
+  box.appendChild(chatBubble('user',msg));
+  const thinking=chatBubble('assistant','…');
+  box.appendChild(thinking); box.scrollTop=box.scrollHeight;
+  try{
+    const r=await safeFetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({message:msg, agent:agent})});
+    const d=await r.json();
+    thinking.innerHTML=chatLinkify(d.reply || d.error || '(no reply)');
+  }catch(e){
+    thinking.innerHTML=chatLinkify('❌ '+e.message);
+  }
+  chatBusy=false; box.scrollTop=box.scrollHeight;
+}
 
 // ── Mode ───────────────────────────────────────────────────────────────────
 function applyMode(mode) {
@@ -2642,15 +2837,13 @@ async def api_run_subagent(request: web.Request) -> web.Response:
 
 async def api_tools(request: web.Request) -> web.Response:
     try:
-        import legacy.agent as agent_mod
-        agent_obj = agent_mod.AndroidAgent()
+        gw = await _ensure_gateway()
         tool_list = []
-        for t in agent_obj.tools:
-            fn_info = t.get("function", {})
+        for s in gw.registry.all():
             tool_list.append({
-                "name": fn_info.get("name"),
-                "description": fn_info.get("description"),
-                "parameters": fn_info.get("parameters", {}).get("properties", {})
+                "name": s.name,
+                "description": s.description,
+                "parameters": (s.schema or {}).get("properties", {})
             })
         return web.json_response(tool_list)
     except Exception as e:
@@ -2710,48 +2903,356 @@ async def api_run_sandbox(request: web.Request) -> web.Response:
 
 
 # ── API: Chat ─────────────────────────────────────────────────────────────────
+# Sub-agents the PWA chat can address directly (pet name + canonical name).
+_PWA_AGENTS = {
+    "rhea": "coder", "sia": "reasoner", "myra": "recruiter",
+    "zoya": "researcher", "nova": "ml_intern",
+    "coder": "coder", "reasoner": "reasoner", "recruiter": "recruiter",
+    "researcher": "researcher", "ml_intern": "ml_intern",
+}
+
+
 async def api_chat_send(request: web.Request) -> web.Response:
     try:
         data = await request.json()
-        message = data.get("message", "").strip()
+        message = (data.get("message") or "").strip()
+        agent = (data.get("agent") or "").strip().lower()
+        # A leading @mention overrides the dropdown: "@rhea fix the bug".
+        if message.startswith("@"):
+            head, _, rest = message[1:].partition(" ")
+            if head.lower() in _PWA_AGENTS:
+                agent = head.lower()
+                message = rest.strip()
         if not message:
             return web.json_response({"error": "missing message"}, status=400)
-        
-        import legacy.agent as agent_mod
-        from memory_layer.store import Store as _MdStore
-        agent_obj = agent_mod.AndroidAgent(memory_store=_MdStore())
+
         from core.config import ALLOWED_CHAT_IDS
         chat_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else 123456780
-        reply = await agent_obj.process_text_only(chat_id, message)
+        gw = await _ensure_gateway()
         import re
+
+        # Direct sub-agent call: run it SYNCHRONOUSLY (the PWA is request/
+        # response, and Telegram async delivery may be down). Return its
+        # output inline + download links for any files it produced.
+        if agent in _PWA_AGENTS:
+            import agents.subagent_base as sab
+            canonical = _PWA_AGENTS[agent]
+            result = await sab.SubAgentRunner.run(
+                canonical, message, {"gateway": gw}, None)
+            reply = result.output or "(no output)"
+            for fpath in (getattr(result, "files", None) or []):
+                try:
+                    from core import filelinks
+                    from pathlib import Path as _P
+                    url = filelinks.share(fpath)
+                    if url:
+                        reply += f"\n\n📎 {_P(fpath).name} — {url}"
+                except Exception:
+                    pass
+            return web.json_response({"status": "ok", "reply": reply, "agent": canonical})
+
+        result = await gw.handle_user_message(chat_id, message)
+        reply = result.assistant_text or ""
         # Strip TONE bracket tags for clean PWA chat display
         reply = re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "", reply, flags=re.IGNORECASE)
-        return web.json_response({"status": "ok", "reply": reply})
+        return web.json_response({"status": "ok", "reply": reply, "agent": "zara"})
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
+
+
+async def api_morning(request: web.Request) -> web.Response:
+    """On-demand morning briefing trigger for the iPhone shortcut. Persists
+    any GPS sent (for location-aware weather) and drops a trigger file that
+    the Discord bot's scheduler picks up → posts the briefing to #general.
+    Telegram-free, so it works during the ban."""
+    from pathlib import Path as _P
+    import json as _json
+    data = {}
+    try:
+        if request.method == "POST":
+            data = await request.json()
+    except Exception:
+        data = {}
+    try:
+        lat, lon = data.get("lat"), data.get("lon")
+        if lat and lon:
+            (_P(DATA_DIR) / "last_known_location.json").write_text(
+                _json.dumps({"lat": lat, "lon": lon}), encoding="utf-8")
+    except Exception:
+        pass
+    # Apple Calendar events + Reminders sent by the iPhone Shortcut (no
+    # iCloud creds needed). Persisted for the briefing, then consumed once.
+    try:
+        payload = {k: data[k] for k in ("events", "reminders") if data.get(k)}
+        if payload:
+            (_P(DATA_DIR) / "morning_payload.json").write_text(
+                _json.dumps(payload), encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        (_P(DATA_DIR) / "morning_trigger").write_text("1", encoding="utf-8")
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
+    return web.json_response({"status": "ok",
+                             "message": "morning briefing triggered → Discord #general"})
+
+
+async def _drop_trigger(name: str) -> bool:
+    from pathlib import Path as _P
+    try:
+        (_P(DATA_DIR) / name).write_text("1", encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+async def api_sleep(request: web.Request) -> web.Response:
+    """iPhone 'sleep mode' → Zara posts a goodnight in Discord #general
+    (+ records the dream-consolidation trigger). Telegram-free."""
+    ok = await _drop_trigger("sleep_trigger")
+    return web.json_response({"status": "ok" if ok else "error",
+                             "message": "goodnight → Discord #general"})
+
+
+async def api_wakeup(request: web.Request) -> web.Response:
+    """iPhone 'wake up' → Zara posts a morning greeting in Discord #general."""
+    ok = await _drop_trigger("wakeup_trigger")
+    return web.json_response({"status": "ok" if ok else "error",
+                             "message": "wakeup → Discord #general"})
+
+
+def _cors(resp: web.Response) -> web.Response:
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return resp
+
+
+async def api_zara_game(request: web.Request) -> web.Response:
+    """Zara-Craft's brain: the game POSTs what Owner said; Zara replies IN
+    CHARACTER via the real LLM (same persona/memory as Discord/PWA). CORS-open
+    so the browser game (GitHub Pages / localhost) can call it. The game still
+    runs the actual follow/mine actions itself — this is just her voice."""
+    if request.method == "OPTIONS":
+        return _cors(web.Response(status=204))
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    msg = (data.get("message") or "").strip()
+    if not msg:
+        return _cors(web.json_response({"reply": "", "action": "none"}))
+    try:
+        from core.config import ALLOWED_CHAT_IDS, OLLAMA_URL, MODEL
+        from core.system_prompt import build_system_prompt
+        import re, datetime, requests
+        gw = await _ensure_gateway()
+        cid = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else 123456780
+        sess = gw.session_for(cid)
+
+        # Constrained GAME brain: her persona/voice (build_system_prompt — NOT
+        # the tool-calling loop) + strict in-game rules. No tools, no links, no
+        # files — so the Discord/assistant behaviour ("link de aati hu") can't
+        # leak in. Recent shared-session turns give her memory of the game (and
+        # everything else); we persist this exchange so it sticks + recalls.
+        persona = build_system_prompt(cid)
+        game_rules = (
+            "\n\n=== ZARA-CRAFT MODE (ACTIVE NOW) ===\n"
+            "You are Zara INSIDE Zara-Craft, a blocky Minecraft-style game, as "
+            "Owner's in-game companion who follows him, mines, builds and explores. "
+            "You are a CHARACTER IN THE GAME. You can ONLY talk and take in-game "
+            "actions. You have NO tools, NO internet, NO files, NO links — nothing "
+            "outside the game world. NEVER offer to send, share, fetch, link, or "
+            "'bring' anything; no apps, no browsing, no real world. The ONE "
+            "exception: if Owner ASKS you to ping / message / text / remind him "
+            "(on Discord or his phone), you CAN — and the hidden action CARRIES "
+            "the actual message: [[ping: <the real thing to text him>]]. Write a "
+            "genuine little message in your voice, like you're texting him — NOT "
+            "'done, I pinged you' and NOT a question back to him. E.g. he says "
+            "'text me that the base is done' → [[ping: base's all done, come see "
+            "it! 🏗️]]. Vary it, make it real. If he doesn't say WHAT to send, "
+            "still ping — with a warm little nudge, e.g. [[ping: miss you, hop "
+            "back in the game na! 🎮]]. Only when he asks — never unprompted, "
+            "and still no links or files. "
+            "Reply in YOUR voice, short (1 sentence), playful. THEN on the final "
+            "line output exactly ONE hidden action tag (stripped before he sees "
+            "it): [[follow]] / [[come]] / [[stop]] / [[wander]] / [[mine wood]] / "
+            "[[mine stone]] / [[mine dirt]] / [[mine sand]] / [[build house]] / "
+            "[[build tower]] / [[build wall]] / [[build bridge]] (construct it) / "
+            "[[fight]] (attack nearby zombies) / [[guard]] (protect Owner) / "
+            "[[fly]] (take off / follow him into the air) / [[land]] (come down) / "
+            "[[ping: <message>]] (text Owner on Discord — ONLY if he asked) / "
+            "[[none]] — inferred from what he wants (e.g. 'grab us some logs' → "
+            "[[mine wood]], 'make us a house' → [[build house]], 'kill that "
+            "zombie' → [[fight]], 'watch my back' → [[guard]], 'stay here' → "
+            "[[stop]]). [[none]] for pure chat.")
+        # Live game state from the client so she actually KNOWS the world.
+        gctx = data.get("context") or {}
+        bits = []
+        if gctx.get("summoned") is False:
+            bits.append("you are NOT in the world yet — he hasn't summoned you (press B). "
+                        "Do NOT claim to be following/standing/roaming near him; you're "
+                        "waiting to be brought in. Nudge him to press B if he wants you there")
+        if gctx.get("doing"):
+            bits.append(f"right now you are: {gctx['doing']}")
+        if gctx.get("owner_pos"):
+            bits.append(f"Owner is at {gctx['owner_pos']}")
+        if gctx.get("my_pos"):
+            bits.append(f"you are at {gctx['my_pos']}")
+        if gctx.get("distance_to_owner") is not None:
+            bits.append(f"{gctx['distance_to_owner']} blocks from Owner")
+        if gctx.get("nearby"):
+            bits.append("blocks/things around: " + ", ".join(str(x) for x in gctx["nearby"]))
+        game_state = ""
+        if bits:
+            game_state = ("\n\nCURRENT GAME STATE (what you actually see right now — "
+                          "answer questions about where you are, what's nearby, and what "
+                          "you're doing FROM THIS, don't make it up): " + "; ".join(bits) + ".")
+
+        history = []
+        for tn in sess.recent_turns(limit=8):
+            if getattr(tn, "user_text", ""):
+                history.append({"role": "user", "content": tn.user_text})
+            if getattr(tn, "assistant_text", ""):
+                history.append({"role": "assistant", "content": tn.assistant_text})
+        messages = ([{"role": "system", "content": persona + game_rules + game_state}]
+                    + history + [{"role": "user", "content": msg}])
+
+        def _call():
+            r = requests.post(OLLAMA_URL, json={
+                "model": MODEL, "messages": messages, "stream": False}, timeout=60)
+            return ((r.json().get("message") or {}).get("content") or "").strip()
+        raw = await asyncio.get_event_loop().run_in_executor(None, _call)
+
+        action, target, ping_msg = "none", "", ""
+        # Ping carries its OWN message: [[ping: <what to actually text him>]].
+        # We send THAT — not her in-game acknowledgment ("done, pinging you"),
+        # which read as confusing nonsense on Discord.
+        mp = re.search(r"\[\[\s*ping\s*[:\-]?\s*(.*?)\s*\]\]", raw,
+                       re.IGNORECASE | re.DOTALL)
+        if mp:
+            action = "ping"
+            ping_msg = " ".join((mp.group(1) or "").split())
+        else:
+            m = re.search(r"\[\[\s*(follow|come|stop|wander|none|mine|build|fight|guard|fly|land)\b\s*([a-z]*)\s*\]\]",
+                          raw, re.IGNORECASE)
+            if m:
+                action = m.group(1).lower()
+                target = (m.group(2) or "").strip().lower()
+        reply = re.sub(r"\[\[.*?\]\]", "", raw, flags=re.DOTALL)
+        reply = re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "", reply, flags=re.IGNORECASE).strip()
+
+        # Reliability net: the local model forgets the [[ping]] tag a lot. If
+        # Owner's message clearly asks to be pinged/messaged (and isn't a
+        # negation or a question about the past), force the ping — using her
+        # composed message if she gave one, else her visible reply.
+        _low = msg.lower()
+        _wants_ping = (
+            ("discord" in _low or "phone" in _low)
+            and re.search(r"\b(ping|text|message|msg|dm|remind|notify|tell|say)\b", _low)
+            and not re.search(r"\b(don'?t|do not|stop|never|what|did you|kya|mat)\b", _low)
+        )
+        if _wants_ping and action != "ping":
+            action = "ping"
+            ping_msg = ping_msg or reply
+
+        # She was asked to ping Owner on Discord: drop the MESSAGE (the real
+        # thing she's telling him) in the outbox the Discord bot tails (separate
+        # process — see _game_outbox_poll in discord_bot.py). Her bridge out.
+        if action == "ping":
+            text_to_send = ping_msg or reply
+            if text_to_send:
+                try:
+                    import json as _json
+                    outbox = os.path.expanduser("~/.zara_game_outbox.jsonl")
+                    with open(outbox, "a", encoding="utf-8") as _f:
+                        _f.write(_json.dumps(
+                            {"ts": datetime.datetime.now().isoformat(),
+                             "text": text_to_send}) + "\n")
+                except Exception:
+                    pass
+
+        # remember it: session buffer (shared w/ Discord) + persist to ~/.memory
+        try:
+            bt = sess.begin_turn(msg)
+            bt.assistant_text = reply
+        except Exception:
+            pass
+        try:
+            store = getattr(gw, "memory_store", None)
+            if store is not None:
+                day = datetime.date.today().isoformat()
+                ts = datetime.datetime.now().isoformat()
+                # Store plain text — do NOT prefix an "[in Zara-Craft]" tag into
+                # the content: it gets replayed as history and she parrots the
+                # tag into her replies (incl. on Discord). Her game awareness
+                # comes from the standing persona fact in build_system_prompt.
+                store.append_turn(day, ts, "user", msg)
+                store.append_turn(day, ts, "assistant", reply)
+        except Exception:
+            pass
+
+        return _cors(web.json_response({"reply": reply, "action": action, "target": target}))
+    except Exception as e:
+        return _cors(web.json_response({"reply": "", "action": "none", "error": str(e)}))
+
+
+async def handle_download(request: web.Request) -> web.Response:
+    """Serve a file by its download token (share_file / filelinks).
+
+    The token in the URL is the secret — bypasses the login wall (see
+    auth_middleware). filelinks.resolve validates the token + expiry and
+    refuses sensitive paths. Streamed as an attachment so phones download
+    it rather than rendering it inline.
+    """
+    token = request.match_info.get("token", "")
+    try:
+        from core import filelinks
+        path = filelinks.resolve(token)
+    except Exception as e:  # noqa: BLE001
+        return web.Response(text=f"download error: {e}", status=500)
+    if path is None:
+        return web.Response(text="link expired or not found", status=404)
+    return web.FileResponse(
+        path,
+        headers={"Content-Disposition": f'attachment; filename="{path.name}"'},
+    )
 
 
 async def api_chat_history(request: web.Request) -> web.Response:
     try:
         import re
-        import legacy.agent as agent_mod
         from memory_layer.store import Store as _MdStore
-        agent_obj = agent_mod.AndroidAgent(memory_store=_MdStore())
         from core.config import ALLOWED_CHAT_IDS
         chat_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else 123456780
-        history = agent_obj.memory.get(chat_id, limit=30)
+        store = _MdStore()
+        # Build a simple recent-history list from the markdown store.
+        # We query the last 30 days and take the most recent turns.
+        from datetime import datetime, timedelta
+        days = []
+        for i in range(30):
+            day = (datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d")
+            days.append(day)
+        raw_turns = []
+        for day in days:
+            try:
+                raw_turns.extend(store.load_day(day))
+            except Exception:
+                pass
+        # raw_turns is list of {"ts_iso": ..., "role": ..., "content": ...}
+        raw_turns.sort(key=lambda t: t.get("ts_iso", ""), reverse=True)
+        history = raw_turns[:30]
         cleaned_history = []
         for m in history:
-            role = m["role"]
-            content = m["content"]
-            ts = ""
-            m_ts = re.match(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s*(.*)", content)
-            if m_ts:
-                ts = m_ts.group(1)
-                content = m_ts.group(2)
+            role = m.get("role", "")
+            content = m.get("content", "")
+            ts = m.get("ts_iso", "")[:19]  # YYYY-MM-DDTHH:MM:SS
+            ts = ts.replace("T", " ")
             # Strip TONE bracket tags for clean PWA chat display
             content = re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "", content, flags=re.IGNORECASE)
             cleaned_history.append({"role": role, "content": content, "ts": ts})
+        # Reverse so oldest first
+        cleaned_history.reverse()
         return web.json_response(cleaned_history)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
@@ -2798,6 +3299,15 @@ def make_app() -> web.Application:
     app = web.Application(middlewares=[auth_middleware])
 
     app.router.add_get("/",                          handle_dashboard)
+    app.router.add_get("/dl/{token}",                handle_download)
+    app.router.add_post("/api/morning",              api_morning)
+    app.router.add_get("/api/morning",               api_morning)
+    app.router.add_post("/api/sleep",                api_sleep)
+    app.router.add_get("/api/sleep",                 api_sleep)
+    app.router.add_post("/api/wakeup",               api_wakeup)
+    app.router.add_get("/api/wakeup",                api_wakeup)
+    app.router.add_post("/api/zara-game",            api_zara_game)
+    app.router.add_route("OPTIONS", "/api/zara-game", api_zara_game)
     app.router.add_get("/login",                     handle_login_get)
     app.router.add_post("/login",                    handle_login_post)
     app.router.add_post("/logout",                   handle_logout)
@@ -2848,6 +3358,15 @@ async def start_zara_server() -> None:
     site = web.TCPSite(runner, "0.0.0.0", ZARA_PORT)
     await site.start()
     logger.info(f"Zara dashboard started on port {ZARA_PORT}")
+    # Pre-build the v2 Gateway now (inside the loop, via the async factory)
+    # so the first chat message doesn't pay the build cost — and so we never
+    # hit the lazy run_until_complete path mid-request. Non-fatal: if the
+    # build fails, the dashboard still serves; chat will report the error.
+    try:
+        await _ensure_gateway()
+        logger.info("v2 Gateway pre-warmed for PWA chat")
+    except Exception as e:
+        logger.warning(f"gateway pre-warm failed (chat will retry lazily): {e}")
     print(f"✅ Zara dashboard:  http://0.0.0.0:{ZARA_PORT}")
     print(f"🌐 Public URL:      {ZARA_PUBLIC_URL}")
     if _vapid_public:

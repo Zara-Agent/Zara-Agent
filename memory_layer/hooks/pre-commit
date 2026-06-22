@@ -51,20 +51,41 @@ for _ in 1 2 3 4 5 6 7 8; do
   [ "$parent" = "$cur" ] && break
   cur="$parent"
 done
+# Honor an explicit override FIRST. The archive repo is cloned OUTSIDE the
+# project tree, so the auto-detect above can't find memory_layer/ there —
+# the import then fails and the scan fail-opens (PII guard silently off).
+# The docstring always promised ZARA_PYTHONPATH; this is the code finally
+# reading it (the archive's git runner sets it to the project root).
+if [ -n "$ZARA_PYTHONPATH" ]; then
+  PYTHONPATH_ADDS=("$ZARA_PYTHONPATH" "${PYTHONPATH_ADDS[@]}")
+fi
 PPATHS=$(IFS=':' ; echo "${PYTHONPATH_ADDS[*]}")
 
 # ---------------------------------------------------------------------------
 # collect content to scan
 # ---------------------------------------------------------------------------
+# Resolve the commit message. CRITICAL: git's *pre-commit* hook is passed
+# NO arguments and the message file (.git/COMMIT_EDITMSG) does NOT exist
+# yet — git finalises the message AFTER pre-commit. The old code required
+# "$1" to be a message file and `exit 1`ed otherwise, so installed as a
+# real pre-commit hook it blocked EVERY commit (memory archiving never
+# committed). Resolve best-effort and treat the message as OPTIONAL:
+#   1. "$1" if it's a file (commit-msg-hook usage / the test harness)
+#   2. .git/COMMIT_EDITMSG if present (commit-msg / amend)
+#   3. $ZARA_COMMIT_MSG (the archive sets this — it knows the -m message)
+#   4. empty — scan the staged diff only (the content that matters)
 COMMIT_MSG_FILE="$1"
-if [ -z "$COMMIT_MSG_FILE" ] || [ ! -f "$COMMIT_MSG_FILE" ]; then
-  echo "pre-commit: no commit message file at $1" >&2
-  exit 1
+COMMIT_MSG=""
+if [ -n "$COMMIT_MSG_FILE" ] && [ -f "$COMMIT_MSG_FILE" ]; then
+  COMMIT_MSG=$(cat "$COMMIT_MSG_FILE")
+elif [ -f "$REPO_TOPLEVEL/.git/COMMIT_EDITMSG" ]; then
+  COMMIT_MSG=$(cat "$REPO_TOPLEVEL/.git/COMMIT_EDITMSG")
+elif [ -n "$ZARA_COMMIT_MSG" ]; then
+  COMMIT_MSG="$ZARA_COMMIT_MSG"
 fi
 
 # staged diff: added lines only (we don't care about removals)
 STAGED_TEXT=$(git diff --cached --no-color -U0 | grep -E '^\+' | grep -Fv '+++' || true)
-COMMIT_MSG=$(cat "$COMMIT_MSG_FILE")
 COMBINED="$COMMIT_MSG"$'\n'"$STAGED_TEXT"
 
 # ---------------------------------------------------------------------------

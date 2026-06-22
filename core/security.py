@@ -89,7 +89,9 @@ def validate_evolved_code(code: str) -> bool:
         if re.search(pattern, code, re.IGNORECASE):
             logger.warning(f"Evolved code blocked by pattern: {pattern}")
             return False
-    if 'result' not in code:
-        logger.warning("Evolved code missing 'result' variable")
-        return False
+    # NOTE: a previous version required the literal word 'result' to appear
+    # in the code. That was wrong — gateway skills are plain functions that
+    # `return` a value (e.g. `async def f(args, *, ctx): return ...`), so the
+    # check rejected every valid skill and silently broke self-evolution.
+    # Removed. The forbidden-pattern screen above is the real guard.
     return True

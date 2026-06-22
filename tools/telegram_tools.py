@@ -13,6 +13,7 @@ Every tool follows the same signature pattern already used by agent.py.
 import asyncio
 import io
 import json
+import logging
 import mimetypes
 import os
 import textwrap
@@ -94,6 +95,8 @@ _CUSTOM_TOOLS_FILE = Path(os.path.expanduser("~")) / ".zara_custom_tools.json"
 _DOWNLOADS_DIR.mkdir(exist_ok=True)
 _UPLOADS_DIR.mkdir(exist_ok=True)
 
+logger = logging.getLogger(__name__)
+
 
 def _ok(data: Any = None, msg: str = "ok") -> Dict:
     return {"status": "ok", "message": msg, **({"data": data} if data is not None else {})}
@@ -103,14 +106,84 @@ def _err(msg: str) -> Dict:
     return {"status": "error", "message": msg}
 
 
+# Project code subdirs (for "send system_prompt.py" → core/system_prompt.py).
+_PROJECT_SUBDIRS = (
+    ".", "core", "gateway", "tools", "memory_layer", "agents",
+    "utils", "scripts", "tests", "legacy", "protocol", "cron",
+    "handlers", "friday", "data",
+)
+
+
+def resolve_local_file(raw: str) -> Optional[Path]:
+    """Find a local file the user asked to send, even when the model gives
+    just a basename or a wrong dir.  Searches, in order:
+      1. the path as given (expanded)
+      2. project code subdirs (basename)
+      3. the file dirs where downloads/uploads/media actually land
+         (~/zara_downloads, ~/zara_uploads — recursively)
+      4. the phone's Download folders (one level deep)
+    Returns the newest match, or None.
+    """
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    if p.exists() and p.is_file():
+        return p
+    base = os.path.basename(raw.rstrip("/"))
+    if not base:
+        return None
+    home = Path.home()
+    cwd = Path.cwd()
+    # 2. project subdirs (exact basename)
+    for sub in _PROJECT_SUBDIRS:
+        c = cwd / sub / base
+        if c.is_file():
+            return c
+    # 3 + 4. real file locations (memory/bootstrap, downloads, uploads, sdcard)
+    candidates: list[Path] = []
+    for root, recursive in (
+        (cwd / ".memory", True),          # project bootstrap + per-day memory
+        (home / ".memory", True),         # home bootstrap memory
+        (home / ".agent_data", True),     # agent data (cron, reminders, etc.)
+        (home / "zara_downloads", True),
+        (home / "zara_uploads", True),
+        (home / "storage" / "downloads", False),
+        (Path("/sdcard/Download"), False),
+        (Path("/sdcard"), False),
+        (home, False),
+    ):
+        try:
+            if not root.exists():
+                continue
+            if recursive:
+                candidates += [h for h in root.rglob(base) if h.is_file()]
+            else:
+                candidates += [h for h in root.glob(base) if h.is_file()]
+                candidates += [h for h in root.glob("*/" + base) if h.is_file()]
+        except Exception:
+            continue
+    if candidates:
+        return max(candidates, key=lambda h: h.stat().st_mtime)
+    return None
+
+
 async def _resolve(client: TelegramClient, target: str):
-    """Resolve username / phone / int peer_id to a Telethon entity."""
+    """Resolve username / phone / int peer_id to a Telethon entity.
+
+    Falls back to returning the raw target string/int when resolution
+    fails so Telethon's own entity lookup (used by send_message,
+    send_file, etc.) can handle it.  This avoids "Could not find the
+    input entity" errors on numeric IDs that the client hasn't cached."""
     try:
         if target.lstrip("-").isdigit():
             return await client.get_entity(int(target))
         return await client.get_entity(target)
-    except Exception as e:
-        raise ValueError(f"Cannot resolve '{target}': {e}")
+    except Exception:
+        # Return raw int or string — send_message/send_file resolve
+        # themselves and often succeed where get_entity fails.
+        if target.lstrip("-").isdigit():
+            return int(target)
+        return target
 
 
 def _fmt_msg(m) -> Dict:
@@ -285,21 +358,80 @@ async def tool_set_typing(client: TelegramClient, params: Dict) -> Dict:
         return _err(str(e))
 
 
+# All valid Telegram default reactions — used as fallbacks so a salvage
+# never itself hits REACTION_INVALID.
+_FALLBACK_REACTIONS = ["👍", "❤", "🔥", "🎉", "🤣", "😁"]
+
+
+def _reaction_candidates(raw: str) -> list:
+    """Build an ordered list of emoji to try: the model's choice first
+    (cleaned), then universally-allowed fallbacks. The model sometimes
+    sends a stray space, a variation selector Telegram dislikes, or a
+    non-emoji token (':+1:', 'thumbs up') — none of which are valid
+    reactions. We salvage what we can and degrade to a safe default."""
+    out: list = []
+    raw = (raw or "").strip()
+    # Only trust it as a reaction if it actually contains a non-ASCII
+    # (emoji-ish) char — 'thumbsup'/'+1' are ASCII junk; skip straight
+    # to fallbacks.
+    if raw and any(ord(c) > 127 for c in raw):
+        out.append(raw)
+        no_vs = raw.replace("️", "")          # drop variation selector
+        if no_vs and no_vs != raw:
+            out.append(no_vs)
+    for f in _FALLBACK_REACTIONS:
+        if f not in out:
+            out.append(f)
+    return out
+
+
 async def tool_send_reaction(client: TelegramClient, params: Dict) -> Dict:
     """
-    React to a message with an emoji.
-    params: target, message_id (int), emoji (str, e.g. '👍')
+    React to the user's current message with a FITTING emoji. You do NOT
+    need a message_id or target — they are filled in automatically. Just
+    choose a VALID Telegram reaction emoji that fits: 🤣 funny, ❤️
+    sweet, 🔥 cool, 👍 ack, 🙏 thanks, 😱 surprising, 🤨 skeptical, 😢
+    sad, 🎉 celebrate, 🥰 affectionate, 👏 well-done. Pick what fits —
+    don't default to 👍. (Note: emojis outside Telegram's reaction set,
+    e.g. 😂 or 🙄, get rejected — use 🤣 / 🤨 instead.)
+    params: emoji (str, the single reaction emoji that fits)
     """
     try:
-        entity = await _resolve(client, str(params["target"]))
-        await client(SendReactionRequest(
-            peer=entity,
-            msg_id=int(params["message_id"]),
-            reaction=[ReactionEmoji(emoticon=params["emoji"])],
-        ))
-        return _ok(msg=f"Reacted with {params['emoji']}")
+        target = params.get("target")
+        msg_id_raw = params.get("message_id")
+        if not target or msg_id_raw in (None, ""):
+            return _err("no message to react to (message_id not available)")
+        entity = await _resolve(client, str(target))
+        msg_id = int(msg_id_raw)
     except Exception as e:
         return _err(str(e))
+
+    last_err = None
+    requested = str(params.get("emoji", ""))
+    logger.info("send_reaction: model requested %r", requested)  # DIAG
+    for emo in _reaction_candidates(requested):
+        try:
+            await client(SendReactionRequest(
+                peer=entity, msg_id=msg_id,
+                reaction=[ReactionEmoji(emoticon=emo)],
+            ))
+            logger.info("send_reaction: %r succeeded", emo)  # DIAG
+            return _ok(msg=f"Reacted with {emo}")
+        except Exception as e:
+            last_err = e
+            es = str(e)
+            esl = es.lower()
+            logger.info("send_reaction: %r failed: %s", emo, es[:80])  # DIAG
+            # The reaction is already on the message — that's the desired
+            # end state, treat as success (and stop the model retrying).
+            if "not modified" in esl or "MESSAGE_NOT_MODIFIED" in es:
+                return _ok(msg=f"Already reacted with {emo}")
+            # Only try the next candidate when the emoji itself was the
+            # problem; a real error (perms, msg gone) should surface now.
+            if "REACTION_INVALID" in es or "only emoji" in esl:
+                continue
+            return _err(es)
+    return _err(f"all reactions rejected (last: {last_err})")
 
 
 async def tool_set_draft(client: TelegramClient, params: Dict) -> Dict:
@@ -328,12 +460,20 @@ async def tool_send_file(client: TelegramClient, params: Dict) -> Dict:
     Send any local file (photo, video, audio, document, voice note, etc.).
     params: target, file_path, caption?, as_document? (bool, default False),
             voice? (bool), video_note? (bool), reply_to? (int)
+
+    Resolves the path broadly (project subdirs + download/upload/media
+    dirs) so "send me that video" works even when the model gives just a
+    basename or a slightly-wrong path. See resolve_local_file().
     """
     try:
         entity = await _resolve(client, str(params["target"]))
-        fp = Path(params["file_path"]).expanduser()
-        if not fp.exists():
-            return _err(f"File not found: {fp}")
+        raw = str(params["file_path"])
+        fp = resolve_local_file(raw)
+        if fp is None:
+            return _err(
+                f"File not found: {raw}. I looked in the project, "
+                f"~/zara_downloads, ~/zara_uploads and Downloads. If you know "
+                f"the folder, tell me the full path.")
         msg = await client.send_file(
             entity,
             str(fp),
@@ -355,7 +495,12 @@ async def tool_send_photo(client: TelegramClient, params: Dict) -> Dict:
     """
     try:
         entity = await _resolve(client, str(params["target"]))
-        fp = Path(params["file_path"]).expanduser()
+        raw = str(params["file_path"])
+        fp = resolve_local_file(raw)
+        if fp is None:
+            return _err(
+                f"Photo not found: {raw}. I looked in the project, "
+                f"~/zara_downloads, ~/zara_uploads and Downloads.")
         msg = await client.send_file(
             entity,
             str(fp),
@@ -386,20 +531,61 @@ async def tool_send_album(client: TelegramClient, params: Dict) -> Dict:
         return _err(str(e))
 
 
+def _msg_filename(m) -> str:
+    """Best-effort filename of a message's media ('' if none)."""
+    try:
+        doc = getattr(getattr(m, "media", None), "document", None)
+        for attr in getattr(doc, "attributes", []) or []:
+            fn = getattr(attr, "file_name", None)
+            if fn:
+                return fn
+    except Exception:
+        pass
+    return ""
+
+
 async def tool_download_media(client: TelegramClient, params: Dict) -> Dict:
     """
-    Download the media from a specific message.
-    params: target, message_id (int), save_dir? (str, default ~/zara_downloads)
+    Download media (file/photo/video/voice/document) from a message to disk
+    so you can read/analyze/use it. message_id is OPTIONAL: omit it and the
+    LATEST message with media in the chat is used — so "download the file I
+    just sent" works without knowing any id. Pass filename_hint (e.g.
+    'resume' or '.pdf') to pick the newest media whose filename matches.
+    params: target, message_id? (int), filename_hint? (str),
+            save_dir? (str, default ~/zara_downloads)
     """
     try:
         entity = await _resolve(client, str(params["target"]))
-        msgs = await client.get_messages(entity, ids=int(params["message_id"]))
-        if not msgs or not msgs.media:
-            return _err("No media in that message")
+        msg = None
+        if params.get("message_id"):
+            msg = await client.get_messages(entity, ids=int(params["message_id"]))
+            if not msg or not msg.media:
+                return _err(f"Message {params['message_id']} has no media. "
+                            "Call again WITHOUT message_id to grab the latest "
+                            "file in the chat, or with filename_hint to search.")
+        else:
+            # No id given — find the newest media message, optionally
+            # matching a filename hint. This is the normal path: the model
+            # rarely knows message ids ("download the pdf I sent" doesn't
+            # come with one).
+            hint = str(params.get("filename_hint", "")).lower().strip()
+            async for m in client.iter_messages(entity, limit=50):
+                if not m.media:
+                    continue
+                if hint and hint not in _msg_filename(m).lower():
+                    continue
+                msg = m
+                break
+            if msg is None:
+                what = f" matching {hint!r}" if hint else ""
+                return _err(f"No media message{what} found in the last 50 messages")
         save_dir = Path(params.get("save_dir", str(_DOWNLOADS_DIR))).expanduser()
         save_dir.mkdir(parents=True, exist_ok=True)
-        path = await client.download_media(msgs, file=str(save_dir))
-        return _ok({"saved_to": str(path)}, "Media downloaded")
+        path = await client.download_media(msg, file=str(save_dir))
+        if not path:
+            return _err("Telethon returned no path — media may be unsupported")
+        return _ok({"saved_to": str(path), "filename": Path(path).name,
+                    "message_id": msg.id}, f"Downloaded to {path}")
     except Exception as e:
         return _err(str(e))
 

@@ -107,12 +107,17 @@ def test_snapshot_cache_invalidation():
 
 def test_pii_guard_blocks_dirty_text():
     store = _tmp_store()
-    # "John" is not Owner or Sam — should trigger PII guard
-    ok = store.update_file("explicit.md", "add", "", "John is a friend.")
+    # Policy change: generic first-name detection was REMOVED (it
+    # false-positived on ordinary words). PII = email/phone (+ names listed
+    # explicitly). An email must still be blocked; a bare generic name is not.
+    ok = store.update_file("explicit.md", "add", "", "reach me at john@example.com")
     assert ok is False
     text = store.read_file("explicit.md")
-    assert "John" not in text
-    print("PASS: PII guard blocks dirty text")
+    assert "john@example.com" not in text
+    # a generic name with no high-confidence PII is allowed through now
+    ok2 = store.update_file("explicit.md", "add", "", "John is a friend.")
+    assert ok2 is True
+    print("PASS: PII guard blocks email, allows generic name")
 
 
 def test_inject_into_prompt():

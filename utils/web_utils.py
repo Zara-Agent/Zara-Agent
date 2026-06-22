@@ -57,10 +57,12 @@ def _summarize_with_ollama(content: str, url: str, query: str = "") -> str:
         user_msg += f"User query: {query}\n"
     user_msg += f"\nContent:\n{content[:8000]}"
     
-    # Try the light summarization model first
-    for current_model in [WEB_SUMMARIZE_MODEL, MODEL]:
-        if not current_model:
-            continue
+    # Try the summarization model first, then fall back to MODEL (deduped
+    # so we don't call the same model twice when they're identical).
+    seen_models: set = set()
+    model_chain = [m for m in (WEB_SUMMARIZE_MODEL, MODEL)
+                   if m and not (m in seen_models or seen_models.add(m))]
+    for current_model in model_chain:
         try:
             logger.info(f"Attempting web summarization using model: {current_model}")
             resp = requests.post(
@@ -75,7 +77,7 @@ def _summarize_with_ollama(content: str, url: str, query: str = "") -> str:
                     "think": False,
                     "options": {"temperature": 0.3, "num_ctx": 2048},
                 },
-                timeout=30,
+                timeout=60,
             )
             res_data = resp.json()
             if "error" in res_data:
@@ -92,7 +94,12 @@ def _summarize_with_ollama(content: str, url: str, query: str = "") -> str:
 
 
 # ── Full 5-layer fetch pipeline ───────────────────────────────────────────────
-def web_fetch(url: str, query: str = "") -> str:
+def web_fetch(url: str, query: str = "", summarize: bool = True) -> str:
+    # ``summarize=False`` returns the cleaned page text directly without an
+    # LLM pass — much faster, and the right mode for deep_research (which
+    # does ONE synthesis pass over many sources instead of summarising each
+    # page). Avoids the per-page model round-trip (and the long-broken
+    # WEB_SUMMARIZE_MODEL=qwen2.5:0.5b 'model not found' detour).
     # Layer 1 — domain sanity check
     try:
         parsed   = urlparse(url)
@@ -144,7 +151,7 @@ def web_fetch(url: str, query: str = "") -> str:
         truncated = True
 
     # Layer 4/5 — bypass or summarise
-    if is_preapproved and is_markdown and not truncated:
+    if not summarize or (is_preapproved and is_markdown and not truncated):
         result = f"[{url}]\n\n{text}"
     else:
         summary = _summarize_with_ollama(text, url, query)
@@ -157,8 +164,158 @@ def web_fetch(url: str, query: str = "") -> str:
     return result
 
 
-# ── DuckDuckGo search ─────────────────────────────────────────────────────────
+_SEARCH_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+
+def _clean_xml(text: str) -> str:
+    """Strip CDATA/tags/entities from an RSS field.
+
+    Order matters: Google News `<description>` fields are ENTITY-ENCODED
+    HTML (their `<a>` links arrive as `&lt;a href=…&gt;`), so we must strip
+    real tags, THEN decode entities, THEN strip the now-decoded tags —
+    otherwise raw `<a href="news.google.com/rss/…">` junk leaks into the
+    snippet (and into the research synthesis context)."""
+    text = text.replace("<![CDATA[", "").replace("]]>", "")
+    text = re.sub(r"<[^>]+>", " ", text)                       # real tags
+    text = (text.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&quot;", '"').replace("&#39;", "'")
+                .replace("&apos;", "'").replace("&nbsp;", " "))
+    text = re.sub(r"<[^>]+>", " ", text)                       # decoded tags
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _google_news_search(query: str, num_results: int = 5) -> list[dict]:
+    """Search via the Google News RSS feed — free, no API key, and (unlike
+    DuckDuckGo's html endpoint, which now 202-blocks scrapers) actually
+    returns current results. Each item: title/url/source/date/snippet."""
+    r = requests.get(
+        "https://news.google.com/rss/search",
+        params={"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"},
+        headers={"User-Agent": _SEARCH_UA},
+        timeout=15,
+    )
+    if r.status_code != 200:
+        return []
+    out: list[dict] = []
+    for block in re.findall(r"<item>(.*?)</item>", r.text, re.DOTALL)[:num_results]:
+        def grab(tag: str) -> str:
+            m = re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", block, re.DOTALL)
+            return _clean_xml(m.group(1)) if m else ""
+        title = grab("title")
+        if not title:
+            continue
+        src = re.search(r'<source[^>]*url="([^"]*)"[^>]*>(.*?)</source>',
+                        block, re.DOTALL)
+        out.append({
+            "title": title,
+            "url": (src.group(1) if src else ""),
+            "source": (_clean_xml(src.group(2)) if src else ""),
+            "date": grab("pubDate"),
+            "snippet": grab("description"),
+        })
+    return out
+
+
+def _wikipedia_search(query: str, num_results: int = 3) -> list[dict]:
+    """Search English Wikipedia via the MediaWiki API — free, no key, 200s
+    reliably (unlike DDG/Bing/searx, all now bot-blocked). Gives
+    authoritative, evergreen grounding for general/definitional research so
+    `web_search` isn't news-only. Each item: title/url/source/date/snippet."""
+    r = requests.get(
+        "https://en.wikipedia.org/w/api.php",
+        params={"action": "query", "list": "search", "srsearch": query,
+                "format": "json", "srlimit": num_results},
+        headers={"User-Agent": "ZaraResearch/1.0 (personal assistant)"},
+        timeout=15,
+    )
+    if r.status_code != 200:
+        return []
+    out: list[dict] = []
+    for h in r.json().get("query", {}).get("search", []):
+        title = h.get("title", "")
+        if not title:
+            continue
+        out.append({
+            "title": title,
+            "url": "https://en.wikipedia.org/wiki/" + title.replace(" ", "_"),
+            "source": "Wikipedia",
+            "date": "",
+            "snippet": re.sub(r"<[^>]+>", "", h.get("snippet", "")).strip(),
+        })
+    return out
+
+
+# news-intent keywords: these tip a query toward the Google News backend;
+# their absence leans on Wikipedia for evergreen/definitional grounding.
+_NEWS_KW = (
+    "news", "latest", "today", "this week", "breaking", "update", "updates",
+    "announced", "announcement", "release", "released", "launch", "launched",
+    "recent", "recently", "happening", "headlines", "2026", "2025",
+)
+
+
+def _format_search_items(query: str, items: list[dict]) -> str:
+    lines = []
+    for i, it in enumerate(items, 1):
+        line = f"{i}. **{it['title']}**"
+        if it.get("url"):
+            line += f"\n  {it['url']}"
+        meta = " — ".join(x for x in (it.get("source"), it.get("date")) if x)
+        if meta:
+            line += f"\n  ({meta})"
+        snip = it.get("snippet") or ""
+        if snip and snip.lower() != it["title"].lower():
+            line += f"\n  {snip[:200]}"
+        lines.append(line)
+    return f"🔍 Search: '{query}'\n\n" + "\n\n".join(lines)
+
+
+def search_structured(query: str, num_results: int = 5) -> list[dict]:
+    """Blend two free, reliable backends — Google News RSS (current events)
+    and Wikipedia (authoritative/evergreen) — ordered by the query's intent,
+    and return STRUCTURED items (title/url/source/date/snippet). News-y
+    queries lead with headlines + a Wikipedia supplement; general queries
+    lead with Wikipedia + a couple of news items. Shared by `web_search`
+    (which formats this) and the MCP server (which serves it as JSON)."""
+    ql = query.lower()
+    is_news = any(k in ql for k in _NEWS_KW)
+
+    news_items: list[dict] = []
+    wiki_items: list[dict] = []
+    try:
+        news_items = _google_news_search(query, num_results)
+    except Exception as e:
+        logger.warning(f"search: google-news backend failed: {e}")
+    try:
+        # Pull fewer Wikipedia hits for news queries (just a grounding
+        # supplement), more for general/definitional ones.
+        wiki_items = _wikipedia_search(query, 2 if is_news else num_results)
+    except Exception as e:
+        logger.warning(f"search: wikipedia backend failed: {e}")
+
+    ordered = (news_items + wiki_items) if is_news else (wiki_items + news_items)
+
+    # De-dup by url (fallback title) preserving order, then cap.
+    seen: set = set()
+    items: list[dict] = []
+    for it in ordered:
+        key = (it.get("url") or it.get("title", "")).lower()
+        if key and key not in seen:
+            seen.add(key)
+            items.append(it)
+    return items[:num_results]
+
+
+# ── Web search (Google News + Wikipedia, blended by intent) ───────────────────
 def web_search(query: str, num_results: int = 5) -> str:
+    """Human-readable blended search (see `search_structured`). DDG is a
+    dead-weight last resort (its html endpoint 202-blocks scrapers now)."""
+    items = search_structured(query, num_results)
+    if items:
+        return _format_search_items(query, items)
+
+    # Fallback: the legacy DuckDuckGo html scrape (kept in case it recovers).
     try:
         headers = {
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/115.0",
@@ -196,44 +353,30 @@ def perplexity_search(query: str, num_sources: int = 3) -> str:
     import threading
     from urllib.parse import unquote
     
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0",
-    }
+    # Source discovery via the live backends (Google News + Wikipedia).
+    # The old DuckDuckGo html scrape here was DEAD — it now returns a 202
+    # bot-challenge, so this whole tool silently failed. Reuse web_search's
+    # backends instead, ordered by query intent.
+    ql = query.lower()
+    is_news = any(k in ql for k in _NEWS_KW)
     try:
-        r = requests.get(
-            "https://html.duckduckgo.com/html/",
-            params={"q": query},
-            headers=headers,
-            timeout=10,
-        )
-        r.raise_for_status()
+        if is_news:
+            found = _google_news_search(query, num_sources) + _wikipedia_search(query, 2)
+        else:
+            found = _wikipedia_search(query, num_sources) + _google_news_search(query, num_sources)
     except Exception as e:
         return f"❌ Web search failed: {e}"
-    
-    titles_raw   = re.findall(r'class="result__title"[^>]*>.*?<a[^>]*href="([^"]*)"[^>]*>(.*?)</a>',  r.text, re.DOTALL)
-    snippets_raw = re.findall(r'class="result__snippet"[^>]*>(.*?)</(?:a|span)>', r.text, re.DOTALL)
-    
-    if not titles_raw:
+
+    if not found:
         return f"❌ No search results found for query: '{query}'"
-    
+
     sources = []
-    for i, (href, title_html) in enumerate(titles_raw[:num_sources]):
-        url = href
-        if "/l/?" in href:
-            match = re.search(r"[?&]uddg=([^&]+)", href)
-            if match:
-                url = unquote(match.group(1))
-        
-        title = re.sub(r'<[^>]+>', '', title_html).strip()
-        snippet = ""
-        if i < len(snippets_raw):
-            snippet = re.sub(r'<[^>]+>', '', snippets_raw[i]).strip()
-        
+    for i, it in enumerate(found[:num_sources]):
         sources.append({
             "index": i + 1,
-            "title": title,
-            "url": url,
-            "snippet": snippet,
+            "title": it.get("title", ""),
+            "url": it.get("url", ""),
+            "snippet": it.get("snippet", ""),
             "content": ""
         })
     

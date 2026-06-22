@@ -120,25 +120,118 @@ def _recall_unsafe(
         return RecallResult(entries=[], prompt_block="",
                             duration_ms=(time.perf_counter() - t0) * 1000)
 
-    candidates = store.keyword_search(" ".join(keywords), limit=candidate_limit)
-    if not candidates:
+    # bm25 + recency ranking in pure sqlite — fast, deterministic, and
+    # (unlike the old LLM re-rank) doesn't depend on a tiny local model
+    # being installed.  OR-matching means long messages still recall.
+    # Pull MORE than we need so the filter below still leaves enough.
+    scored = store.relevance_search(" ".join(keywords),
+                                    limit=max(candidate_limit, final_limit * 4))
+    # semantic blend: if a SemanticIndex is attached to the store,
+    # merge cosine hits in.  Any failure (cold model, timeout, no
+    # index) silently degrades to keyword-only.
+    sem = getattr(store, "semantic", None)
+    if sem is not None:
+        try:
+            hits = sem.search(user_text, limit=final_limit * 3)
+            if hits:
+                scored = _merge_semantic(store, scored, hits)
+        except Exception:  # noqa: BLE001
+            pass
+    scored = _filter_candidates(scored, user_text)
+    if not scored:
         return RecallResult(entries=[], prompt_block="",
                             duration_ms=(time.perf_counter() - t0) * 1000)
 
-    # rank. If ollama is reachable + responsive within budget, use it.
-    # Otherwise, fall back to keyword-score ordering (which is the
-    # FTS5 rank by ts).
-    ranked = _rank(candidates, user_text, ollama_url=ollama_url,
-                   model=model, timeout_seconds=timeout_seconds,
-                   keywords=keywords)
-    top = ranked[:final_limit]
-    block = render_prompt_block(top)
+    top = scored[:final_limit]
+    block = render_prompt_block_rich(top)
     # re-scan and redact PII in the rendered block
     scan_result = scan(block)
     if not scan_result.clean:
         block = redact(block, scan_result)
-    return RecallResult(entries=top, prompt_block=block,
+    return RecallResult(entries=[e for e, _, _ in top], prompt_block=block,
                         duration_ms=(time.perf_counter() - t0) * 1000)
+
+
+def _merge_semantic(
+    store, scored: list, hits: list,
+) -> list:
+    """Blend semantic cosine hits into the keyword-scored list.
+
+    Scale: keyword scores land roughly in 0..4 (3×coverage − bm25 +
+    recency).  Cosine on nomic-embed runs ~0.45 (vaguely related) to
+    ~0.9 (same topic), so 2.5×cos puts a strong semantic match on par
+    with a strong keyword match.  Entries found by BOTH get the sum —
+    exactly the ones we most want on top.
+    """
+    by_key = {(e.day, e.ts_iso, e.role): [e, content, score]
+              for e, content, score in scored}
+    for day, ts_iso, role, cos in hits:
+        key = (day, ts_iso, role)
+        bonus = 2.5 * cos
+        if key in by_key:
+            by_key[key][2] += bonus
+            continue
+        entry = store.get_entry(day, ts_iso, role)
+        if entry is None:
+            continue
+        content = store.get_content(day, ts_iso, role)
+        if not content:
+            continue
+        by_key[key] = [entry, content, bonus]
+    merged = [tuple(v) for v in by_key.values()]
+    merged.sort(key=lambda x: x[2], reverse=True)
+    return merged
+
+
+def _norm(s: str) -> str:
+    return " ".join((s or "").lower().split())
+
+
+def _filter_candidates(
+    scored: list, user_text: str,
+) -> list:
+    """Strip the three garbage sources that made recall useless:
+
+      1. Self-reference — the user's CURRENT message gets written to the
+         store before recall runs, so it matches itself perfectly and
+         lands on top.  Drop entries (near-)identical to the query.
+      2. Self-reinforcing deflections — Zara's own past "you haven't set
+         any reminders" / "I can't do that" answers get recalled and
+         re-fed to her, so she parrots them forever.  We DON'T blanket-
+         drop assistant turns (her past *answers* are useful), but we do
+         drop the canned deflection patterns that create the loop.
+      3. Raw tool plumbing — `<tool_response>{...}` / `<tool_call>` junk
+         that should never have been in memory but is.
+    """
+    q = _norm(user_text)
+    out = []
+    for entry, content, score in scored:
+        c = _norm(content)
+        if not c:
+            continue
+        # 1. self-reference: identical, or the stored turn is just the
+        #    query verbatim (the echo we saw on top).
+        if c == q or (len(q) > 12 and (c in q or q in c)):
+            continue
+        # 3. tool plumbing
+        if "<tool_response>" in c or "<tool_call>" in c or '{"ok"' in c:
+            continue
+        # 2. canned deflections (the loop-makers)
+        if any(p in c for p in _DEFLECTION_PATTERNS):
+            continue
+        out.append((entry, content, score))
+    return out
+
+
+_DEFLECTION_PATTERNS = (
+    "haven't set any reminders",
+    "nothing in the active list",
+    "nothing on my list",
+    "i can't do automatic",
+    "you'll have to set a reminder on your phone",
+    "still nothing in",
+    "didn't send a photo",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -270,6 +363,27 @@ def _ollama_rank(
 # ---------------------------------------------------------------------------
 # prompt block rendering
 # ---------------------------------------------------------------------------
+
+def render_prompt_block_rich(
+    scored: list[tuple[IndexEntry, str, float]],
+    *,
+    max_chars_per_entry: int = 300,
+) -> str:
+    """Render scored (entry, full_content, score) results with REAL
+    content, not the 80-char preview.  The model can't act on a
+    truncated crumb — give it the actual past turn, capped so five
+    entries stay well under ~1.5k chars of prompt."""
+    if not scored:
+        return ""
+    lines = ["## Relevant past conversations", ""]
+    for e, content, _score in scored:
+        time_part = e.ts_iso[-8:] if len(e.ts_iso) >= 8 else e.ts_iso
+        body = " ".join((content or e.preview).split())
+        if len(body) > max_chars_per_entry:
+            body = body[: max_chars_per_entry - 1] + "…"
+        lines.append(f"- **{e.day} {time_part}** {e.role}: {body}")
+    return "\n".join(lines) + "\n"
+
 
 def render_prompt_block(entries: list[IndexEntry]) -> str:
     """Render the top-N entries as a markdown block to inject into

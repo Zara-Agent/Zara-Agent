@@ -78,12 +78,19 @@ class WriteGate:
         *,
         approval_word: str = "yes",
         denial_word: str = "no",
+        mode: Optional[str] = None,
     ):
         self.store = store
         self.session_id = session_id
         self.approval_word = approval_word
         self.denial_word = denial_word
         self._pending: Optional[_PendingTurn] = None
+        # PII handling mode (env ZARA_PII_MODE overrides; default 'redact'):
+        #   'redact' — silently write a redacted version, no prompt (default)
+        #   'drop'   — silently drop the dirty turn, no prompt
+        #   'ask'    — hold it and prompt the user yes/no (the old behavior)
+        import os as _os
+        self.mode = (mode or _os.environ.get("ZARA_PII_MODE", "redact")).lower()
 
     # ---- properties ----
 
@@ -132,7 +139,22 @@ class WriteGate:
                 self._pending = None
             return False, ""
 
-        # dirty. hold the turn. discard any older pending turn.
+        # Dirty turn.  Behavior depends on mode (default 'redact').
+        if self.mode == "redact":
+            # Silently write a redacted version — no prompt.  The raw PII
+            # never reaches long-term memory; the conversation context is
+            # still captured.
+            redacted_user = redact(user_text, scan_result)
+            self.store.append_turn(day, ts_iso, "user", redacted_user)
+            self.store.append_turn(day, _now_iso(), "assistant", assistant_text)
+            self._pending = None
+            return False, ""
+        if self.mode == "drop":
+            # Silently drop the whole turn — no prompt, nothing written.
+            self._pending = None
+            return False, ""
+
+        # mode == 'ask' (legacy): hold the turn and prompt yes/no.
         self._pending = _PendingTurn(
             day=day,
             ts_iso=ts_iso,

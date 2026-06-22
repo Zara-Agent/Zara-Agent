@@ -396,6 +396,86 @@ class GmailAgent(BaseSubAgent):
             await self.send_to_telegram(chat_id, digest)
 
 
+def create_draft(to_email: str, subject: str, body: str,
+                 in_reply_to: str = "") -> Tuple[bool, str]:
+    """Create a Gmail DRAFT via IMAP APPEND. NEVER sends — the draft lands
+    in [Gmail]/Drafts for Owner to review and send himself. This is the
+    safe counterpart to send_email (which auto-sends): the triage flow only
+    ever drafts."""
+    import time
+    from email.mime.text import MIMEText
+
+    if not GMAIL_USER or not GMAIL_PASSWORD:
+        return False, "Gmail credentials not set (GMAIL_EMAIL / GMAIL_APP_PASSWORD)"
+    try:
+        msg = MIMEText(body, "plain", "utf-8")
+        msg["From"] = GMAIL_USER
+        msg["To"] = to_email
+        msg["Subject"] = subject
+        if in_reply_to:
+            msg["In-Reply-To"] = in_reply_to
+            msg["References"] = in_reply_to
+        imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+        imap.login(GMAIL_USER, GMAIL_PASSWORD)
+        imap.append('"[Gmail]/Drafts"', "\\Draft",
+                    imaplib.Time2Internaldate(time.time()), msg.as_bytes())
+        imap.logout()
+        logger.info("created Gmail draft to %s (%s)", to_email, subject)
+        return True, "draft saved to Gmail Drafts"
+    except Exception as e:  # noqa: BLE001
+        logger.error("create_draft error: %s", e)
+        return False, str(e)
+
+
+def summarize_inbox(unread_only: bool = True, since_days: int = 3,
+                    limit: int = 25, search_query: str = "",
+                    from_sender: str = "") -> str:
+    """Fetch + AI-summarise the inbox into one string (self-contained — no
+    gateway/agent context needed, used by the check_email gateway skill).
+    Groups urgent / work / bills / other; skips newsletters."""
+    emails, err = fetch_emails(limit=limit, unread_only=unread_only,
+                               since_days=since_days, search_query=search_query,
+                               from_sender=from_sender)
+    if err:
+        return err
+    if not emails:
+        q = "unread " if unread_only else ""
+        q += f"matching '{search_query}' " if search_query else ""
+        return f"📭 No {q}emails in the last {since_days} days."
+
+    listing = ""
+    for i, em in enumerate(emails[:30]):
+        mark = "🔴" if em["unread"] else "  "
+        listing += (f"{i+1}. {mark} From: {em['from'][:50]}\n"
+                    f"   Subject: {em['subject'][:80]}\n"
+                    f"   Preview: {em['body'][:200]}\n\n")
+
+    import requests
+    out = ""
+    try:
+        resp = requests.post(
+            OLLAMA_URL,
+            json={"model": MODEL, "messages": [
+                {"role": "system", "content": (
+                    "You are Owner's email assistant. Summarise the emails. "
+                    "Group as 🔴 Urgent/Important, 💼 Work/Job, 💰 Bills/Payments, "
+                    "📋 Other. Skip newsletters/promotions (just note how many). "
+                    "1-2 lines per bullet, include the sender.")},
+                {"role": "user", "content": f"{len(emails)} emails:\n\n{listing}"}],
+                "stream": False, "options": {"temperature": 0.3, "num_ctx": 8192}},
+            timeout=90)
+        resp.raise_for_status()
+        out = resp.json().get("message", {}).get("content", "").strip()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("summarize_inbox synth failed: %s", e)
+    if not out:  # fallback: plain list
+        out = "\n".join(
+            f"{'🔴' if e['unread'] else '  '} {e['from'].split('<')[0].strip()[:28]}: "
+            f"{e['subject'][:55]}" for e in emails[:15])
+    n_unread = sum(1 for e in emails if e["unread"])
+    return f"📬 **Inbox** — {len(emails)} emails ({n_unread} unread)\n\n{out}"
+
+
 def send_email(to_email: str, subject: str, body: str) -> Tuple[bool, str]:
     """
     Send a secure email via Gmail SMTP (SSL).

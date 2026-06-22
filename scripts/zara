@@ -1,0 +1,29 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# zara — one-word ops for the Zara stack.
+#   zara            (= status)
+#   zara status     show what's up / down
+#   zara start      bring up the whole stack (start-all.sh)
+#   zara restart    same as start (idempotent — single-instance locks)
+#   zara discord    restart just the Discord bots
+#   zara logs       tail the Discord log
+H="$HOME"
+cmd="${1:-status}"
+case "$cmd" in
+  status|"")
+    echo "main bot   : $(pgrep -f '[p]ython3 -u main_v2' >/dev/null && echo up || echo DOWN)"
+    echo "discord    : $(ps -eo args | grep -cE '^python3 -u [d]iscord_bot') proc"
+    echo "watchdog   : $(ps -eo args | grep -cE '^bash files/scripts/ollama_watchdog.sh$')"
+    echo "cloudflared: $(pgrep -x cloudflared | wc -l)"
+    echo "ollama     : $(curl -s -m5 http://localhost:11434/api/tags >/dev/null 2>&1 && echo up || echo DOWN)"
+    echo "pwa        : $(curl -s -m5 -o /dev/null -w '%{http_code}' http://localhost:8090/ping 2>/dev/null)"
+    echo "tunnel     : $(curl -s -m10 -o /dev/null -w '%{http_code}' https://example.com/ping 2>/dev/null)"
+    ;;
+  start|restart)
+    cd "$H" && bash files/scripts/start-all.sh ;;
+  discord)
+    bash "$H/files/scripts/start_discord.sh" ;;
+  logs)
+    tail -n 30 "$H/discord_bot.log" 2>/dev/null ;;
+  *)
+    echo "usage: zara {status|start|restart|discord|logs}" ;;
+esac

@@ -29,6 +29,7 @@ possible:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Optional
 
@@ -49,6 +50,11 @@ _dreaming = None
 _routine_scheduler = None
 _german_tutor = None
 _bootstrap_done = False
+
+# The live Gateway — set by main_v2 after construction so the
+# skill_health job can inspect the registry and delegate fixes to the
+# coder sub-agent.  Same wiring pattern as cron.reminders.telethon_client.
+_gateway = None
 
 
 def bootstrap(memory) -> None:
@@ -134,14 +140,138 @@ async def tick_german_tutor() -> str:
     return "ok"
 
 
+async def tick_skill_health() -> str:
+    """Daily skill-health pass (the OpenSpace loop, native).
+
+    1. Find skills with a high error rate over the last 7 days.
+    2. EVOLVED skills (category == "evolved") get auto-delegated to the
+       coder sub-agent for a FIX — capped at 2 per run so a bad day
+       can't spawn a fix-storm.  The existing validate_evolved_code
+       screen + rollback machinery are the safety net.
+    3. Broken BUILTINS are never auto-edited — Owner gets a Telegram
+       summary instead (builtins are operator territory).
+    """
+    from gateway.skill_health import get_health
+
+    health = get_health()
+    bad = health.unhealthy()
+    if not bad:
+        n = len(health.stats())
+        return f"all healthy ({n} skills tracked)"
+
+    fixed: list[str] = []
+    flagged: list[str] = []
+    for name, s in bad:
+        skill = _gateway.registry.get(name) if _gateway else None
+        is_evolved = bool(skill is not None
+                          and getattr(skill, "category", "") == "evolved")
+        if is_evolved and len(fixed) < 2 and _gateway is not None:
+            try:
+                from agents.subagent_base import _AGENT_REGISTRY
+                coder = _AGENT_REGISTRY.get("coder")
+                if coder is not None:
+                    errs = "\n".join(f"- {e}" for e in s["last_errors"])
+                    task = (
+                        f"The evolved skill '{name}' (source: "
+                        f"{getattr(skill, 'source', '?')}) is failing "
+                        f"{s['error_rate']:.0%} of its {s['calls']} calls "
+                        f"this week. Recent errors:\n{errs}\n\n"
+                        "Read its source, find the bug, fix it, and "
+                        "sanity-check the fix (syntax/import at minimum). "
+                        "Do not change its name or schema."
+                    )
+                    await coder.run_task(task, context={"gateway": _gateway})
+                    fixed.append(name)
+                    continue
+            except Exception:
+                logger.exception(f"skill_health: auto-fix of {name} failed")
+        flagged.append(f"{name} ({s['error_rate']:.0%} of {s['calls']})")
+
+    # tell Owner what happened (reuse the reminders telethon wiring)
+    if fixed or flagged:
+        try:
+            from cron import reminders as _rem
+            from core.config import ALLOWED_CHAT_IDS
+            client = getattr(_rem, "telethon_client", None)
+            if client is not None and ALLOWED_CHAT_IDS:
+                parts = ["🩺 skill health check:"]
+                if fixed:
+                    parts.append("auto-fix sent to coder: " + ", ".join(fixed))
+                if flagged:
+                    parts.append("needs your eyes: " + ", ".join(flagged))
+                await client.send_message(ALLOWED_CHAT_IDS[0], "\n".join(parts))
+        except Exception:
+            logger.exception("skill_health: notify failed")
+
+    return f"unhealthy={len(bad)} auto_fixed={len(fixed)} flagged={len(flagged)}"
+
+
+async def tick_portfolio_digest() -> str:
+    """Weekly portfolio digest to Owner: a text summary of visits /
+    locations / inquiries PLUS the views-by-location bar chart.
+
+    Previously this only sent text, and only to the telemetry ops bot —
+    which no-ops when TELEMETRY_* creds are unset, so the digest never
+    reached Owner at all (and the graph was never rendered). Now it
+    delivers text + PNG to Owner's main chat via the reminders Telethon
+    client, falling back to the ops bot only if that client is missing.
+    """
+    try:
+        from core import portfolio
+        loop = asyncio.get_event_loop()
+        store = portfolio.get_store()
+        report = "🗓️ Weekly portfolio digest\n\n" + portfolio.report_text(store)
+        # PIL render is blocking → off the loop thread. None if no data/PIL.
+        graph_path = await loop.run_in_executor(
+            None, portfolio.render_graph, store)
+
+        # Primary: Owner's main chat (same wiring skill_health uses).
+        from cron import reminders as _rem
+        from core.config import ALLOWED_CHAT_IDS
+        client = getattr(_rem, "telethon_client", None)
+        if client is not None and ALLOWED_CHAT_IDS:
+            chat = ALLOWED_CHAT_IDS[0]
+            if graph_path:
+                # caption cap is ~1024; send long reports as their own message.
+                if len(report) <= 1000:
+                    await client.send_file(chat, graph_path, caption=report)
+                else:
+                    await client.send_message(chat, report)
+                    await client.send_file(chat, graph_path)
+                return "sent (text+graph)"
+            await client.send_message(chat, report)
+            return "sent (text, no graph data)"
+
+        # Fallback: ops bot (text only — the Bot API path can't reach the
+        # user-account chat and we have no client here).
+        from core.telemetry_notify import send_telemetry_alert
+        ok = await loop.run_in_executor(None, send_telemetry_alert, report)
+        return "sent via ops bot" if ok else "skipped (no main client, ops bot creds unset)"
+    except Exception as e:  # noqa: BLE001
+        logger.exception("portfolio digest failed")
+        return f"error: {e}"
+
+
+async def tick_autonomy() -> str:
+    """Self-directed agency tick: Zara reflects and may act on her own.
+
+    Gated OFF unless ZARA_AUTONOMY=1, bounded by a cooldown + quiet hours
+    inside core.autonomy. Drives the v2 gateway loop (sandboxed tools),
+    so this is the safe successor to the legacy shell=True self-assign.
+    """
+    from core.autonomy import run_autonomy_tick
+    return await run_autonomy_tick(_gateway)
+
+
 # ---------------------------------------------------------------------------
 # Default job factory
 # ---------------------------------------------------------------------------
 
 def default_jobs() -> list[Job]:
-    """Build the 7 default Job instances (6 proactive + 1 memory_idle).
-    Call this to seed the cron registry on first start.  Schedules
-    match the original loop behaviors (see module docstring)."""
+    """Build the 9 default Job instances (6 proactive + memory_idle +
+    user_reminders + skill_health).  Call this to seed the cron
+    registry on first start.  Schedules match the original loop
+    behaviors (see module docstring)."""
     # We import GERMAN_TIP_HOUR lazily to avoid a hard import path;
     # it's the only one that varies per-deployment.
     from core.config import GERMAN_TIP_HOUR
@@ -203,6 +333,43 @@ def default_jobs() -> list[Job]:
             timeout_seconds=120.0,
             retry=RetryPolicy(max_attempts=1),
             tags=["user-facing", "education", "telegram"],
+        ),
+        Job(
+            name="user_reminders",
+            schedule="@every 1m",
+            callable="cron.reminders:tick",
+            description="Fire any user-defined reminders (schedule_reminder skill) that are due",
+            timeout_seconds=60.0,
+            retry=RetryPolicy(max_attempts=1),
+            tags=["user-facing", "reminder", "telegram"],
+        ),
+        Job(
+            name="skill_health",
+            schedule="0 10 * * *",  # daily 10:00 — after quiet hours
+            callable="cron.jobs:tick_skill_health",
+            description="Daily skill-health scan: auto-fix failing evolved skills via the coder, flag broken builtins to Owner",
+            timeout_seconds=600.0,
+            retry=RetryPolicy(max_attempts=1),
+            tags=["self-healing", "skills", "background"],
+        ),
+        Job(
+            name="portfolio_digest",
+            schedule="0 9 * * 1",  # Mondays 09:00
+            callable="cron.jobs:tick_portfolio_digest",
+            description="Weekly silent portfolio analytics digest to the ops bot",
+            timeout_seconds=120.0,
+            retry=RetryPolicy(max_attempts=1),
+            tags=["portfolio", "analytics", "digest", "background"],
+        ),
+        Job(
+            name="autonomy",
+            schedule="@every 45m",
+            callable="cron.jobs:tick_autonomy",
+            description="Self-directed agency: Zara reflects + may act on her own (gated by ZARA_AUTONOMY=1; cooldown + quiet-hours bounded)",
+            timeout_seconds=300.0,
+            retry=RetryPolicy(max_attempts=1),
+            quiet=QuietHours(start_hour=23, end_hour=8),
+            tags=["autonomy", "self-directed", "background"],
         ),
         # Phase 8: idle memory layer maintenance
         memory_idle_job(),

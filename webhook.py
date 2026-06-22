@@ -42,14 +42,27 @@ async def generate_morning_summary(data: dict) -> str:
     elif lat and lon:
         location_line = f"\nLocation: {lat}, {lon}"
 
+    # "Away from home" note — OPT-IN. Only fires when Owner's real home
+    # coords are explicitly configured (HOME_LAT/HOME_LON in ~/.agent_env).
+    # Previously these defaulted to Mumbai (19.076, 72.877) with a 5km
+    # threshold, so for anyone not living in central Mumbai the briefing
+    # claimed "Owner is away from home" EVERY morning → "you're travelling"
+    # when he wasn't. No configured home = we don't know → say nothing.
     away_note = ""
     if lat and lon:
         import os
-        HOME_LAT  = float(os.environ.get("HOME_LAT", "19.0760"))
-        HOME_LON  = float(os.environ.get("HOME_LON", "72.8777"))
-        dist_km   = ((float(lat) - HOME_LAT)**2 + (float(lon) - HOME_LON)**2) ** 0.5 * 111
-        if dist_km > 5:
-            away_note = f"\nNote: Owner is away from home (~{dist_km:.0f}km away)."
+        home_lat = os.environ.get("HOME_LAT")
+        home_lon = os.environ.get("HOME_LON")
+        if home_lat and home_lon:
+            try:
+                dist_km = ((float(lat) - float(home_lat))**2
+                           + (float(lon) - float(home_lon))**2) ** 0.5 * 111
+                # 30km comfortably clears intra-city GPS jitter; only a real
+                # trip out of town reads as "away".
+                if dist_km > 30:
+                    away_note = f"\nNote: Owner is away from home (~{dist_km:.0f}km away)."
+            except (TypeError, ValueError):
+                pass
 
     context = (
         f"Date: {date_str}\n"
