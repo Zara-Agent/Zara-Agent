@@ -190,9 +190,14 @@ async def _build_gateway(client: TelegramClient) -> Gateway:
 
     # Semantic memory: embedding index (nomic-embed-text via local
     # ollama).  New turns embed at write time (daemon thread); recall
-    # blends cosine hits in.  None-safe: if the model isn't pulled,
-    # recall silently stays keyword-only.
-    if memory_store is not None:
+    # blends cosine hits in.  Gated behind ZARA_SEMANTIC_MEMORY (default
+    # OFF): the Pi's ollama is cloud-only and running a LOCAL embed model
+    # on the Pi CPU is too slow (137M model took minutes to load), so
+    # semantic was 404-spamming every turn.  Keyword recall works fine
+    # without it.  Flip ZARA_SEMANTIC_MEMORY=1 to re-enable when a fast
+    # embedder is available.
+    if memory_store is not None and \
+            _os.environ.get("ZARA_SEMANTIC_MEMORY", "0") == "1":
         try:
             from memory_layer.semantic import SemanticIndex
             memory_store.semantic = SemanticIndex(
@@ -202,6 +207,8 @@ async def _build_gateway(client: TelegramClient) -> Gateway:
                 f"semantic index ready ({memory_store.semantic.count()} vectors)")
         except Exception as e:
             logger.warning(f"semantic index unavailable: {e}")
+    else:
+        logger.info("semantic memory disabled (keyword recall only)")
 
     try:
         from memory_layer.bootstrap import BootstrapStore

@@ -694,12 +694,20 @@ class SensoryAutonomyLoop:
                 battery_pct = bat.get('percentage')
                 battery_status = bat.get('status', 'unknown')
                 battery_str = f"{battery_pct}% ({battery_status})"
+            else:
+                # Not a Termux/phone device (e.g. Raspberry Pi on mains power):
+                # no battery telemetry. Treat as AC-powered/"full" so the
+                # self-assign guard below skips the pointless battery loop.
+                battery_status = "full"
+                battery_str = "N/A (AC-powered device)"
         except Exception:
-            pass
+            # termux-battery-status not installed → AC-powered host
+            battery_status = "full"
+            battery_str = "N/A (AC-powered device)"
 
         try:
             import subprocess
-            r = subprocess.run("df -h /sdcard", shell=True, capture_output=True, text=True, timeout=5)
+            r = subprocess.run("df -h /mnt", shell=True, capture_output=True, text=True, timeout=5)
             if r.returncode == 0:
                 lines = r.stdout.strip().splitlines()
                 if len(lines) >= 2:

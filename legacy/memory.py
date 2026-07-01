@@ -7,6 +7,7 @@ memory.py — 4-layer SQLite conversation memory:
 """
 import json
 import logging
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -21,7 +22,8 @@ logger = logging.getLogger(__name__)
 
 class ConversationMemory:
     DB_PATH        = Path(MEMORY_DIR) / "memory.db"
-    BACKUP_PATH    = Path("/sdcard/zara/memory_backup.db")
+    BACKUP_PATH    = Path(os.environ.get(
+        "ZARA_MEMORY_BACKUP", "/home/user/storage/zara_backups/memory_backup.db"))
     FACTS_EVERY    = 8   # extract facts every N user messages
     SUMMARISE_AFTER = 60  # compress when raw messages exceed this
     SUMMARISE_KEEP  = 20  # keep this many recent messages after compress
@@ -53,7 +55,7 @@ class ConversationMemory:
                 if self.DB_PATH.exists() and self.DB_PATH.stat().st_size > 0:
                     import shutil
                     shutil.copy2(self.DB_PATH, self.BACKUP_PATH)
-                    logger.info("💾 Database backup updated on SD Card.")
+                    logger.info(f"💾 Database backup updated at {self.BACKUP_PATH}")
             except Exception as e:
                 logger.warning(f"Failed to back up DB: {e}")
         
