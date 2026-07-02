@@ -1459,6 +1459,7 @@ def _builtin_skills() -> list[Skill]:
     from tools.n8n_tools import n8n_list_workflows_fn, n8n_run_workflow_fn
     from tools.price_tools import track_price_fn, untrack_price_fn, price_watches_fn
     from tools.resume_tools import build_resume_fn, update_resume_fn
+    from tools.career_tools import draft_application_fn, interview_prep_fn
     from tools.notion_tools import (
         notion_search_fn, notion_read_fn, notion_create_fn, notion_append_fn, notion_save_fn,
     )
@@ -1518,6 +1519,12 @@ def _builtin_skills() -> list[Skill]:
         Skill("github_create_issue", "Create an issue on a GitHub repo.",
               {"properties": {"repo": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"}}, "required": ["repo", "title"]},
               github_create_issue_fn, category="git", always_on=False, tags=["git", "github", "issue"]),
+        Skill("draft_application", "Draft a tailored cover-letter angle + 'why I fit' blurb for a job, grounded in Owner's resume. Pass job='<pasted job description>' or job_id=<id from the briefing's job matches>; with neither, uses his current top match. A DRAFT for him to review — never auto-sends.",
+              {"properties": {"job": {"type": "string"}, "job_id": {"type": "string"}}, "required": []},
+              draft_application_fn, category="career", always_on=True, tags=["job", "cover letter", "apply", "application"]),
+        Skill("interview_prep", "Generate the most likely interview questions for a job plus how Owner should answer each using his real background. Pass job='<pasted JD>' or job_id; defaults to his top current match.",
+              {"properties": {"job": {"type": "string"}, "job_id": {"type": "string"}}, "required": []},
+              interview_prep_fn, category="career", always_on=True, tags=["job", "interview", "prep", "questions"]),
         Skill("build_resume", "Regenerate Owner's resume PDF from his stored resume data and send it to the chat. Use when he asks for his resume / to rebuild or re-send it.",
               {"properties": {}, "required": []},
               build_resume_fn, category="career", always_on=True, tags=["resume", "cv", "job", "pdf"]),
