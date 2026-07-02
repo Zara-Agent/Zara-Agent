@@ -248,6 +248,26 @@ def _make_router() -> web.RouteTableDef:
 
         return web.json_response({"status": "ok", "summary_length": len(final)})
 
+    @router.post("/jobs/ingest")
+    async def jobs_ingest(request: web.Request):
+        """n8n Job Scan posts normalized listings here. Dedupe + score
+        into jobs.db (core/job_pipeline.py). Never auto-applies."""
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+        try:
+            from core.job_pipeline import ingest
+            listings = data if isinstance(data, list) else data.get("listings", [])
+            res = ingest(listings)
+            logger.info(f"jobs/ingest: {res}")
+            return web.json_response(res)
+        except Exception as e:
+            logger.exception("jobs/ingest failed")
+            return web.json_response({"error": str(e)}, status=500)
+
     @router.post("/sleep")
     async def sleep_handler(request: web.Request):
         if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
@@ -421,6 +441,47 @@ def _make_router() -> web.RouteTableDef:
                 logger.error(f"Failed to forward GitHub webhook alert: {e}")
                 
         return web.json_response({"status": "ok"})
+
+    @router.post("/deliver/file")
+    async def deliver_file(request: web.Request):
+        """Deliver a local file to Owner's Telegram via the live Telethon
+        client.  Used by the Discord process (agents work on Discord, files
+        land on Telegram where Owner can actually open them).  Same-host
+        only: the path is read straight off the shared filesystem.
+        Body: {"path": "<abs or repo-rel path>", "caption": "<optional>"}."""
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+
+        path = (data.get("path") or "").strip()
+        caption = (data.get("caption") or "").strip()[:1024]
+        if not path:
+            return web.json_response({"error": "path required"}, status=400)
+
+        # Resolve repo-relative paths against the bot's cwd (~/files).
+        import os
+        if not os.path.isabs(path):
+            path = os.path.abspath(path)
+        if not os.path.exists(path):
+            return web.json_response(
+                {"error": f"file not found: {path}"}, status=404)
+
+        client   = _state["telethon_client"]
+        owner_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else None
+        if not client or not owner_id:
+            return web.json_response(
+                {"error": "telegram client unavailable"}, status=503)
+        try:
+            await client.send_file(owner_id, path,
+                                   caption=caption or None)
+        except Exception as e:
+            logger.exception("deliver/file send failed")
+            return web.json_response({"error": str(e)}, status=500)
+        logger.info(f"Webhook: delivered file to Telegram — {os.path.basename(path)}")
+        return web.json_response({"ok": True, "delivered": os.path.basename(path)})
 
     @router.get("/ping")
     async def ping(request: web.Request):

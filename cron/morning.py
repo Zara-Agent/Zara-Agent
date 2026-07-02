@@ -118,12 +118,25 @@ def _overnight_agent_results() -> list[str]:
         return []
 
 
+def _job_shortlist() -> list[str]:
+    """Top new job matches from the discovery pipeline (core/job_pipeline)."""
+    try:
+        from core.job_pipeline import shortlist
+        return [
+            f"{j['title']} @ {j['company']} ({j['location']}, fit {j['score']:.0f}) — {j['url']}"
+            for j in shortlist(3)
+        ]
+    except Exception as e:
+        logger.debug(f"morning: job shortlist failed: {e}")
+        return []
+
+
 # ---------------------------------------------------------------------------
 # compose + send
 # ---------------------------------------------------------------------------
 
 def _compose_raw(reflection: str, weather: str, reminders: list[str],
-                 results: list[str]) -> str:
+                 results: list[str], jobs: list[str] | None = None) -> str:
     parts = []
     if reflection:
         parts.append(reflection.strip())
@@ -135,6 +148,8 @@ def _compose_raw(reflection: str, weather: str, reminders: list[str],
         parts.append("No reminders scheduled today.")
     if results:
         parts.append("Finished overnight:\n" + "\n".join(f"- {r}" for r in results))
+    if jobs:
+        parts.append("Top job matches (new):\n" + "\n".join(f"- {j}" for j in jobs))
     return "\n\n".join(parts)
 
 
@@ -214,12 +229,13 @@ async def maybe_send(memory) -> str:
             pass
 
         loop = asyncio.get_event_loop()
-        weather, reminders, results = await asyncio.gather(
+        weather, reminders, results, jobs = await asyncio.gather(
             loop.run_in_executor(None, _weather_line),
             loop.run_in_executor(None, _todays_reminders, chat_id),
             loop.run_in_executor(None, _overnight_agent_results),
+            loop.run_in_executor(None, _job_shortlist),
         )
-        raw = _compose_raw(reflection, weather, reminders, results)
+        raw = _compose_raw(reflection, weather, reminders, results, jobs)
         text = await loop.run_in_executor(None, _rephrase_blocking, raw)
         await client.send_message(chat_id, f"🌅 {text}")
         try:
