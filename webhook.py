@@ -248,6 +248,21 @@ def _make_router() -> web.RouteTableDef:
 
         return web.json_response({"status": "ok", "summary_length": len(final)})
 
+    @router.post("/price/check")
+    async def price_check(request: web.Request):
+        """n8n Price Watch fires this every 6h (or Zara on demand):
+        re-price every tracked item, push alerts on drops."""
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            import asyncio as _aio
+            from core.price_watch import check_all
+            res = await _aio.get_event_loop().run_in_executor(None, check_all)
+            return web.json_response(res)
+        except Exception as e:
+            logger.exception("price/check failed")
+            return web.json_response({"error": str(e)}, status=500)
+
     @router.post("/email/ingest")
     async def email_ingest(request: web.Request):
         """n8n Email Triage posts new-mail metadata here. Dedupe +

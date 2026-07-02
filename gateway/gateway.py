@@ -1457,6 +1457,7 @@ def _builtin_skills() -> list[Skill]:
     # Notion integration (v2). Imported lazily so a missing requests/token
     # never breaks gateway construction.
     from tools.n8n_tools import n8n_list_workflows_fn, n8n_run_workflow_fn
+    from tools.price_tools import track_price_fn, untrack_price_fn, price_watches_fn
     from tools.notion_tools import (
         notion_search_fn, notion_read_fn, notion_create_fn, notion_append_fn, notion_save_fn,
     )
@@ -1516,6 +1517,15 @@ def _builtin_skills() -> list[Skill]:
         Skill("github_create_issue", "Create an issue on a GitHub repo.",
               {"properties": {"repo": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"}}, "required": ["repo", "title"]},
               github_create_issue_fn, category="git", always_on=False, tags=["git", "github", "issue"]),
+        Skill("track_price", "Start tracking a product's price from its URL (Amazon/Flipkart/any shop page). Use when Owner sends a product link and wants to watch/track its price, e.g. 'track this watch'. Re-checked every 6h; he gets an alert on price drops.",
+              {"properties": {"url": {"type": "string"}, "name": {"type": "string", "description": "optional friendly name"}}, "required": ["url"]},
+              track_price_fn, category="shopping", always_on=True, tags=["price", "track", "watch", "shopping", "deal", "amazon", "flipkart"]),
+        Skill("untrack_price", "Stop tracking a price-watched item (by its #id or name).",
+              {"properties": {"item": {"type": "string"}}, "required": ["item"]},
+              untrack_price_fn, category="shopping", always_on=False, tags=["price", "untrack", "remove"]),
+        Skill("price_watches", "List everything on Owner's price watchlist with current + lowest seen prices.",
+              {"properties": {}, "required": []},
+              price_watches_fn, category="shopping", always_on=True, tags=["price", "list", "watchlist", "deals"]),
         Skill("n8n_list_workflows", "List the automation workflows in Owner's n8n instance (name, id, active/inactive). Use when Owner asks what automations exist.",
               {"properties": {}, "required": []},
               n8n_list_workflows_fn, category="automation", always_on=False, tags=["n8n", "automation", "workflow", "list"]),
