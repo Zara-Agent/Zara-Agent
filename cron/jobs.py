@@ -164,6 +164,35 @@ async def _maybe_nightly_consolidation() -> str:
         return " consolidation-error"
 
 
+
+async def _maybe_nightly_jobrank() -> str:
+    """Once per night, LLM-rerank the job shortlist for fresher-fit
+    (core.job_pipeline.llm_rerank) so the morning briefing shows real
+    matches, not tag-stuffed listings. Never raises."""
+    if _dreaming is None:
+        return ""
+    try:
+        import time as _time
+        mem = _dreaming.memory
+        now = _time.time()
+        try:
+            last = float(mem._meta_get(0, "last_jobrank_ts", "0") or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if now - last < _CONSOLIDATION_GAP_S:
+            return ""
+        mem._meta_set(0, "last_jobrank_ts", str(now))
+        from core.job_pipeline import llm_rerank
+        loop = asyncio.get_event_loop()
+        res = await loop.run_in_executor(None, llm_rerank)
+        logger.info(f"nightly job rerank: {res}")
+        n = res.get("ranked", 0)
+        return f" jobrank({n})" if n else ""
+    except Exception as e:
+        logger.exception(f"nightly job rerank failed: {e}")
+        return " jobrank-error"
+
+
 async def tick_dreaming() -> str:
     """Check if dreaming should fire (post-sleep + 15m quiet), then run
     the once-a-night bootstrap consolidation (not /sleep-gated)."""
@@ -171,6 +200,7 @@ async def tick_dreaming() -> str:
         return "skipped (not bootstrapped)"
     await _dreaming.tick()
     note = await _maybe_nightly_consolidation()
+    note += await _maybe_nightly_jobrank()
     return f"ok{note}"
 
 

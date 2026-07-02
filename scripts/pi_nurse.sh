@@ -35,6 +35,22 @@ ssd_pct=$(df --output=pcent /mnt | tail -1 | tr -dc '0-9')
 [ "${sd_pct:-0}" -ge "$SD_LIMIT" ] && issues+=("SD card at ${sd_pct}% — needs cleanup")
 [ "${ssd_pct:-0}" -ge "$SSD_LIMIT" ] && issues+=("SSD at ${ssd_pct}%")
 
+# external reachability: hits Cloudflare's edge and comes back through the
+# tunnel — proves Zara is reachable from the internet, not just the LAN.
+# Two consecutive failures before alerting (flap suppression), one alert
+# per outage (cleared on recovery).
+TUNNEL_URL="https://example.com/"
+tun=$(curl -s -o /dev/null -w '%{http_code}' -m 12 "$TUNNEL_URL" 2>/dev/null)
+if [ -n "$tun" ] && [ "$tun" -ge 200 ] && [ "$tun" -lt 500 ]; then
+    rm -f /tmp/pi_nurse_tunnel_down /tmp/pi_nurse_tunnel_alerted
+else
+    if [ -f /tmp/pi_nurse_tunnel_down ] && [ ! -f /tmp/pi_nurse_tunnel_alerted ]; then
+        issues+=("tunnel $TUNNEL_URL unreachable (HTTP ${tun:-timeout}) — Zara is LAN-only right now")
+        touch /tmp/pi_nurse_tunnel_alerted
+    fi
+    touch /tmp/pi_nurse_tunnel_down
+fi
+
 # undervoltage since boot? (bit 16 of get_throttled)
 tv=$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2)
 if [ -n "$tv" ] && [ $(( tv & 0x10000 )) -ne 0 ]; then
