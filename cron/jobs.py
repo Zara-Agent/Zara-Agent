@@ -193,6 +193,31 @@ async def _maybe_nightly_jobrank() -> str:
         return " jobrank-error"
 
 
+
+async def _maybe_nightly_selfimprove() -> str:
+    """Once per night: Zara reviews her own logs/TODOs and dispatches her
+    coder on the worst one (core.self_improve). Never raises."""
+    if _dreaming is None or _gateway is None:
+        return ""
+    try:
+        import time as _time
+        mem = _dreaming.memory
+        now = _time.time()
+        try:
+            last = float(mem._meta_get(0, "last_selfimprove_ts", "0") or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if now - last < _CONSOLIDATION_GAP_S:
+            return ""
+        mem._meta_set(0, "last_selfimprove_ts", str(now))
+        from core.self_improve import run_nightly
+        note = await run_nightly(_gateway)
+        return f" selfimprove({note})"
+    except Exception as e:
+        logger.exception(f"nightly self-improve failed: {e}")
+        return " selfimprove-error"
+
+
 async def tick_dreaming() -> str:
     """Check if dreaming should fire (post-sleep + 15m quiet), then run
     the once-a-night bootstrap consolidation (not /sleep-gated)."""
@@ -201,6 +226,7 @@ async def tick_dreaming() -> str:
     await _dreaming.tick()
     note = await _maybe_nightly_consolidation()
     note += await _maybe_nightly_jobrank()
+    note += await _maybe_nightly_selfimprove()
     return f"ok{note}"
 
 

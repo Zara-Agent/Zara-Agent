@@ -182,6 +182,14 @@ def _compose_raw(reflection: str, weather: str, reminders: list[str],
         parts.append("Deals spotted:\n" + "\n".join(f"- {d}" for d in deals))
     if papers:
         parts.append("AI papers today:\n" + "\n".join(f"- {p}" for p in papers))
+    try:
+        from core.feed_digest import digest as _fd
+        selfwork = _fd("selfimprove", 2)
+    except Exception:
+        selfwork = []
+    if selfwork:
+        parts.append("Overnight self-work (I improved my own code):\n"
+                     + "\n".join(f"- {s}" for s in selfwork))
     return "\n\n".join(parts)
 
 
