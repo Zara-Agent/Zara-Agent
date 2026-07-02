@@ -22,6 +22,7 @@ that's the security-gated Stage D, kept separate on purpose.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Dict, Optional
 
 from agents.subagent_base import BaseSubAgent, SubAgentResult, register
@@ -88,7 +89,19 @@ Rules:
   enabled; if the command says it's disabled, tell the user — don't \
   pretend you committed. push/PR are not available to you.)
 - When done, give a short summary: what you changed, and the test result.
+- OPTIONAL SELF-CONTINUATION: if, after your summary, YOU decide the work \
+  deserves one more pass (re-check something, add a test you skipped, \
+  polish an edge case you noticed), end your reply with a single line: \
+  CONTINUE: <what you will do in that pass> \
+  You immediately get the extra pass (max 2 per task). If the work is \
+  genuinely done, finish WITHOUT a CONTINUE line — don't burn passes on \
+  ceremony.
 """
+
+
+# A final line like "CONTINUE: add a regression test" is Rhea opting in to
+# another working pass (see system prompt). Line-anchored, case-insensitive.
+_CONTINUE_RE = re.compile(r"^\s*CONTINUE:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
 
 
 def _tc_field(tc, key: str, default=None):
@@ -147,6 +160,10 @@ class CodingAgent(BaseSubAgent):
     # full agentic turn (it can read/edit/run), so this is a real budget,
     # not a token tweak. 3 covers "fix → re-run → confirm" comfortably.
     MAX_VERIFY_PASSES = 3
+    # Extra opt-in passes Rhea can grant herself by ending a reply with
+    # "CONTINUE: <plan>" — her own re-check/polish loop, distinct from the
+    # forced verify-until-green loop.
+    MAX_SELF_PASSES = 2
     description = (
         "Coding specialist powered by a coding-tuned model "
         "(qwen3-coder). Delegate real software tasks to it: reading code, "
@@ -276,8 +293,41 @@ class CodingAgent(BaseSubAgent):
                 result = result2
             edited = edited or _made_edits(result2) or bool(written)
 
+        # ── Self-directed continuation (opt-in) ─────────────────────
+        # If Rhea ends her reply with "CONTINUE: <plan>", she has chosen
+        # to give herself another working pass — re-check, extend, polish.
+        # Same session (history carried), bounded by MAX_SELF_PASSES.
+        self_passes = 0
+        while self_passes < self.MAX_SELF_PASSES:
+            m = _CONTINUE_RE.search(result.assistant_text or "")
+            if not m:
+                break
+            plan = m.group(1).strip()[:300]
+            self_passes += 1
+            logger.info(
+                f"coding_agent: self-continuation {self_passes}/"
+                f"{self.MAX_SELF_PASSES}: {plan[:80]!r}")
+            try:
+                result2 = await loop.run_turn(session, (
+                    f"You chose to continue with: {plan}\n"
+                    "Do it now. Verify anything you change with run_command. "
+                    "Then give an updated FINAL summary covering everything "
+                    "done in this task. Only add another 'CONTINUE:' line if "
+                    "you truly need one more pass."), ctx=ctx)
+            except Exception:
+                logger.exception("coding_agent self-continuation failed")
+                break
+            for p in _written_paths(result2):
+                if p not in written:
+                    written.append(p)
+            if result2.assistant_text:
+                result = result2
+            edited = edited or _made_edits(result2) or bool(written)
+
         verified = _ran_verification(result) and not result.errors
         out = (result.assistant_text or "").strip()
+        # never leak an unspent CONTINUE marker to Owner
+        out = _CONTINUE_RE.sub("", out).strip()
         if not out:
             # The model finished without closing prose. Don't hand back a bare
             # "(coder produced no text)" — report what it actually built (and
