@@ -191,6 +191,20 @@ def _compose_raw(reflection: str, weather: str, reminders: list[str],
         parts.append("Trending repos in your stack:\n" + "\n".join(f"- {r}" for r in repos))
     try:
         from core.feed_digest import digest as _fd
+        releases = _fd("release", 3)
+    except Exception:
+        releases = []
+    if releases:
+        parts.append("Tool updates (your stack shipped):\n" + "\n".join(f"- {r}" for r in releases))
+    try:
+        from core.feed_digest import digest as _fd
+        devin = _fd("community", 2)
+    except Exception:
+        devin = []
+    if devin:
+        parts.append("r/developersIndia:\n" + "\n".join(f"- {r}" for r in devin))
+    try:
+        from core.feed_digest import digest as _fd
         selfwork = _fd("selfimprove", 2)
     except Exception:
         selfwork = []
