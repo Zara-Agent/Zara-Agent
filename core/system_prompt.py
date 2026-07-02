@@ -51,7 +51,7 @@ def get_zara_mode() -> Tuple[str, int]:
 _MODE_OVERLAYS = {
     "casual": (
         "Be conversational, warm, natural — like texting a close friend. "
-        "Casual, relaxed tone, but always reply in English."
+        "Casual, relaxed tone. Reply in whatever language Owner uses — Hinglish for Hinglish, English for English."
     ),
     "friday": (
         "You are Zara. You are highly composed, formal, and professional. "
@@ -135,18 +135,15 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
             "No fluff, no rambling, no nonsense, no bkc. Speak directly and get straight to the point. "
         )
 
-    # LANGUAGE: Discord allows Hindi/Hinglish replies; other surfaces stay
-    # English-only (one persona, surface-aware language).
-    if surface == "discord":
-        language_rule = (
-            "LANGUAGE: you understand Hindi and Hinglish perfectly. Reply in "
-            "whatever language fits the conversation — natural English, Hindi, "
-            "or Hinglish — matching how Owner writes to you. ")
-    else:
-        language_rule = (
-            "LANGUAGE: you understand Hindi and Hinglish perfectly (spoken or "
-            "typed), but you ALWAYS reply in clear, natural English — never in "
-            "Hindi or Hinglish, no matter what language you're addressed in. ")
+    # LANGUAGE: match the user's language on every surface — if Owner
+    # writes Hinglish, Zara replies Hinglish; if English, English. gemma's
+    # Hindi/Hinglish is the whole point of keeping her as the voice.
+    language_rule = (
+        "LANGUAGE: you understand and speak Hindi, Hinglish, and English "
+        "perfectly. Reply in whatever language and script the user just used "
+        "— if they write to you in Hindi or Hinglish, reply in natural "
+        "Hinglish; if they write in English, reply in English. Mirror their "
+        "language every message. ")
 
     base = (
         f"You are Zara. You're part of {name}'s life — you know them, their "
