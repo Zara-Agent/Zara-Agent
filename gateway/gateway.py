@@ -1456,6 +1456,7 @@ def _builtin_skills() -> list[Skill]:
 
     # Notion integration (v2). Imported lazily so a missing requests/token
     # never breaks gateway construction.
+    from tools.n8n_tools import n8n_list_workflows_fn, n8n_run_workflow_fn
     from tools.notion_tools import (
         notion_search_fn, notion_read_fn, notion_create_fn, notion_append_fn, notion_save_fn,
     )
@@ -1515,6 +1516,12 @@ def _builtin_skills() -> list[Skill]:
         Skill("github_create_issue", "Create an issue on a GitHub repo.",
               {"properties": {"repo": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"}}, "required": ["repo", "title"]},
               github_create_issue_fn, category="git", always_on=False, tags=["git", "github", "issue"]),
+        Skill("n8n_list_workflows", "List the automation workflows in Owner's n8n instance (name, id, active/inactive). Use when Owner asks what automations exist.",
+              {"properties": {}, "required": []},
+              n8n_list_workflows_fn, category="automation", always_on=False, tags=["n8n", "automation", "workflow", "list"]),
+        Skill("n8n_run_workflow", "Run/trigger one of Owner's n8n automation workflows by name (must have a Webhook trigger). Use when Owner asks to run/trigger an automation, e.g. 'run the price check'. Optional payload dict is passed to the workflow.",
+              {"properties": {"name": {"type": "string"}, "payload": {"type": "object"}}, "required": ["name"]},
+              n8n_run_workflow_fn, category="automation", always_on=True, tags=["n8n", "automation", "workflow", "run", "trigger"]),
         Skill("zara_healthcheck", "Run a self-diagnostic: Ollama/model status, token validity (Notion, GitHub), memory store, and disk. Use when something seems broken or Owner asks if you/your integrations are working.",
               {"properties": {}, "required": []},
               zara_healthcheck_fn, category="meta", always_on=True, tags=["health", "status", "diagnostics", "debug"]),
