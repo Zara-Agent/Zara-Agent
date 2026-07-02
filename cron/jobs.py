@@ -93,11 +93,18 @@ def bootstrap(memory) -> None:
 # ---------------------------------------------------------------------------
 
 async def tick_proactive_messenger() -> str:
-    """Fire a proactive ping if any chat is due."""
+    """Fire a proactive ping if any chat is due, then the once-a-day
+    morning briefing (cron.morning) if it's past briefing time."""
     if _proactive_messenger is None:
         return "skipped (not bootstrapped)"
     await _proactive_messenger.tick()
-    return "ok"
+    note = ""
+    try:
+        from .morning import maybe_send
+        note = await maybe_send(_proactive_messenger.memory)
+    except Exception:
+        logger.exception("morning briefing hook failed")
+    return f"ok{note}"
 
 
 async def tick_sensory_autonomy() -> str:
