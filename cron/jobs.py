@@ -116,12 +116,55 @@ async def tick_nightly_job_applier() -> str:
     return "ok"
 
 
+
+_CONSOLIDATION_GAP_S = 20 * 3600  # once a night, tolerant of 23:00-08:00 fires
+
+
+async def _maybe_nightly_consolidation() -> str:
+    """Once per night (first dreaming tick >=20h after the last run),
+    distill recent day logs into bootstrap facts via
+    memory_layer.consolidation. Independent of the /sleep trigger --
+    this is the deterministic nightly reflection. Never raises."""
+    if _dreaming is None:
+        return ""
+    try:
+        import time as _time
+        mem = _dreaming.memory
+        now = _time.time()
+        try:
+            last = float(mem._meta_get(0, "last_consolidation_ts", "0") or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if now - last < _CONSOLIDATION_GAP_S:
+            return ""
+        # mark first so a hung/failed run doesn't re-fire every 5m all night
+        mem._meta_set(0, "last_consolidation_ts", str(now))
+        from memory_layer.store import Store
+        from memory_layer.bootstrap import BootstrapStore
+        from memory_layer.consolidation import consolidate
+        from core.config import OLLAMA_URL
+        loop = asyncio.get_event_loop()
+        res = await loop.run_in_executor(None, lambda: consolidate(
+            Store(), BootstrapStore(),
+            ollama_url=OLLAMA_URL, days_back=2, timeout_seconds=90.0))
+        logger.info(f"nightly consolidation: {res}")
+        if res.get("error"):
+            return " consolidation-error"
+        return (f" consolidated({res.get('facts_extracted', 0)} facts, "
+                f"{res.get('updates_applied', 0)} applied)")
+    except Exception as e:
+        logger.exception(f"nightly consolidation failed: {e}")
+        return " consolidation-error"
+
+
 async def tick_dreaming() -> str:
-    """Check if dreaming should fire (post-sleep + 15m quiet)."""
+    """Check if dreaming should fire (post-sleep + 15m quiet), then run
+    the once-a-night bootstrap consolidation (not /sleep-gated)."""
     if _dreaming is None:
         return "skipped (not bootstrapped)"
     await _dreaming.tick()
-    return "ok"
+    note = await _maybe_nightly_consolidation()
+    return f"ok{note}"
 
 
 async def tick_routine_scheduler() -> str:
