@@ -241,6 +241,56 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
             logger.warning("deliver_agent_result: message send failed")
 
 
+# Fallback model ladders per agent — tried in order when the primary model
+# returns an empty / errored result. Sourced from the verified-good models in
+# core/config.py (kimi / glm-4.6 / minimax all tolerate the tool-call tags).
+_FALLBACK_MODELS: Dict[str, List[str]] = {
+    "coder": ["glm-4.6:cloud", "minimax-m2:cloud"],
+    "reasoner": ["minimax-m2:cloud"],
+}
+
+
+def _looks_empty(result) -> bool:
+    """True if a sub-agent result is effectively empty/failed and worth a
+    retry on a different model."""
+    if result is None:
+        return True
+    if getattr(result, "status", "success") == "error":
+        return True
+    out = (getattr(result, "output", "") or "").strip()
+    if len(out) < 3 or out.lower().startswith("[error]"):
+        return True
+    low = out.lower()
+    return any(s in low for s in (
+        "returned nothing and made no edits",
+        "having trouble thinking",
+        "produced no text",
+    ))
+
+
+def save_result_to_memory(store, canonical, task, result):
+    """Append a successful sub-agent result to Zara's recall memory (daily log +
+    FTS index) so it's searchable later via recall, regardless of which surface
+    invoked the agent. Reuses the caller's live Store (no second sqlite conn).
+    Best-effort; never raises."""
+    try:
+        if store is None or result is None or getattr(result, "status", "") != "success":
+            return
+        body = (getattr(result, "output", "") or "").strip()
+        if len(body) < 3:
+            return
+        import datetime as _dt
+        ts_iso = _dt.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S")
+        day = ts_iso[:10]
+        pet = pet_name(canonical)
+        content = (f"[{pet} ({canonical}) finished a delegated task]\n"
+                   f"task: {task}\n\n{body}")
+        store.append_turn(day, ts_iso, "assistant", content)
+        logger.info(f"saved {canonical} result to memory ({len(body)} chars)")
+    except Exception as e:
+        logger.warning(f"could not save {canonical} result to memory: {e}")
+
+
 class SubAgentRunner:
     @staticmethod
     async def run(
@@ -255,9 +305,36 @@ class SubAgentRunner:
             return SubAgentResult(output=err, status="error")
         
         agent = _AGENT_REGISTRY[name]
+        # Retry ladder: cloud models intermittently return empty / [error] on
+        # real agentic payloads (see core/config.py). Try the agent's own model
+        # first, then known-good fallbacks, until one produces a real result.
+        # agent.model is swapped per-attempt and restored in finally.
+        primary = getattr(agent, "model", None)
+        fallbacks = [m for m in _FALLBACK_MODELS.get(name, []) if m and m != primary]
+        attempts = [primary] + fallbacks
+        last: Optional[SubAgentResult] = None
         try:
-            logger.info(f"Running sub-agent '{name}' for task: '{task[:80]}...'")
-            return await agent.run_task(task, context, chat_id)
-        except Exception as e:
-            logger.error(f"Sub-agent '{name}' failed during run_task: {e}", exc_info=True)
-            return SubAgentResult(output=f"Error executing sub-agent: {e}", status="error")
+            for i, mdl in enumerate(attempts):
+                if mdl is not None:
+                    agent.model = mdl
+                try:
+                    logger.info(
+                        f"Running sub-agent '{name}' model={mdl} "
+                        f"attempt {i+1}/{len(attempts)} task: '{task[:60]}...'")
+                    result = await agent.run_task(task, context, chat_id)
+                except Exception as e:
+                    logger.error(
+                        f"Sub-agent '{name}' crashed (model={mdl}): {e}", exc_info=True)
+                    result = SubAgentResult(
+                        output=f"Error executing sub-agent: {e}", status="error")
+                last = result
+                if not _looks_empty(result):
+                    return result
+                if i + 1 < len(attempts):
+                    logger.warning(
+                        f"Sub-agent '{name}' empty/failed on model={mdl}; "
+                        f"retrying with fallback")
+            return last if last is not None else SubAgentResult(
+                output="[error] sub-agent produced no result", status="error")
+        finally:
+            agent.model = primary

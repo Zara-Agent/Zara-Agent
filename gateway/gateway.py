@@ -716,6 +716,34 @@ def _builtin_skills() -> list[Skill]:
             logger.warning(f"run_agent: could not save result to sandbox: {e}")
             return None
 
+    def _save_agent_to_memory(gw, canonical, task, result):
+        """Persist a sub-agent's successful result into Zara's recall
+        memory (daily log + FTS index) so it's searchable later via
+        recall_markdown -- not just archived as a workspace file.
+        Best-effort; never raises."""
+        try:
+            store = getattr(gw, "memory_store", None)
+            if store is None or result is None or result.status != "success":
+                return
+            body = (result.output or "").strip()
+            if len(body) < 3:
+                return
+            import datetime as _dt
+            ts_iso = _dt.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S")
+            day = ts_iso[:10]
+            try:
+                from agents.subagent_base import pet_name as _pn
+                pet = _pn(canonical)
+            except Exception:
+                pet = canonical
+            content = (f"[{pet} ({canonical}) finished a delegated task]\n"
+                       f"task: {task}\n\n{body}")
+            store.append_turn(day, ts_iso, "assistant", content)
+            logger.info(
+                f"run_agent: saved {canonical} result to memory ({len(body)} chars)")
+        except Exception as e:
+            logger.warning(f"run_agent: could not save result to memory: {e}")
+
     async def _deliver_agent_result(sab, result, chat_id, pet, canonical, saved_rel=None):
         """Send a finished sub-agent's files + text to the chat. Used by
         the async delegation path so the result actually reaches Owner
@@ -838,6 +866,7 @@ def _builtin_skills() -> list[Skill]:
                     status="error")
             try:
                 saved_rel = _save_agent_result(canonical, task, result)
+                _save_agent_to_memory(gw, canonical, task, result)
                 # A non-Telegram surface (e.g. Discord) can override delivery
                 # by setting gw.delegation_sink — so the agent's own bot posts
                 # the result in the right channel instead of the (absent)
@@ -1316,6 +1345,91 @@ def _builtin_skills() -> list[Skill]:
             return f"[error] deep_research failed: {e}"
         return report
 
+    async def job_search_fn(args, *, ctx):
+        """Search several key-less job boards (Remotive/RemoteOK/Jobicy/
+        Arbeitnow), then rank the matches against the user's query with the
+        local Ollama model and return a tidy, apply-linked shortlist.  This
+        is the native replacement for the dead JSearch/RapidAPI path."""
+        import requests as _rq
+        from core.config import OLLAMA_URL, MODEL
+        from utils.jobs import search_jobs
+
+        query = (args.get("query") or "").strip()
+        if not query:
+            return "[error] 'query' is required, e.g. 'python developer'"
+        location = (args.get("location") or "").strip()
+        try:
+            limit = max(1, min(int(args.get("limit", 8)), 15))
+        except (TypeError, ValueError):
+            limit = 8
+
+        # 1) fetch (blocking I/O off the event loop)
+        loop = asyncio.get_event_loop()
+        try:
+            jobs = await loop.run_in_executor(
+                None, lambda: search_jobs(query, location, limit))
+        except Exception as e:
+            return f"[error] job fetch failed: {e}"
+        if not jobs:
+            where = f" in {location}" if location else ""
+            return (f"No jobs found for '{query}'{where} right now. These "
+                    f"boards lean toward remote roles — try a broader title "
+                    f"(e.g. just 'python') or drop the location.")
+
+        # 2) rank with the local model (best-effort; fall back to fetch order)
+        compact = [{
+            "i": idx, "title": j["title"], "company": j["company"],
+            "location": j["location"], "type": j.get("type", ""),
+            "tags": ", ".join(str(t) for t in (j.get("tags") or [])[:8]),
+            "desc": (j.get("description") or "")[:240],
+        } for idx, j in enumerate(jobs)]
+
+        order = list(range(len(jobs)))
+        try:
+            sys_msg = (
+                "You rank job postings by how well they match the user's "
+                "query and location. Return ONLY JSON: {\"order\":[indices]} "
+                "— the input 'i' values, best match first, worst dropped. "
+                "Favour title/role fit and the requested location (remote "
+                "counts as location-flexible). Never invent indices.")
+            user_msg = (f"Query: {query}\nLocation: {location or 'any'}\n"
+                        f"Jobs:\n{json.dumps(compact, ensure_ascii=False)}")
+            payload = {"model": MODEL, "stream": False, "format": "json",
+                       "messages": [{"role": "system", "content": sys_msg},
+                                    {"role": "user", "content": user_msg}],
+                       "options": {"num_ctx": 8192, "temperature": 0.2}}
+            r = await loop.run_in_executor(
+                None, lambda: _rq.post(OLLAMA_URL, json=payload, timeout=90))
+            if r.status_code == 200:
+                content = (r.json().get("message", {}) or {}).get("content", "")
+                # gemma sometimes wraps JSON in a ```json fence despite
+                # format:json — pull the first {...} object out before parsing.
+                m = re.search(r"\{.*\}", content, re.DOTALL)
+                parsed = json.loads(m.group(0) if m else content).get("order", [])
+                clean = [i for i in parsed
+                         if isinstance(i, int) and 0 <= i < len(jobs)]
+                if clean:
+                    # keep the model's order, then append any jobs it dropped
+                    # (don't silently lose decent matches it just didn't list)
+                    tail = [i for i in range(len(jobs)) if i not in clean]
+                    order = clean + tail
+        except Exception as e:
+            logger.warning("job_search ranking failed, using fetch order: %s", e)
+
+        # 3) format a clean, apply-linked shortlist
+        ranked = [jobs[i] for i in order][:limit]
+        where = f" in {location}" if location else ""
+        lines = [f"💼 Top {len(ranked)} matches for *{query}*{where}:\n"]
+        for n, j in enumerate(ranked, 1):
+            bits = [b for b in (j.get("location"), j.get("type")) if b]
+            meta = " · ".join(bits)
+            lines.append(
+                f"{n}. *{j['title']}* — {j['company'] or 'Unknown'}"
+                + (f"\n   {meta}" if meta else "")
+                + f"\n   🔗 {j['url']}  _({j['source']})_")
+        lines.append("\nLinks go straight to the listing — apply there.")
+        return "\n".join(lines)
+
     def create_agent_skill_fn(args, *, ctx):
         """Author a new Anthropic-style Agent Skill (a SKILL.md procedure
         packet) and register it live, so it's usable immediately."""
@@ -1734,6 +1848,22 @@ def _builtin_skills() -> list[Skill]:
               }, "required": ["name", "instructions"]},
               create_agent_skill_fn, category="agent-skill", always_on=True,
               tags=["skill", "agent-skill", "procedure", "create"]),
+        Skill("job_search",
+              "Find job openings matching a role/skill — e.g. 'find me Python "
+              "developer jobs in Mumbai'. Searches several free job boards "
+              "(Remotive, RemoteOK, Jobicy, Arbeitnow), ranks the matches "
+              "with the local model, and returns a shortlist with direct "
+              "apply links. The boards lean toward REMOTE/tech roles, so a "
+              "location is a soft preference (remote counts), not a hard "
+              "on-site filter. Use whenever Owner asks to find/search jobs or "
+              "openings.",
+              {"properties": {
+                  "query": {"type": "string", "description": "role, title, or skill, e.g. 'python developer' or 'react'"},
+                  "location": {"type": "string", "description": "optional city/region preference, e.g. 'Mumbai' or 'India'"},
+                  "limit": {"type": "integer", "default": 8, "description": "how many jobs to return (max 15)"},
+              }, "required": ["query"]},
+              job_search_fn, category="jobs", always_on=True,
+              tags=["jobs", "job-search", "career", "hiring"]),
     ])
     return skills
 
@@ -1784,6 +1914,7 @@ class Gateway:
         self.mutation_log = MutationLog(config.data_dir / "mutations.jsonl")
         self.memory = memory
         self.memory_store = memory_store
+        self.bootstrap_store = bootstrap_store
         self.write_gates: dict[int, Any] = write_gates if write_gates is not None else {}
         self._recall_fn = recall_fn
         if self._recall_fn is None and memory_store is not None:
@@ -1818,6 +1949,35 @@ class Gateway:
             load_agent_skills(self.registry)
         except Exception:
             logger.exception("gateway: agent_skills load failed")
+        # tool-surface trim: gemma is a weak tool-caller; 65 always-on tools
+        # bury the right one. Demote niche tools to on-demand (still callable
+        # via search_tools) so the always-on set stays focused. Reversible:
+        # ZARA_DEMOTE_TOOLS="" keeps all always-on; or override the list.
+        try:
+            import os as _tt_os
+            _default_demote = (
+                "create_skill,eval_skill,list_evolved_skills,mutation_history,"
+                "reload_skill,remove_skill,rollback_skill,describe_skill,"
+                "create_agent_skill,session_stats,zara_healthcheck,"
+                "code_complexity,find_dead_code,repo_map,"
+                "notion_read,notion_save,notion_search,check_email,draft_email,"
+                "github_commit_push,github_create_repo,github_publish_dir,"
+                "job_search,team_board,team_post,portfolio_analytics,analyze_video,"
+                "ask_documents,index_document,list_documents,reach_trending,"
+                "list_scheduled_tasks,cancel_scheduled_task,snooze_reminder,"
+                "set_sparring_mode,set_stt_language,set_proactive,back_up_memory"
+            )
+            _dm = _tt_os.environ.get("ZARA_DEMOTE_TOOLS", _default_demote)
+            _n = 0
+            for _nm in (x.strip() for x in _dm.split(",") if x.strip()):
+                _sk = self.registry.get(_nm)
+                if _sk is not None and getattr(_sk, "always_on", False):
+                    _sk.always_on = False
+                    _n += 1
+            if _n:
+                logger.info(f"tool-trim: demoted {_n} tools to on-demand")
+        except Exception:
+            logger.exception("tool-trim failed")
         logger.info(f"gateway initialized: {len(self.registry)} skills, model={config.model}")
 
     # ---- factories ----
@@ -2196,6 +2356,22 @@ class Gateway:
                         result, text, ctx, chat_id)
         except Exception as e:
             logger.exception(f"delegation guard failed for {chat_id}: {e}")
+
+        # ---- memory-enforcement guard ----
+        # gemma (weak tool-caller) often ACKNOWLEDGES "remember/forget X"
+        # in chat without calling save_fact/update_memory_file, so the fact
+        # is lost. If the user gave a clear memory instruction and no memory
+        # tool fired, force the write (mirrors the delegation guard above).
+        if self.bootstrap_store is not None:
+            try:
+                from memory_layer import memory_enforce as _me
+                _intent = _me.detect_memory_intent(text)
+                if _intent and not _me.already_handled(result.tool_calls):
+                    logger.info(
+                        f"memory-enforce chat={chat_id} "
+                        + _me.apply(_intent, self.bootstrap_store))
+            except Exception as e:
+                logger.exception(f"memory-enforce failed for {chat_id}: {e}")
 
         if self.memory_store is not None:
             try:

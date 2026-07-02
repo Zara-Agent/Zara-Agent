@@ -89,12 +89,14 @@ async def _build_gateway():
     try:
         from memory_layer.store import Store
         memory_store = Store()
-        try:
-            from memory_layer.semantic import SemanticIndex
-            memory_store.semantic = SemanticIndex(memory_store.base_dir, ollama_url=OLLAMA_URL)
-            memory_store.on_append = memory_store.semantic.embed_turn_bg
-        except Exception as e:  # noqa: BLE001
-            logger.warning("semantic index unavailable: %s", e)
+        import os as _sem_os
+        if _sem_os.environ.get("ZARA_SEMANTIC_MEMORY", "0") == "1":
+            try:
+                from memory_layer.semantic import SemanticIndex
+                memory_store.semantic = SemanticIndex(memory_store.base_dir, ollama_url=OLLAMA_URL)
+                memory_store.on_append = memory_store.semantic.embed_turn_bg
+            except Exception as e:  # noqa: BLE001
+                logger.warning("semantic index unavailable: %s", e)
     except Exception as e:  # noqa: BLE001
         logger.warning("memory store unavailable: %s", e)
     try:
@@ -2172,6 +2174,8 @@ def _make_client(pet: str, canonical):
                     import agents.subagent_base as sab
                     res = await sab.SubAgentRunner.run(
                         canonical, task, {"gateway": _gw}, None)
+                    sab.save_result_to_memory(
+                        getattr(_gw, "memory_store", None), canonical, task, res)
                     await _send(message.channel, res.output or "(no output)",
                                 files=getattr(res, "files", None))
             except Exception as e:  # noqa: BLE001
