@@ -1458,6 +1458,7 @@ def _builtin_skills() -> list[Skill]:
     # never breaks gateway construction.
     from tools.n8n_tools import n8n_list_workflows_fn, n8n_run_workflow_fn
     from tools.price_tools import track_price_fn, untrack_price_fn, price_watches_fn
+    from tools.resume_tools import build_resume_fn, update_resume_fn
     from tools.notion_tools import (
         notion_search_fn, notion_read_fn, notion_create_fn, notion_append_fn, notion_save_fn,
     )
@@ -1517,6 +1518,12 @@ def _builtin_skills() -> list[Skill]:
         Skill("github_create_issue", "Create an issue on a GitHub repo.",
               {"properties": {"repo": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"}}, "required": ["repo", "title"]},
               github_create_issue_fn, category="git", always_on=False, tags=["git", "github", "issue"]),
+        Skill("build_resume", "Regenerate Owner's resume PDF from his stored resume data and send it to the chat. Use when he asks for his resume / to rebuild or re-send it.",
+              {"properties": {}, "required": []},
+              build_resume_fn, category="career", always_on=True, tags=["resume", "cv", "job", "pdf"]),
+        Skill("update_resume", "Update one field of Owner's resume then rebuild+send it. field = phone/email/location/summary/linkedin/github/name (value replaces it), or field='open_source' (value is appended as a new Open Source bullet, e.g. a merged PR). Use when he says things like 'add my phone 98...', 'add this LangChain PR <link>', 'update my summary to ...'.",
+              {"properties": {"field": {"type": "string"}, "value": {"type": "string"}}, "required": ["field", "value"]},
+              update_resume_fn, category="career", always_on=True, tags=["resume", "cv", "update", "edit"]),
         Skill("track_price", "Start tracking a product's price from its URL (Amazon/Flipkart/any shop page). Use when Owner sends a product link and wants to watch/track its price, e.g. 'track this watch'. Re-checked every 6h; he gets an alert on price drops.",
               {"properties": {"url": {"type": "string"}, "name": {"type": "string", "description": "optional friendly name"}}, "required": ["url"]},
               track_price_fn, category="shopping", always_on=True, tags=["price", "track", "watch", "shopping", "deal", "amazon", "flipkart"]),
