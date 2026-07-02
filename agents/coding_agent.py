@@ -41,6 +41,8 @@ _CODING_TOOLS = (
     # not the sandbox; these can do network git the sandbox forbids).
     "github_publish_dir", "github_commit_push", "github_create_repo",
     "team_post",        # log progress to the shared team board
+    # Web research — same pipeline Zara uses (utils.web_utils.web_fetch)
+    "web_fetch",
 )
 
 _CODING_SYSTEM_PROMPT = """You are Rhea, Owner's coding specialist — a \
@@ -202,7 +204,7 @@ class CodingAgent(BaseSubAgent):
 
         loop = AgentLoop(
             reg, llm,
-            model=CODING_MODEL,
+            model=self.model,
             temperature=0.2,          # low — deterministic code
             num_ctx=16384,
             max_tool_rounds=14,       # coding needs more rounds than chat
@@ -213,7 +215,7 @@ class CodingAgent(BaseSubAgent):
         session = Session(chat_id or 0)
         ctx = CallContext(gateway=gateway, session=session, chat_id=chat_id)
 
-        logger.info(f"coding_agent ({CODING_MODEL}) starting task: {task[:80]!r}")
+        logger.info(f"coding_agent ({self.model}) starting task: {task[:80]!r}")
         try:
             result = await loop.run_turn(session, task, ctx=ctx)
         except Exception as e:
