@@ -248,6 +248,25 @@ def _make_router() -> web.RouteTableDef:
 
         return web.json_response({"status": "ok", "summary_length": len(final)})
 
+    @router.post("/feed/ingest")
+    async def feed_ingest(request: web.Request):
+        """Generic n8n feed sink: {kind, items:[{id,title,url,source}]}.
+        Serves the news/deals briefing sections (core/feed_digest.py)."""
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+        try:
+            from core.feed_digest import ingest
+            res = ingest(data.get("kind", "misc"), data.get("items", []))
+            logger.info(f"feed/ingest: {res}")
+            return web.json_response(res)
+        except Exception as e:
+            logger.exception("feed/ingest failed")
+            return web.json_response({"error": str(e)}, status=500)
+
     @router.post("/price/check")
     async def price_check(request: web.Request):
         """n8n Price Watch fires this every 6h (or Zara on demand):

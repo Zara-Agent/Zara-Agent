@@ -80,6 +80,15 @@ def _score(job: dict, prof: dict) -> float:
             score += 1
     if "remote" in tokens:
         score += 1
+    # seniority fit: Owner is a fresher — senior/staff roles are noise,
+    # junior/entry roles are gold
+    title_words = _words(job.get("title", ""))
+    if title_words & {"senior", "staff", "principal", "lead", "architect",
+                      "manager", "head", "director"}:
+        score -= 4
+    if title_words & {"junior", "intern", "entry", "graduate", "fresher",
+                      "trainee", "associate"}:
+        score += 3
     return score
 
 

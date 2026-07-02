@@ -118,6 +118,16 @@ def _overnight_agent_results() -> list[str]:
         return []
 
 
+def _feed_section(kind: str, limit: int = 3) -> list[str]:
+    """Fresh feed items of a kind (news/deal) from core/feed_digest."""
+    try:
+        from core.feed_digest import digest
+        return digest(kind, limit)
+    except Exception as e:
+        logger.debug(f"morning: feed {kind} failed: {e}")
+        return []
+
+
 def _email_digest() -> list[str]:
     """Important new mail since the last briefing (core/email_digest)."""
     try:
@@ -147,7 +157,9 @@ def _job_shortlist() -> list[str]:
 
 def _compose_raw(reflection: str, weather: str, reminders: list[str],
                  results: list[str], jobs: list[str] | None = None,
-                 mails: list[str] | None = None) -> str:
+                 mails: list[str] | None = None,
+                 news: list[str] | None = None,
+                 deals: list[str] | None = None) -> str:
     parts = []
     if reflection:
         parts.append(reflection.strip())
@@ -163,6 +175,10 @@ def _compose_raw(reflection: str, weather: str, reminders: list[str],
         parts.append("Top job matches (new):\n" + "\n".join(f"- {j}" for j in jobs))
     if mails:
         parts.append("Inbox since yesterday:\n" + "\n".join(f"- {m}" for m in mails))
+    if news:
+        parts.append("Headlines worth a look:\n" + "\n".join(f"- {n}" for n in news))
+    if deals:
+        parts.append("Deals spotted:\n" + "\n".join(f"- {d}" for d in deals))
     return "\n\n".join(parts)
 
 
@@ -242,14 +258,17 @@ async def maybe_send(memory) -> str:
             pass
 
         loop = asyncio.get_event_loop()
-        weather, reminders, results, jobs, mails = await asyncio.gather(
+        weather, reminders, results, jobs, mails, news, deals = await asyncio.gather(
             loop.run_in_executor(None, _weather_line),
             loop.run_in_executor(None, _todays_reminders, chat_id),
             loop.run_in_executor(None, _overnight_agent_results),
             loop.run_in_executor(None, _job_shortlist),
             loop.run_in_executor(None, _email_digest),
+            loop.run_in_executor(None, _feed_section, "news"),
+            loop.run_in_executor(None, _feed_section, "deal"),
         )
-        raw = _compose_raw(reflection, weather, reminders, results, jobs, mails)
+        raw = _compose_raw(reflection, weather, reminders, results, jobs,
+                           mails, news, deals)
         text = await loop.run_in_executor(None, _rephrase_blocking, raw)
         await client.send_message(chat_id, f"🌅 {text}")
         try:
