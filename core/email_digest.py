@@ -64,13 +64,15 @@ def _classify(sender: str, subject: str, snippet: str) -> tuple[str, int, bool]:
 
 def _push(title: str, body: str) -> None:
     try:
+        from core.config import WEBHOOK_SECRET
         payload = json.dumps({"title": title, "body": body[:200],
                               "url": "/"}).encode("utf-8")
         req = Request("http://localhost:8090/api/push/send", data=payload,
-                      headers={"Content-Type": "application/json"})
+                      headers={"Content-Type": "application/json",
+                               "X-Secret": WEBHOOK_SECRET})
         urlopen(req, timeout=8)
     except Exception as e:
-        logger.debug(f"email_digest: push failed: {e}")
+        logger.warning(f"email_digest: push failed: {e}")
 
 
 def ingest(mails: list[dict]) -> dict:

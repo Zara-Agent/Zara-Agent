@@ -121,13 +121,15 @@ def _title(html: str) -> str:
 
 def _push(title: str, body: str) -> None:
     try:
+        from core.config import WEBHOOK_SECRET
         payload = json.dumps({"title": title, "body": body[:200],
                               "url": "/"}).encode("utf-8")
         urlopen(Request("http://localhost:8090/api/push/send", data=payload,
-                        headers={"Content-Type": "application/json"}),
+                        headers={"Content-Type": "application/json",
+                                 "X-Secret": WEBHOOK_SECRET}),
                 timeout=8)
     except Exception as e:
-        logger.debug(f"price_watch: push failed: {e}")
+        logger.warning(f"price_watch: push failed: {e}")
 
 
 # ── public API ──────────────────────────────────────────────────────────

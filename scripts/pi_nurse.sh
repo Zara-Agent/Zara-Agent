@@ -8,6 +8,8 @@
 
 SERVICES="zara-server zara-tts zara-mcp zara-telegram zara-discord n8n"
 PUSH_URL="http://localhost:8090/api/push/send"
+# push endpoint requires X-Secret (same WEBHOOK_SECRET the webhooks use)
+WEBHOOK_SECRET=$(grep -m1 '^WEBHOOK_SECRET=' /opt/zara/.agent_env | cut -d= -f2-)
 SD_LIMIT=93   # % used on / that triggers an alert
 SSD_LIMIT=90  # % used on /mnt
 
@@ -34,6 +36,18 @@ sd_pct=$(df --output=pcent / | tail -1 | tr -dc '0-9')
 ssd_pct=$(df --output=pcent /mnt | tail -1 | tr -dc '0-9')
 [ "${sd_pct:-0}" -ge "$SD_LIMIT" ] && issues+=("SD card at ${sd_pct}% — needs cleanup")
 [ "${ssd_pct:-0}" -ge "$SSD_LIMIT" ] && issues+=("SSD at ${ssd_pct}%")
+
+# ollama: Zara's brain. n8n can't reach loopback, so this check lives here.
+# One alert per outage, cleared on recovery.
+oll=$(curl -s -m 8 http://localhost:11434/api/version 2>/dev/null)
+if echo "$oll" | grep -q version; then
+    rm -f /tmp/pi_nurse_ollama_alerted
+else
+    if [ ! -f /tmp/pi_nurse_ollama_alerted ]; then
+        issues+=("ollama not responding — Zara cannot think")
+        touch /tmp/pi_nurse_ollama_alerted
+    fi
+fi
 
 # external reachability: hits Cloudflare's edge and comes back through the
 # tunnel — proves Zara is reachable from the internet, not just the LAN.
@@ -65,6 +79,7 @@ n_issues=$((${#issues[@]} + ${#fixed[@]}))
 if [ "$n_issues" -gt 0 ]; then
     body=$(printf '%s; ' "${fixed[@]}" "${issues[@]}")
     curl -s -m 10 -X POST -H 'Content-Type: application/json' \
+        -H "X-Secret: $WEBHOOK_SECRET" \
         -d "{\"title\":\"🩺 Pi nurse\",\"body\":$(printf '%s' "$body" | head -c 300 | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'),\"url\":\"/\"}" \
         "$PUSH_URL" >/dev/null 2>&1
 fi
