@@ -159,7 +159,8 @@ def _compose_raw(reflection: str, weather: str, reminders: list[str],
                  results: list[str], jobs: list[str] | None = None,
                  mails: list[str] | None = None,
                  news: list[str] | None = None,
-                 deals: list[str] | None = None) -> str:
+                 deals: list[str] | None = None,
+                 papers: list[str] | None = None) -> str:
     parts = []
     if reflection:
         parts.append(reflection.strip())
@@ -179,6 +180,8 @@ def _compose_raw(reflection: str, weather: str, reminders: list[str],
         parts.append("Headlines worth a look:\n" + "\n".join(f"- {n}" for n in news))
     if deals:
         parts.append("Deals spotted:\n" + "\n".join(f"- {d}" for d in deals))
+    if papers:
+        parts.append("AI papers today:\n" + "\n".join(f"- {p}" for p in papers))
     return "\n\n".join(parts)
 
 
@@ -267,8 +270,9 @@ async def maybe_send(memory) -> str:
             loop.run_in_executor(None, _feed_section, "news"),
             loop.run_in_executor(None, _feed_section, "deal"),
         )
+        papers = await loop.run_in_executor(None, _feed_section, "paper", 2)
         raw = _compose_raw(reflection, weather, reminders, results, jobs,
-                           mails, news, deals)
+                           mails, news, deals, papers)
         text = await loop.run_in_executor(None, _rephrase_blocking, raw)
         await client.send_message(chat_id, f"🌅 {text}")
         try:
