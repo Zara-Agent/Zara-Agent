@@ -118,6 +118,16 @@ def _overnight_agent_results() -> list[str]:
         return []
 
 
+def _email_digest() -> list[str]:
+    """Important new mail since the last briefing (core/email_digest)."""
+    try:
+        from core.email_digest import digest
+        return digest(5)
+    except Exception as e:
+        logger.debug(f"morning: email digest failed: {e}")
+        return []
+
+
 def _job_shortlist() -> list[str]:
     """Top new job matches from the discovery pipeline (core/job_pipeline)."""
     try:
@@ -136,7 +146,8 @@ def _job_shortlist() -> list[str]:
 # ---------------------------------------------------------------------------
 
 def _compose_raw(reflection: str, weather: str, reminders: list[str],
-                 results: list[str], jobs: list[str] | None = None) -> str:
+                 results: list[str], jobs: list[str] | None = None,
+                 mails: list[str] | None = None) -> str:
     parts = []
     if reflection:
         parts.append(reflection.strip())
@@ -150,6 +161,8 @@ def _compose_raw(reflection: str, weather: str, reminders: list[str],
         parts.append("Finished overnight:\n" + "\n".join(f"- {r}" for r in results))
     if jobs:
         parts.append("Top job matches (new):\n" + "\n".join(f"- {j}" for j in jobs))
+    if mails:
+        parts.append("Inbox since yesterday:\n" + "\n".join(f"- {m}" for m in mails))
     return "\n\n".join(parts)
 
 
@@ -229,13 +242,14 @@ async def maybe_send(memory) -> str:
             pass
 
         loop = asyncio.get_event_loop()
-        weather, reminders, results, jobs = await asyncio.gather(
+        weather, reminders, results, jobs, mails = await asyncio.gather(
             loop.run_in_executor(None, _weather_line),
             loop.run_in_executor(None, _todays_reminders, chat_id),
             loop.run_in_executor(None, _overnight_agent_results),
             loop.run_in_executor(None, _job_shortlist),
+            loop.run_in_executor(None, _email_digest),
         )
-        raw = _compose_raw(reflection, weather, reminders, results, jobs)
+        raw = _compose_raw(reflection, weather, reminders, results, jobs, mails)
         text = await loop.run_in_executor(None, _rephrase_blocking, raw)
         await client.send_message(chat_id, f"🌅 {text}")
         try:

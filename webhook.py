@@ -248,6 +248,26 @@ def _make_router() -> web.RouteTableDef:
 
         return web.json_response({"status": "ok", "summary_length": len(final)})
 
+    @router.post("/email/ingest")
+    async def email_ingest(request: web.Request):
+        """n8n Email Triage posts new-mail metadata here. Dedupe +
+        classify into email_digest.db; urgent categories push instantly."""
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+        try:
+            from core.email_digest import ingest
+            mails = data if isinstance(data, list) else data.get("mails", [])
+            res = ingest(mails)
+            logger.info(f"email/ingest: {res}")
+            return web.json_response(res)
+        except Exception as e:
+            logger.exception("email/ingest failed")
+            return web.json_response({"error": str(e)}, status=500)
+
     @router.post("/jobs/ingest")
     async def jobs_ingest(request: web.Request):
         """n8n Job Scan posts normalized listings here. Dedupe + score
