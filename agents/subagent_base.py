@@ -281,8 +281,12 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
 # returns an empty / errored result. Sourced from the verified-good models in
 # core/config.py (kimi / glm-4.6 / minimax all tolerate the tool-call tags).
 _FALLBACK_MODELS: Dict[str, List[str]] = {
-    "coder": ["glm-4.6:cloud", "minimax-m2:cloud"],
-    "reasoner": ["minimax-m2:cloud"],
+    # glm-4.6 / minimax-m2 were RETIRED by ollama.com on 2026-06-16 (HTTP
+    # 410) — ladders refreshed to models verified live on 2026-07-03.
+    "coder": ["qwen3-coder:480b-cloud", "glm-5.2:cloud"],
+    "reasoner": ["deepseek-v3.2:cloud", "glm-5.2:cloud"],
+    "ml_intern": ["deepseek-v3.2:cloud"],
+    "recruiter": ["glm-5.2:cloud"],
 }
 
 
