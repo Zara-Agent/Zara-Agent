@@ -283,10 +283,10 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
 _FALLBACK_MODELS: Dict[str, List[str]] = {
     # glm-4.6 / minimax-m2 were RETIRED by ollama.com on 2026-06-16 (HTTP
     # 410) — ladders refreshed to models verified live on 2026-07-03.
-    "coder": ["qwen3-coder:480b-cloud", "glm-5.2:cloud"],
-    "reasoner": ["deepseek-v3.2:cloud", "glm-5.2:cloud"],
-    "ml_intern": ["deepseek-v3.2:cloud"],
-    "recruiter": ["glm-5.2:cloud"],
+    "coder": ["qwen3-coder:480b-cloud", "kimi-k2.5:cloud"],
+    "reasoner": ["kimi-k2.6:cloud", "kimi-k2.5:cloud"],
+    "ml_intern": ["kimi-k2.6:cloud", "kimi-k2.5:cloud"],
+    "recruiter": ["kimi-k2.6:cloud"],
 }
 
 
