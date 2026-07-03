@@ -2220,7 +2220,8 @@ class Gateway:
             f"delegation guard: gemma claimed a hand-off "
             f"({'inferred' if inferred else 'named'} '{agent}') without "
             f"calling run_agent — firing it now for chat {chat_id}")
-        await skill.call({"agent_name": agent, "task": user_text}, ctx=ctx)
+        task = self._compose_delegation_task(user_text, chat_id)
+        await skill.call({"agent_name": agent, "task": task}, ctx=ctx)
         return True
 
     async def _enforce_work_delegation(self, result, user_text, ctx, chat_id):
@@ -2265,7 +2266,8 @@ class Gateway:
         logger.info(
             f"work-delegation guard: gemma used a builder tool itself "
             f"instead of delegating — routing to '{agent}' for chat {chat_id}")
-        await skill.call({"agent_name": agent, "task": user_text}, ctx=ctx)
+        task = self._compose_delegation_task(user_text, chat_id)
+        await skill.call({"agent_name": agent, "task": task}, ctx=ctx)
         # Replace gemma's "I did it"/inline answer with an honest hand-off
         # so Owner doesn't see a false completion claim — the agent's real
         # result then lands as the follow-up.
@@ -2276,6 +2278,34 @@ class Gateway:
                 f"Their result lands here in a moment ⏳")
         except Exception:
             pass
+
+    def _compose_delegation_task(self, user_text: str, chat_id) -> str:
+        """A sub-agent sees ONLY its task string. A bare forwarded chat
+        message ('nah let her reanalyze it') is meaningless without the
+        conversation, so prepend the recent turns — the specialist then
+        knows what 'it'/'her'/'this' refer to. (The guards used to fire
+        with raw user_text — the 2026-07-03 'teamwork didn't work' bug.)"""
+        rows = []
+        try:
+            if self.memory is not None and chat_id:
+                rows = self.memory.get(int(chat_id), 8) or []
+        except Exception:
+            rows = []
+        ctx_lines = []
+        for r in rows:
+            content = (r.get("content") or "").strip().replace("\n", " ")
+            if content:
+                ctx_lines.append(f"{r.get('role', '?')}: {content[:300]}")
+        if not ctx_lines:
+            return user_text
+        return (
+            "Owner's request (from a live chat — resolve any 'it/this/her' "
+            f"references using the context below): {user_text}\n\n"
+            "Recent conversation for context:\n"
+            + "\n".join(ctx_lines)
+            + "\n\nDo the task the request asks for, end to end, and report "
+              "what you actually did/found."
+        )
 
     # ---- session management ----
 
