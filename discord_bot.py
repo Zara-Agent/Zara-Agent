@@ -1405,48 +1405,13 @@ async def _gh_poll():
 
 # ── Morning briefing ─────────────────────────────────────────────────────────
 def _briefing_weather() -> str:
-    import requests, json
-    lat = float(os.environ.get("WEATHER_LAT", "12.97"))
-    lon = float(os.environ.get("WEATHER_LON", "77.59"))
+    """One-line current weather. Single source of truth: core/briefing."""
     try:
-        p = Path(DATA_DIR) / "last_known_location.json"
-        if p.exists():
-            d = json.loads(p.read_text())
-            if d.get("lat") and d.get("lon"):
-                lat, lon = float(d["lat"]), float(d["lon"])
-    except Exception:
-        pass
-    # Reverse-geocode the GPS to a place name (free, no key) so the briefing
-    # knows WHERE you are, not just the temperature.
-    place = ""
-    try:
-        rg = requests.get(
-            "https://api.bigdatacloud.net/data/reverse-geocode-client",
-            params={"latitude": lat, "longitude": lon, "localityLanguage": "en"},
-            timeout=10)
-        j = rg.json()
-        place = (j.get("city") or j.get("locality")
-                 or j.get("principalSubdivision") or "").strip()
-    except Exception:
-        pass
-    try:
-        r = requests.get("https://api.open-meteo.com/v1/forecast", params={
-            "latitude": lat, "longitude": lon, "current": "temperature_2m",
-            "daily": "temperature_2m_max,temperature_2m_min", "timezone": "auto"},
-            timeout=15)
-        d = r.json()
-        t = (d.get("current") or {}).get("temperature_2m")
-        daily = d.get("daily") or {}
-        hi = (daily.get("temperature_2m_max") or [None])[0]
-        lo = (daily.get("temperature_2m_min") or [None])[0]
-        if t is not None:
-            s = (f"{place} · " if place else "") + f"{t}°C now"
-            if hi is not None and lo is not None:
-                s += f" · today {lo}–{hi}°C"
-            return s
+        from core.briefing import weather_line
+        return weather_line()
     except Exception as e:  # noqa: BLE001
         logger.warning("briefing weather failed: %s", e)
-    return ""
+        return ""
 
 
 def _briefing_reminders_today() -> str:
@@ -1568,6 +1533,13 @@ async def _morning_briefing():
     gh = await loop.run_in_executor(None, _briefing_github)
     if gh:
         parts.append(f"\n🐙 **GitHub:** {gh}")
+    try:
+        from core.briefing import shared_sections
+        for _title, _lines in await loop.run_in_executor(None, shared_sections):
+            parts.append(f"\n**{_title}:**\n"
+                         + "\n".join(f"\u2022 {l}" for l in _lines))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("briefing shared sections failed: %s", e)
     try:
         import agents.subagent_base as sab
         res = await sab.SubAgentRunner.run(

@@ -47,35 +47,10 @@ def _briefing_time() -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 
 def _weather_line() -> str:
-    """One-line current weather via open-meteo. Empty string on failure."""
+    """One-line current weather. Single source of truth: core/briefing."""
     try:
-        from core.config import DATA_DIR
-        lat = lon = None
-        loc_file = Path(DATA_DIR) / "last_known_location.json"
-        if loc_file.exists():
-            loc = json.loads(loc_file.read_text())
-            lat, lon = loc.get("lat"), loc.get("lon")
-        if not (lat and lon):
-            lat = os.environ.get("WEATHER_LAT", "12.97")
-            lon = os.environ.get("WEATHER_LON", "77.59")
-        url = (
-            "https://api.open-meteo.com/v1/forecast"
-            f"?latitude={lat}&longitude={lon}"
-            "&current_weather=true"
-            "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-            "&timezone=Asia%2FKolkata&forecast_days=1"
-        )
-        with urlopen(Request(url), timeout=8) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-        cw = raw.get("current_weather", {})
-        daily = raw.get("daily", {})
-        hi = (daily.get("temperature_2m_max") or ["?"])[0]
-        lo = (daily.get("temperature_2m_min") or ["?"])[0]
-        rain = (daily.get("precipitation_probability_max") or [None])[0]
-        line = f"Weather now {cw.get('temperature', '?')}°C, today {lo}–{hi}°C"
-        if rain is not None:
-            line += f", rain chance {rain}%"
-        return line
+        from core.briefing import weather_line
+        return weather_line()
     except Exception as e:
         logger.debug(f"morning: weather fetch failed: {e}")
         return ""
@@ -118,49 +93,13 @@ def _overnight_agent_results() -> list[str]:
         return []
 
 
-def _feed_section(kind: str, limit: int = 3) -> list[str]:
-    """Fresh feed items of a kind (news/deal) from core/feed_digest."""
-    try:
-        from core.feed_digest import digest
-        return digest(kind, limit)
-    except Exception as e:
-        logger.debug(f"morning: feed {kind} failed: {e}")
-        return []
-
-
-def _email_digest() -> list[str]:
-    """Important new mail since the last briefing (core/email_digest)."""
-    try:
-        from core.email_digest import digest
-        return digest(5)
-    except Exception as e:
-        logger.debug(f"morning: email digest failed: {e}")
-        return []
-
-
-def _job_shortlist() -> list[str]:
-    """Top new job matches from the discovery pipeline (core/job_pipeline)."""
-    try:
-        from core.job_pipeline import shortlist
-        return [
-            f"{j['title']} @ {j['company']} ({j['location']}, fit {j['score']:.0f}) — {j['url']}"
-            for j in shortlist(3)
-        ]
-    except Exception as e:
-        logger.debug(f"morning: job shortlist failed: {e}")
-        return []
-
-
 # ---------------------------------------------------------------------------
 # compose + send
 # ---------------------------------------------------------------------------
 
 def _compose_raw(reflection: str, weather: str, reminders: list[str],
-                 results: list[str], jobs: list[str] | None = None,
-                 mails: list[str] | None = None,
-                 news: list[str] | None = None,
-                 deals: list[str] | None = None,
-                 papers: list[str] | None = None) -> str:
+                 results: list[str],
+                 shared: list[tuple[str, list[str]]] | None = None) -> str:
     parts = []
     if reflection:
         parts.append(reflection.strip())
@@ -172,46 +111,18 @@ def _compose_raw(reflection: str, weather: str, reminders: list[str],
         parts.append("No reminders scheduled today.")
     if results:
         parts.append("Finished overnight:\n" + "\n".join(f"- {r}" for r in results))
-    if jobs:
-        parts.append("Top job matches (new):\n" + "\n".join(f"- {j}" for j in jobs))
-    if mails:
-        parts.append("Inbox since yesterday:\n" + "\n".join(f"- {m}" for m in mails))
-    if news:
-        parts.append("Headlines worth a look:\n" + "\n".join(f"- {n}" for n in news))
-    if deals:
-        parts.append("Deals spotted:\n" + "\n".join(f"- {d}" for d in deals))
-    if papers:
-        parts.append("AI papers today:\n" + "\n".join(f"- {p}" for p in papers))
-    try:
-        from core.feed_digest import digest as _fd
-        repos = _fd("repo", 3)
-    except Exception:
-        repos = []
-    if repos:
-        parts.append("Trending repos in your stack:\n" + "\n".join(f"- {r}" for r in repos))
-    try:
-        from core.feed_digest import digest as _fd
-        releases = _fd("release", 3)
-    except Exception:
-        releases = []
-    if releases:
-        parts.append("Tool updates (your stack shipped):\n" + "\n".join(f"- {r}" for r in releases))
-    try:
-        from core.feed_digest import digest as _fd
-        devin = _fd("community", 2)
-    except Exception:
-        devin = []
-    if devin:
-        parts.append("r/developersIndia:\n" + "\n".join(f"- {r}" for r in devin))
-    try:
-        from core.feed_digest import digest as _fd
-        selfwork = _fd("selfimprove", 2)
-    except Exception:
-        selfwork = []
-    if selfwork:
-        parts.append("Overnight self-work (I improved my own code):\n"
-                     + "\n".join(f"- {s}" for s in selfwork))
+    for title, lines in (shared or []):
+        parts.append(f"{title}:\n" + "\n".join(f"- {l}" for l in lines))
     return "\n\n".join(parts)
+
+
+def _shared_sections_safe() -> list[tuple[str, list[str]]]:
+    try:
+        from core.briefing import shared_sections
+        return shared_sections()
+    except Exception as e:
+        logger.debug(f"morning: shared sections failed: {e}")
+        return []
 
 
 def _rephrase_blocking(raw: str) -> str:
@@ -290,18 +201,13 @@ async def maybe_send(memory) -> str:
             pass
 
         loop = asyncio.get_event_loop()
-        weather, reminders, results, jobs, mails, news, deals = await asyncio.gather(
+        weather, reminders, results, shared = await asyncio.gather(
             loop.run_in_executor(None, _weather_line),
             loop.run_in_executor(None, _todays_reminders, chat_id),
             loop.run_in_executor(None, _overnight_agent_results),
-            loop.run_in_executor(None, _job_shortlist),
-            loop.run_in_executor(None, _email_digest),
-            loop.run_in_executor(None, _feed_section, "news"),
-            loop.run_in_executor(None, _feed_section, "deal"),
+            loop.run_in_executor(None, _shared_sections_safe),
         )
-        papers = await loop.run_in_executor(None, _feed_section, "paper", 2)
-        raw = _compose_raw(reflection, weather, reminders, results, jobs,
-                           mails, news, deals, papers)
+        raw = _compose_raw(reflection, weather, reminders, results, shared)
         text = await loop.run_in_executor(None, _rephrase_blocking, raw)
         await client.send_message(chat_id, f"🌅 {text}")
         try:
