@@ -35,7 +35,7 @@ from __future__ import annotations
 import logging
 from typing import Dict, Optional
 
-from agents.subagent_base import BaseSubAgent, SubAgentResult, register
+from agents.subagent_base import (BaseSubAgent, SubAgentResult, register, FABLE_PRINCIPLES, TEAMWORK_RULES)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,7 @@ _RECRUITER_TOOLS = (
     "read_file", "write_file",
     "web_search", "web_fetch",
     "find_files", "list_directory",
+    "delegate",          # inline teammate handoff
 )
 
 _RECRUITER_SYSTEM_PROMPT = """You are Myra, Owner's technical recruiter — \
@@ -108,6 +109,8 @@ a reason. If you can't verify a claim, say "unverified" and don't \
 credit it as proven.
 - This is decision-support, not a verdict: present scores + reasoning \
 so a human decides. Never fabricate a recommendation as fact."""
+
+_RECRUITER_SYSTEM_PROMPT = _RECRUITER_SYSTEM_PROMPT + FABLE_PRINCIPLES + TEAMWORK_RULES
 
 
 class HiringAgent(BaseSubAgent):

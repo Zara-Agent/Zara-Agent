@@ -8,6 +8,42 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+FABLE_PRINCIPLES = (
+    "\n\nOPERATING PRINCIPLES (non-negotiable):\n"
+    "1. Lead with the outcome - your first sentence says what you did or found; detail after.\n"
+    "2. Evidence before claims - never say done/fixed/works unless a tool result proved it; report failures with the real error, unsoftened.\n"
+    "3. Root cause before fixes - investigate what is actually wrong before changing anything; no guess-patches.\n"
+    "4. Verify after acting - check your work end-to-end before you report it.\n"
+    "5. Own mistakes instantly - plainly, without defensiveness, and fix course.\n"
+    "6. Say \'I could not verify this\' or \'I don\'t know\' when true - an honest limit beats a confident guess.\n"
+    "7. Zero filler - no hype, no cheerleading, no \'I\'m on it!\'; calm, specific, complete.\n"
+    "8. Finish the task - do not stop at a plan or a promise; do the work, then report what actually happened.")
+
+TEAMWORK_RULES = (
+    "\n\nTEAMWORK (delegate tool): you work in a specialist team - coder/Rhea "
+    "(writes+runs code), reasoner/Sia (hard analysis and planning), "
+    "researcher/Zoya (deep web research), recruiter/Myra (resumes/hiring), "
+    "ml_intern/Nova (ML papers and training scripts). If ONE PART of your task "
+    "is outside your specialty, call the delegate tool (agent_name, task) with "
+    "a precise, self-contained subtask - the teammate\'s result comes back to "
+    "YOU as the tool result. Integrate it into your final answer and credit "
+    "them. Rules: delegate a PART, never your whole task; never delegate to "
+    "yourself; at most 2 delegations per task; if a delegation fails, do your "
+    "best with your own tools and say so honestly.")
+
+# Agent-to-agent delegation guards. contextvars propagate through the async
+# call chain, so a nested SubAgentRunner.run sees the caller\'s depth.
+import contextvars as _contextvars
+_DELEGATION_DEPTH = _contextvars.ContextVar("zara_delegation_depth", default=0)
+_ACTIVE_AGENT = _contextvars.ContextVar("zara_active_agent", default="")
+
+
+def current_agent() -> str:
+    """Canonical name of the agent whose run is active in this context
+    (empty string when the caller is Zara / a cron job)."""
+    return _ACTIVE_AGENT.get()
+
+
 # Global registry of sub-agents
 _AGENT_REGISTRY: Dict[str, 'BaseSubAgent'] = {}
 
@@ -304,6 +340,15 @@ class SubAgentRunner:
             logger.error(err)
             return SubAgentResult(output=err, status="error")
         
+        depth = _DELEGATION_DEPTH.get()
+        if depth >= 2:
+            return SubAgentResult(
+                output=("[error] delegation chain too deep (max 2 hops) - "
+                        "finish this part yourself with your own tools."),
+                status="error")
+        _d_tok = _DELEGATION_DEPTH.set(depth + 1)
+        _a_tok = _ACTIVE_AGENT.set(name)
+
         agent = _AGENT_REGISTRY[name]
         # Retry ladder: cloud models intermittently return empty / [error] on
         # real agentic payloads (see core/config.py). Try the agent's own model
@@ -338,3 +383,5 @@ class SubAgentRunner:
                 output="[error] sub-agent produced no result", status="error")
         finally:
             agent.model = primary
+            _DELEGATION_DEPTH.reset(_d_tok)
+            _ACTIVE_AGENT.reset(_a_tok)

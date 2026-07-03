@@ -894,6 +894,37 @@ def _builtin_skills() -> list[Skill]:
                 f"Tell Owner it's running now — do NOT make up a result or a "
                 f"fake status; the real answer arrives as a follow-up message.")
 
+    async def delegate_fn(args, *, ctx):
+        """Agent-to-agent delegation (INLINE). Unlike run_agent (background,
+        delivers to chat), this runs the sub-agent synchronously and returns
+        its result to the CALLING agent\'s loop, so a specialist can hand one
+        part of its task to a teammate and keep working. Depth-guarded in
+        SubAgentRunner (max 2 hops) to stop delegation ping-pong."""
+        agent_name = (args.get("agent_name") or "").strip()
+        task = (args.get("task") or "").strip()
+        if not agent_name or not task:
+            return "[error] agent_name and task are required"
+        try:
+            sab = importlib.import_module("agents.subagent_base")
+        except Exception as e:
+            return f"[error] failed to import subagent_base: {e}"
+        canonical = sab._AGENT_ALIASES.get(agent_name.lower(), agent_name.lower())
+        caller = sab.current_agent()
+        if canonical == caller:
+            return ("[error] you can\'t delegate to yourself - do this part "
+                    "with your own tools or pick another teammate")
+        pet = sab.pet_name(canonical)
+        agent_context = {"gateway": ctx.gateway}
+        try:
+            from core import agent_workspace as _aw
+            agent_context["workspace"] = str(_aw.workspace_for(canonical))
+        except Exception:
+            pass
+        logger.info(f"delegate: {caller or 'zara'} -> {canonical}: {task[:80]!r}")
+        result = await sab.SubAgentRunner.run(canonical, task, agent_context, None)
+        out = (result.output or "(no output)").strip()
+        return f"[{pet} ({canonical}) - {result.status}]\n{out}"
+
     def recall_facts_fn(args, *, ctx):
         """Recall facts the agent has stored about the user.
         Implementation reads from the existing memory store if attached."""
@@ -1687,6 +1718,10 @@ def _builtin_skills() -> list[Skill]:
         Skill("run_agent", "Run a registered sub-agent (specialist worker) with a task, each on the model best suited to it. Common agents: 'coder' aka Rhea (code-tuned model — delegate ANY real software task: read/fix/refactor/write code, run & test it), 'reasoner' aka Sia (strong reasoning model — delegate HARD non-coding analysis, planning, trade-offs, logic/debugging questions, 'think carefully about X'), 'researcher' aka Zoya (deep web research), 'ml_intern' aka Nova (ML engineer — reads papers/model cards, designs fine-tunes, writes training scripts into finetune/), 'recruiter' aka Myra (technical resume scorer — reads a resume PDF, enriches with public GitHub signals, scores the candidate with evidence into recruiter_reports/; works for screening a candidate OR self-evaluating Owner's own resume), 'filesystem', 'job_hunter'. Use 'coder' for programming, 'reasoner' for hard thinking, rather than answering a tough one yourself. Pass the full task so the agent has context. HOW IT WORKS: the agent runs in the BACKGROUND and the tool returns IMMEDIATELY with a 'Started …' confirmation. The agent's real result (and any files) is delivered straight to this chat as a FOLLOW-UP message when it finishes — you do NOT relay it yourself. So after calling run_agent, just tell Owner the agent is on it (e.g. 'Rhea's on it, I'll bring back what she finds'); the answer will arrive on its own. NEVER invent the result, a fake status, or a guess at what the agent 'found' — the tool response only confirms the run STARTED, not what it produced. If Owner asks for an update before the follow-up lands, tell him it's still running.",
               {"properties": {"agent_name": {"type": "string", "description": "snake_case agent name"}, "task": {"type": "string", "description": "the task description to pass to the agent"}}, "required": ["agent_name", "task"]},
               run_agent_fn, category="agents", always_on=True, tags=["subagent", "run", "delegate"]),
+
+        Skill("delegate", "TEAMMATE handoff for sub-agents: run another specialist INLINE and get their result back as this tool's return value (unlike run_agent, which is background and delivers to the chat). Use when ONE PART of your current task belongs to a different specialist: 'coder'/Rhea (write+run code), 'reasoner'/Sia (hard analysis, planning), 'researcher'/Zoya (deep web research), 'recruiter'/Myra (resumes), 'ml_intern'/Nova (ML). Pass a precise, self-contained subtask with all context the teammate needs. Their full result returns to YOU - integrate it into your final answer. Max 2 hops deep; no self-delegation.",
+              {"properties": {"agent_name": {"type": "string", "description": "teammate to run: coder|reasoner|researcher|recruiter|ml_intern (pet names ok)"}, "task": {"type": "string", "description": "precise self-contained subtask for the teammate"}}, "required": ["agent_name", "task"]},
+              delegate_fn, category="agents", always_on=False, tags=["subagent", "team", "delegate", "inline"]),
 
         Skill("eval_skill", "Run a skill in isolation with sample arguments and return its output. Use this to test a skill's behavior before deciding to keep, promote, or roll it back. The skill is invoked synchronously; async skills are awaited. Returns the skill's output as a string (or JSON if it returned a dict/list).",
               {"properties": {

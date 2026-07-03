@@ -25,7 +25,7 @@ import logging
 import re
 from typing import Dict, Optional
 
-from agents.subagent_base import BaseSubAgent, SubAgentResult, register
+from agents.subagent_base import (BaseSubAgent, SubAgentResult, register, FABLE_PRINCIPLES, TEAMWORK_RULES)
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +44,7 @@ _CODING_TOOLS = (
     "team_post",        # log progress to the shared team board
     # Web research — same pipeline Zara uses (utils.web_utils.web_fetch)
     "web_fetch",
+    "delegate",          # inline teammate handoff (Sia/Zoya/...)
 )
 
 _CODING_SYSTEM_PROMPT = """You are Rhea, Owner's coding specialist — a \
@@ -97,6 +98,8 @@ Rules:
   genuinely done, finish WITHOUT a CONTINUE line — don't burn passes on \
   ceremony.
 """
+
+_CODING_SYSTEM_PROMPT = _CODING_SYSTEM_PROMPT + FABLE_PRINCIPLES + TEAMWORK_RULES
 
 
 # A final line like "CONTINUE: add a regression test" is Rhea opting in to

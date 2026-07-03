@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from core.config import DATA_DIR
-from agents.subagent_base import BaseSubAgent, SubAgentResult, register
+from agents.subagent_base import (BaseSubAgent, SubAgentResult, register, FABLE_PRINCIPLES, TEAMWORK_RULES)
 from utils.web_utils import web_fetch, web_search
 
 logger = logging.getLogger(__name__)
@@ -35,6 +35,7 @@ class ResearcherAgent(BaseSubAgent):
         "the picture. Your goal is to conduct deep, "
         "objective research on a topic, analyze multiple web sources, and draft "
         "a high-impact, professional Markdown research report."
+        + FABLE_PRINCIPLES
     )
 
     async def run_task(

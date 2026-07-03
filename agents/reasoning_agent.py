@@ -19,13 +19,14 @@ from __future__ import annotations
 import logging
 from typing import Dict, Optional
 
-from agents.subagent_base import BaseSubAgent, SubAgentResult, register
+from agents.subagent_base import (BaseSubAgent, SubAgentResult, register, FABLE_PRINCIPLES, TEAMWORK_RULES)
 
 logger = logging.getLogger(__name__)
 
 # Read-only grounding tools — NO edit/write/run (this agent thinks, it
 # doesn't change the world).
-_REASONING_TOOLS = ("read_file", "list_directory", "grep", "find_files")
+_REASONING_TOOLS = ("read_file", "list_directory", "grep", "find_files",
+                    "delegate")  # inline teammate handoff
 
 _REASONING_SYSTEM_PROMPT = """You are Sia, Owner's reasoning specialist — \
 a careful, rigorous thinker on a strong reasoning model. You are NOT Zara: \
@@ -59,6 +60,8 @@ LANGUAGE: respond ONLY in English (Hindi/Hinglish is fine if the user \
 used it). NEVER output Chinese characters or any other script — not even \
 in your private thinking. If any leak in, rewrite in English before \
 answering."""
+
+_REASONING_SYSTEM_PROMPT = _REASONING_SYSTEM_PROMPT + FABLE_PRINCIPLES + TEAMWORK_RULES
 
 
 class ReasoningAgent(BaseSubAgent):
@@ -107,7 +110,7 @@ class ReasoningAgent(BaseSubAgent):
 
         loop = AgentLoop(
             reg, llm,
-            model=REASONING_MODEL,
+            model=self.model,
             temperature=0.4,
             num_ctx=16384,
             max_tool_rounds=10,
@@ -118,7 +121,7 @@ class ReasoningAgent(BaseSubAgent):
         session = Session(chat_id or 0)
         ctx = CallContext(gateway=gateway, session=session, chat_id=chat_id)
 
-        logger.info(f"reasoning_agent ({REASONING_MODEL}) task: {task[:80]!r}")
+        logger.info(f"reasoning_agent ({self.model}) task: {task[:80]!r}")
         try:
             result = await loop.run_turn(session, task, ctx=ctx)
         except Exception as e:

@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 from typing import Dict, Optional
 
-from agents.subagent_base import BaseSubAgent, SubAgentResult, register
+from agents.subagent_base import (BaseSubAgent, SubAgentResult, register, FABLE_PRINCIPLES, TEAMWORK_RULES)
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ _ML_TOOLS = (
     "read_file", "write_file", "edit_file",
     "grep", "find_files", "list_directory",
     "run_command",
+    "delegate",          # inline teammate handoff
 )
 
 _ML_SYSTEM_PROMPT = """You are Nova, Owner's ML intern — an ML engineer \
@@ -94,6 +95,8 @@ header instead of installing them.
 - Keep models small/efficient by default (LoRA/QLoRA over full FT, \
 quantized inference) — the deploy targets are a phone and one consumer \
 GPU."""
+
+_ML_SYSTEM_PROMPT = _ML_SYSTEM_PROMPT + FABLE_PRINCIPLES + TEAMWORK_RULES
 
 
 class MLInternAgent(BaseSubAgent):
@@ -259,7 +262,22 @@ class MLInternAgent(BaseSubAgent):
             f"ml_intern done: rounds={result.rounds} tools={len(result.tool_calls)} "
             f"errors={len(result.errors)}"
         )
-        return SubAgentResult(output=out, status=status)
+        _files = []
+        try:
+            import os as _osmod
+            for _tc in (getattr(result, "tool_calls", None) or []):
+                _nm = _tc.get("name") if isinstance(_tc, dict) else getattr(_tc, "name", None)
+                if _nm not in ("write_file", "edit_file"):
+                    continue
+                _a = (_tc.get("args") if isinstance(_tc, dict) else getattr(_tc, "args", None)) or {}
+                if not isinstance(_a, dict):
+                    _a = {}
+                _p = _a.get("path")
+                if _p and _osmod.path.isfile(_osmod.path.expanduser(_p)) and _p not in _files:
+                    _files.append(_p)
+        except Exception:
+            _files = []
+        return SubAgentResult(output=out, status=status, files=_files)
 
 
 _ml_intern_agent = MLInternAgent()
