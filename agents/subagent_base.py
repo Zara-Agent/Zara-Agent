@@ -90,6 +90,7 @@ class BaseSubAgent:
         payload = {
             "model": _model,
             "messages": messages,
+            "think": False,   # see gateway.ollama_llm — thinking models
             "stream": False,          # without this Ollama streams NDJSON and
                                        # r.json() dies with "Extra data" — the
                                        # bug that silently broke researcher &

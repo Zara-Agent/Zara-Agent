@@ -293,6 +293,11 @@ async def ollama_llm(url: str) -> LLMCallable:
             "model": req.model,
             "messages": req.messages,
             "stream": False,
+            # Cloud thinking models (kimi-k2.6+, deepseek-v4) put the whole
+            # answer in message.thinking and leave content EMPTY unless
+            # thinking is disabled — the 2026-07-03 "(reasoner produced no
+            # text)" bug. All served models accept think=false (verified).
+            "think": False,
             "options": req.options,
         }
         async with aiohttp.ClientSession() as s:
