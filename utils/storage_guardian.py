@@ -21,12 +21,27 @@ CLEAN_DIRS = [
 ]
 
 def get_storage_info() -> dict:
-    """Gets storage info for the home directory partition."""
+    """Gets storage info for the home directory partition.
+
+    Tries the Termux home mount first, then falls back to the root
+    filesystem so the guardian still works on non-Termux hosts.
+    """
     res = {"total": "0G", "used": "0G", "avail": "0G", "use_pct": 0, "raw_avail_gb": 0.0}
     try:
-        r = subprocess.run("df -h /data/data/com.termux/files/home", shell=True, capture_output=True, text=True, timeout=5)
-        if r.returncode == 0:
-            lines = r.stdout.strip().splitlines()
+        mounts = [
+            "/data/data/com.termux/files/home",
+            str(Path.home()),
+            "/",
+        ]
+        output = ""
+        for mount in mounts:
+            r = subprocess.run(["df", "-h", mount], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                output = r.stdout.strip()
+                break
+
+        if output:
+            lines = output.splitlines()
             if len(lines) >= 2:
                 parts = lines[1].split()
                 if len(parts) >= 5:
@@ -34,7 +49,7 @@ def get_storage_info() -> dict:
                     res["used"] = parts[2]
                     res["avail"] = parts[3]
                     res["use_pct"] = int(parts[4].replace("%", ""))
-                    
+
                     # Parse raw available gigabytes for thresholds
                     avail_str = parts[3].upper()
                     if "G" in avail_str:
