@@ -511,7 +511,7 @@ class NightlyJobApplier:
             await telethon_client.send_message(
                 owner_id,
                 f"🌙 Found **{len(jobs)}** new matching postings!\n"
-                f"Auto-applying to the top **{len(jobs_to_apply)}** jobs now..."
+                f"Preparing application drafts for the top **{len(jobs_to_apply)}** (you review + submit)..."
             )
 
             from agents.subagent_base import SubAgentRunner
@@ -524,7 +524,7 @@ class NightlyJobApplier:
 
                 await telethon_client.send_message(
                     owner_id,
-                    f"🔄 [{i+1}/{len(jobs_to_apply)}] Auto-applying for **{title}** ({source}) at {company}...\n"
+                    f"🔄 [{i+1}/{len(jobs_to_apply)}] Preparing application for **{title}** ({source}) at {company}...\n"
                     f"🔗 {url}"
                 )
 

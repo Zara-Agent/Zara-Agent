@@ -417,7 +417,7 @@ def default_jobs() -> list[Job]:
             name="nightly_job_applier",
             schedule="@every 30m",
             callable="cron.jobs:tick_nightly_job_applier",
-            description="Search + auto-apply to jobs (only fires 00-04h)",
+            description="Nightly job search + application prep (00-04h; never auto-submits)",
             timeout_seconds=600.0,
             retry=RetryPolicy(max_attempts=1),
             tags=["jobs", "nightly", "user-facing"],

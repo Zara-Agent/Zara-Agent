@@ -226,13 +226,15 @@ class JobApplierAgent(BaseSubAgent):
     name = "job_applier"
     description = (
         "Automated browser-based job application agent. "
-        "Auto-fills candidate profile, answers custom screening questions via LLM, "
-        "and submits applications or generates Playwright automation scripts."
+        "Maps the candidate profile onto application forms, answers custom screening "
+        "questions via LLM, and generates headful Playwright bridge scripts that "
+        "Owner runs and submits HIMSELF. This agent NEVER submits an application."
     )
     system_prompt = (
         "You are an elite, professional Job Applier agent for Owner. "
         "You parse job application pages, map forms semantically to Owner's profile, "
-        "answer screening questions intelligently, and deliver automated application results or custom automation scripts."
+        "answer screening questions intelligently, and deliver ready-to-run bridge scripts. "
+        "HARD RULE: you never submit an application yourself \u2014 Owner reviews and clicks Submit."
     )
 
     async def run_task(
@@ -365,7 +367,7 @@ class JobApplierAgent(BaseSubAgent):
                 mapped_val = f.options[0]
             else:
                 # Screening question detected! Use LLM to solve it.
-                mapped_val = await solve_screening_question(f.label, profile, self._llm)
+                mapped_val = await solve_screening_question(f.label, profile, self._llm_async)
                 screening_qa.append(f"❓ *Question*: \"{f.label}\"\n   👉 *Solved Answer*: `{mapped_val}`")
                 
             mapped_data[f.name] = mapped_val
