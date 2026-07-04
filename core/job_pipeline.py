@@ -55,9 +55,8 @@ def _words(text: str) -> set[str]:
 
 
 def _score(job: dict, prof: dict) -> float:
-    """Cheap deterministic fit score on WORD boundaries (substring
-    matching scored 'Painter' as an AI job — p-AI-nter): skills +2,
-    role +3, target location +1, remote +1. Myra can re-rank later."""
+    """Cheap deterministic fit score on word-boundary token matching.
+    Myra can re-rank later."""
     tags = job.get("tags") or []
     if not isinstance(tags, list):
         tags = [str(tags)]
@@ -68,15 +67,15 @@ def _score(job: dict, prof: dict) -> float:
     score = 0.0
     for s in prof.get("skills", []):
         sw = _words(s)
-        if sw and sw <= tokens:
+        if sw and sw & tokens:  # at least one skill word matches
             score += 2
     for r in prof.get("target_roles", []):
         rw = _words(r)
-        if rw and rw <= tokens:
+        if rw and rw & tokens:  # at least one role word matches
             score += 3
     for loc in prof.get("target_locs", []):
         lw = _words(loc)
-        if lw and lw <= tokens:
+        if lw and lw & tokens:  # at least one location word matches
             score += 1
     if "remote" in tokens:
         score += 1
