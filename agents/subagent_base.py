@@ -251,6 +251,13 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
         return
     chat_id = int(chat_id)
     body = (output or "").strip()
+    try:  # mirror every user-facing delivery to Discord #agent-reports
+        from core.discord_ping import post as _discord_post
+        _icon = "\u2705" if status == "success" else f"\u26a0\ufe0f {status}"
+        asyncio.create_task(_discord_post(
+            f"**{pet_name(canonical)}** ({canonical}) {_icon}\n{body[:1500]}"))
+    except Exception:
+        pass
     if status == "success" and len(body) > _FILE_DELIVERY_THRESHOLD:
         pet = pet_name(canonical)
         caption = _AGENT_INTRO_TEMPLATES.get(

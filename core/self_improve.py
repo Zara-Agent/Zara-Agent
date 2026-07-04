@@ -281,6 +281,13 @@ async def run_nightly(gateway) -> str:
              f"own coder (Rhea).\n\n{out[:800]}")
         sha = _git("rev-parse", "--short", "HEAD")
         logger.info(f"self_improve: committed {sha}: {summary_line[:80]}")
+        try:
+            from core.discord_ping import post as _discord_post
+            await _discord_post(
+                f"\U0001f319 **Nightly self-improve** committed `{sha}`: "
+                f"{summary_line[:200]} (restart to apply)", ping_owner=True)
+        except Exception:
+            pass
         # memory + briefing
         try:
             store = getattr(gateway, "memory_store", None)

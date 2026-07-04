@@ -551,6 +551,11 @@ class NightlyJobApplier:
                     f"Failed:\n{fail_lines}"
                 )
             await telethon_client.send_message(owner_id, summary)
+            try:
+                from core.discord_ping import post as _discord_post
+                await _discord_post(summary, ping_owner=True)
+            except Exception:
+                pass
 
             state["last_run"] = today_str
             self._save_state(state)

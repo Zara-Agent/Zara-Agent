@@ -1071,6 +1071,32 @@ async def _relay_to_orb(channel, text):
                     f"({type(e).__name__}). Is the orb running and on the same network?")
 
 
+async def _ensure_agent_reports_channel(client):
+    """Create #agent-reports + a webhook if missing; save the webhook URL to
+    AGENT_DATA_DIR so main_v2's cron ticks (team tasks, nightly applier,
+    self-improve) can post reports here without a bot token.
+    Needs Manage Channels + Manage Webhooks on the bot role."""
+    try:
+        ch = _find_channel(client, "agent-reports")
+        if ch is None:
+            guild = client.guilds[0] if client.guilds else None
+            if guild is None:
+                return
+            ch = await guild.create_text_channel(
+                "agent-reports",
+                topic="Autonomous agent reports: team tasks, nightly job prep, self-improve",
+            )
+            logger.info("created #agent-reports channel")
+        hooks = await ch.webhooks()
+        wh = next((h for h in hooks if h.name == "zara-reports"), None) or \
+            await ch.create_webhook(name="zara-reports")
+        hook_file = Path(_orb_os.environ.get("AGENT_DATA_DIR", ".")) / "agent_reports_webhook.txt"
+        hook_file.write_text(wh.url)
+        logger.info("#agent-reports webhook ready (%s)", hook_file)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("#agent-reports setup failed: %s", e)
+
+
 def _find_channel(client, name: str):
     if client is None:
         return None
@@ -2055,6 +2081,7 @@ def _make_client(pet: str, canonical):
         logger.info("✅ %s online as %s", pet, client.user)
         if canonical is None:
             asyncio.create_task(_ensure_pc_channel(client))
+            asyncio.create_task(_ensure_agent_reports_channel(client))
 
     async def on_message(message):
         if (canonical is None and not message.author.bot and _allowed(message)
