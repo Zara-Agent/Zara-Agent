@@ -798,6 +798,25 @@ def _builtin_skills() -> list[Skill]:
         await sab.deliver_agent_result(
             client, chat_id, canonical, body, result.status)
 
+    async def queue_task_fn(args, *, ctx):
+        """Add a task to the persistent team queue (core.team_tasks)."""
+        task = (args.get("task") or "").strip()
+        if not task:
+            return "[error] task is required"
+        agent = (args.get("agent_name") or "auto").strip().lower() or "auto"
+        from core import team_tasks
+        tid, pos = team_tasks.enqueue(task, agent, ctx.chat_id)
+        return (f"Queued as team task #{tid} (position {pos}). The team runs "
+                f"queued tasks ONE at a time in the background; each finished "
+                f"task is delivered to this chat with the agent's real "
+                f"report. Tell Owner it's queued — do NOT invent progress "
+                f"or results.")
+
+    async def team_tasks_fn(args, *, ctx):
+        """Show the team task queue."""
+        from core import team_tasks
+        return team_tasks.status_text()
+
     async def run_agent_fn(args, *, ctx):
         """Delegate a task to a registered sub-agent (coder/Rhea,
         reasoner/Sia, recruiter/Myra, researcher/Zoya, …).
@@ -1728,6 +1747,14 @@ def _builtin_skills() -> list[Skill]:
               {"properties": {"agent_name": {"type": "string", "description": "teammate to run: coder|reasoner|researcher|recruiter|ml_intern (pet names ok)"}, "task": {"type": "string", "description": "precise self-contained subtask for the teammate"}}, "required": ["agent_name", "task"]},
               delegate_fn, category="agents", always_on=False, tags=["subagent", "team", "delegate", "inline"]),
 
+        Skill("queue_task", "Add a task to the agent TEAM QUEUE (persistent task inbox). Use when Owner says 'queue this', 'add to the team's tasks', 'have the team do X when free', or drops several tasks at once. Unlike run_agent (starts immediately), queued tasks run ONE AT A TIME in the background — each result is delivered to this chat with a report when done, even across restarts. Pass the FULL self-contained task; optionally name the agent (coder/reasoner/researcher/recruiter/ml_intern or pet names), else it auto-routes.",
+              {"properties": {"task": {"type": "string", "description": "full self-contained task for the team"}, "agent_name": {"type": "string", "description": "optional specialist: coder|reasoner|researcher|recruiter|ml_intern (pet names ok); default auto-routes"}}, "required": ["task"]},
+              queue_task_fn, category="agents", always_on=True, tags=["team", "queue", "task", "inbox", "later"]),
+
+        Skill("team_tasks", "Show the agent team's task queue: what's queued, what's running, and what finished in the last 48h with status. Use when Owner asks 'what's the team doing', 'task queue', 'team status', 'anything pending'.",
+              {"properties": {}, "required": []},
+              team_tasks_fn, category="agents", always_on=False, tags=["team", "queue", "status", "list"]),
+
         Skill("eval_skill", "Run a skill in isolation with sample arguments and return its output. Use this to test a skill's behavior before deciding to keep, promote, or roll it back. The skill is invoked synchronously; async skills are awaited. Returns the skill's output as a string (or JSON if it returned a dict/list).",
               {"properties": {
                   "name": {"type": "string", "description": "name of the skill to test"},
@@ -2135,6 +2162,16 @@ class Gateway:
                 registry.add(job)
             logger.info(f"start_cron: seeded {len(jobs)} default jobs into {path}")
         else:
+            # additive: a code update may ship NEW default jobs; register
+            # any whose name is missing, leave operator customisations alone
+            existing = {j.name for j in registry.all()}
+            fresh = [j for j in default_jobs() if j.name not in existing]
+            for job in fresh:
+                registry.add(job)
+            if fresh:
+                logger.info(
+                    "start_cron: added new default job(s): "
+                    + ", ".join(j.name for j in fresh))
             logger.info(
                 f"start_cron: using {len(registry)} existing job(s) from {path}"
             )

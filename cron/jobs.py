@@ -312,6 +312,16 @@ async def tick_skill_health() -> str:
     return f"unhealthy={len(bad)} auto_fixed={len(fixed)} flagged={len(flagged)}"
 
 
+async def tick_team_tasks() -> str:
+    """Drain the team task inbox: run the next queued task (one at a
+    time) through the right sub-agent and deliver the report back to
+    the chat that queued it."""
+    if _gateway is None:
+        return "skipped (not bootstrapped)"
+    from core import team_tasks
+    return await team_tasks.tick(_gateway)
+
+
 async def tick_portfolio_digest() -> str:
     """Weekly portfolio digest to Owner: a text summary of visits /
     locations / inquiries PLUS the views-by-location bar chart.
@@ -423,6 +433,13 @@ def default_jobs() -> list[Job]:
             tags=["memory", "dreaming", "background"],
         ),
         Job(
+            name="team_tasks",
+            schedule="@every 1m",
+            callable="cron.jobs:tick_team_tasks",
+            description="Team task inbox: run the next queued task through a sub-agent, deliver the report.",
+            timeout_seconds=900.0,
+        ),
+        Job(
             name="routine_scheduler",
             schedule="@every 1m",
             callable="cron.jobs:tick_routine_scheduler",
@@ -491,12 +508,13 @@ def ensure_seeded(registry, memory) -> int:
     """
     bootstrap(memory)
     existing = {j.name for j in registry.all()}
-    if existing:
-        logger.info(f"cron.jobs: registry already has {len(existing)} jobs, not seeding defaults")
-        return 0
     added = 0
     for job in default_jobs():
+        if job.name in existing:
+            continue
         registry.add(job)
         added += 1
+    if existing and added:
+        logger.info(f"cron.jobs: added {added} new default job(s) to existing registry")
     logger.info(f"cron.jobs: seeded registry with {added} default jobs")
     return added
