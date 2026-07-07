@@ -288,27 +288,65 @@ async def ollama_llm(url: str) -> LLMCallable:
         base = base + "/api/chat"
     chat_url = base
 
+    import os as _os
+    # A small always-LOCAL model to fall back to when the cloud model is
+    # unreachable (ollama.com device auth de-authorizes every ~1-2 days, and
+    # Zara is otherwise 100% cloud → total outage). Degrade instead of dying.
+    fallback_model = _os.environ.get("OLLAMA_FALLBACK_MODEL", "llama3.2:3b").strip()
+    _degraded_note = (
+        "⚠️ DEGRADED MODE: the cloud LLM is unreachable (likely an "
+        "ollama.com sign-out), so you are running on a small LOCAL fallback "
+        "model. Keep answers short and helpful, and avoid complex tool use. If "
+        "you cannot do something well locally, say the cloud is down and Owner "
+        "should re-auth ollama (the watchdog has the one-tap link)."
+    )
+
     async def call(req: LLMRequest) -> LLMResponse:
-        payload = {
-            "model": req.model,
-            "messages": req.messages,
-            "stream": False,
-            # Cloud thinking models (kimi-k2.6+, deepseek-v4) put the whole
-            # answer in message.thinking and leave content EMPTY unless
-            # thinking is disabled — the 2026-07-03 "(reasoner produced no
-            # text)" bug. All served models accept think=false (verified).
-            "think": False,
-            "options": req.options,
-        }
-        async with aiohttp.ClientSession() as s:
-            async with s.post(chat_url, json=payload, timeout=300) as r:
-                r.raise_for_status()
-                data = await r.json()
+        async def _post(model: str, messages: list) -> dict:
+            payload = {
+                "model": model,
+                "messages": messages,
+                "stream": False,
+                # Cloud thinking models (kimi-k2.6+, deepseek-v4) put the whole
+                # answer in message.thinking and leave content EMPTY unless
+                # thinking is disabled — the 2026-07-03 "(reasoner produced no
+                # text)" bug. All served models accept think=false (verified).
+                "think": False,
+                "options": req.options,
+            }
+            async with aiohttp.ClientSession() as s:
+                async with s.post(chat_url, json=payload, timeout=300) as r:
+                    r.raise_for_status()
+                    data = await r.json()
+                    # Some auth-drop / server errors come back as HTTP 200
+                    # with an {"error": ...} body instead of a 4xx status —
+                    # treat those as a failed cloud call too so we degrade.
+                    if isinstance(data, dict) and data.get("error"):
+                        raise aiohttp.ClientError(
+                            "ollama error body: " + str(data["error"]))
+                    return data
+
+        used = req.model
+        try:
+            data = await _post(req.model, req.messages)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            # Cloud model unreachable (auth drop / outage / timeout). Degrade to
+            # the local model so Zara still answers while the health_check
+            # watchdog pings Owner to re-auth. Skip if the fallback is unset or
+            # is the very model we just tried (avoid a pointless second call).
+            if not fallback_model or fallback_model == req.model:
+                raise
+            logger.warning(
+                "ollama call failed on %s (%s: %s) — degrading to local %s",
+                req.model, type(e).__name__, e, fallback_model)
+            degraded = [{"role": "system", "content": _degraded_note}, *req.messages]
+            data = await _post(fallback_model, degraded)
+            used = fallback_model
         msg = data.get("message", {})
         return LLMResponse(
             content=msg.get("content", ""),
             tool_calls_raw=msg.get("tool_calls", []) or [],
-            model=req.model,
+            model=used,
             prompt_tokens=data.get("prompt_eval_count", 0),
             completion_tokens=data.get("eval_count", 0),
             duration_ms=data.get("total_duration", 0) // 1_000_000,
