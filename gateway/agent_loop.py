@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import difflib
 import logging
 import time
 from dataclasses import dataclass, field
@@ -221,10 +222,40 @@ class AgentLoop:
             for call in pr.calls:
                 if not call.ok:
                     errors.append(f"bad tool call: {call.error}")
+                    # Feed the parse error back so the model re-emits a
+                    # well-formed block instead of silently repeating the
+                    # broken one every round until max_tool_rounds.
+                    messages.append(UserMessage(content=(
+                        "Your last <tool_call> block could not be parsed "
+                        f"({call.error}). Re-emit exactly ONE tool call as a "
+                        'single JSON object — {"name": "<tool>", "arguments": '
+                        '{...}} — wrapped in <tool_call></tool_call> tags, with '
+                        "no trailing text inside the tags.")))
+                    all_tool_calls.append({
+                        "name": getattr(call, "name", None), "args": None,
+                        "status": "malformed", "errors": [str(call.error)],
+                    })
                     continue
                 spec = self.registry.get(call.name)
                 if spec is None:
                     errors.append(f"unknown tool: {call.name}")
+                    # Deterministic self-correction: name the nearest real
+                    # tools so the model can retry with a valid name rather
+                    # than re-hallucinating the same one. We never silently
+                    # substitute a tool — the model must re-issue the call.
+                    names = [s.name for s in self.registry.all()]
+                    near = difflib.get_close_matches(
+                        call.name, names, n=3, cutoff=0.6)
+                    hint = (f" Did you mean: {', '.join(near)}?" if near
+                            else " Use an exact tool name from your available "
+                                 "tools.")
+                    messages.append(UserMessage(content=(
+                        f"There is no tool named '{call.name}'.{hint} "
+                        "Re-emit the <tool_call> using an exact tool name.")))
+                    all_tool_calls.append({
+                        "name": call.name, "args": call.arguments,
+                        "status": "unknown_tool",
+                    })
                     continue
                 validation = validate_call(spec.parameters, call.arguments)
                 if not validation.ok:
