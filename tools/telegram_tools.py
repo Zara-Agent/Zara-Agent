@@ -16,6 +16,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import textwrap
 import time
 import types
@@ -544,6 +545,55 @@ def _msg_filename(m) -> str:
     return ""
 
 
+def _media_kind(m) -> str:
+    """Coarse media-type keyword for matching ('' if none)."""
+    for attr in ("photo", "video", "voice", "audio", "gif", "sticker"):
+        if getattr(m, attr, None):
+            return attr
+    if getattr(m, "document", None):
+        return "document file"
+    return ""
+
+
+def _media_haystack(m) -> str:
+    """All searchable text for a media message: filename + caption + kind."""
+    caption = getattr(m, "message", None) or getattr(m, "text", None) or ""
+    return " ".join(p for p in (_msg_filename(m), caption, _media_kind(m)) if p)
+
+
+def _alnum(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def _tokens(s: str) -> set:
+    return {t for t in re.split(r"[^a-z0-9]+", s.lower()) if len(t) >= 3}
+
+
+def _find_media(messages, hint: str):
+    """Pick the best media message for `hint`. Returns (msg, note).
+    note is None on a confident match, else a human string explaining the
+    fuzzy/fallback pick (surfaced to the caller so it can double-check).
+    messages must be newest-first and already filtered to media only."""
+    if not messages:
+        return None, None
+    if not hint:
+        return messages[0], None
+    h_alnum = _alnum(hint)
+    h_tokens = _tokens(hint)
+    # 1) normalized-alnum substring (handles case/space/punct differences,
+    #    e.g. "my resume" vs "Owner_Resume_2026.pdf").
+    for m in messages:
+        if h_alnum and h_alnum in _alnum(_media_haystack(m)):
+            return m, None
+    # 2) token overlap — any hint word (>=3 chars) present in the haystack.
+    for m in messages:
+        if h_tokens & _tokens(_media_haystack(m)):
+            return m, None
+    # 3) last resort: newest media, flagged so the caller knows it's a guess.
+    return messages[0], (f"no media matched {hint!r}; returned the newest "
+                         "media in the chat instead — verify it's the right one")
+
+
 async def tool_download_media(client: TelegramClient, params: Dict) -> Dict:
     """
     Download media (file/photo/video/voice/document) from a message to disk
@@ -557,35 +607,39 @@ async def tool_download_media(client: TelegramClient, params: Dict) -> Dict:
     try:
         entity = await _resolve(client, str(params["target"]))
         msg = None
+        notes = []
         if params.get("message_id"):
             msg = await client.get_messages(entity, ids=int(params["message_id"]))
             if not msg or not msg.media:
-                return _err(f"Message {params['message_id']} has no media. "
-                            "Call again WITHOUT message_id to grab the latest "
-                            "file in the chat, or with filename_hint to search.")
-        else:
-            # No id given — find the newest media message, optionally
-            # matching a filename hint. This is the normal path: the model
-            # rarely knows message ids ("download the pdf I sent" doesn't
-            # come with one).
-            hint = str(params.get("filename_hint", "")).lower().strip()
-            async for m in client.iter_messages(entity, limit=50):
-                if not m.media:
-                    continue
-                if hint and hint not in _msg_filename(m).lower():
-                    continue
-                msg = m
-                break
+                # Don't dead-end — the id was wrong/media-less; fall through to
+                # the search path instead of forcing the model to retry.
+                notes.append(f"message {params['message_id']} had no media; "
+                             "searched the chat instead")
+                msg = None
+        if msg is None:
+            # Normal path: the model rarely knows message ids ("download the pdf
+            # I sent" comes with none). Scan recent media and fuzzy-match the
+            # hint over filename + caption + media-kind.
+            hint = str(params.get("filename_hint", "")).strip()
+            media_msgs = [m async for m in client.iter_messages(entity, limit=200)
+                          if getattr(m, "media", None)]
+            msg, fnote = _find_media(media_msgs, hint)
             if msg is None:
                 what = f" matching {hint!r}" if hint else ""
-                return _err(f"No media message{what} found in the last 50 messages")
+                return _err(f"No media message{what} found in the last 200 messages")
+            if fnote:
+                notes.append(fnote)
         save_dir = Path(params.get("save_dir", str(_DOWNLOADS_DIR))).expanduser()
         save_dir.mkdir(parents=True, exist_ok=True)
         path = await client.download_media(msg, file=str(save_dir))
         if not path:
             return _err("Telethon returned no path — media may be unsupported")
-        return _ok({"saved_to": str(path), "filename": Path(path).name,
-                    "message_id": msg.id}, f"Downloaded to {path}")
+        result = {"saved_to": str(path), "filename": Path(path).name,
+                  "message_id": msg.id}
+        if notes:
+            result["note"] = "; ".join(notes)
+        return _ok(result, f"Downloaded to {path}"
+                   + (f" ({result['note']})" if notes else ""))
     except Exception as e:
         return _err(str(e))
 
