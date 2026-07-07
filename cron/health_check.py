@@ -1,24 +1,33 @@
-"""health_check — a daily "is anything silently broken?" sweep.
+"""health_check — a daily "is anything silently broken?" sweep + a fast
+cloud-auth watchdog.
 
 Motivation: memory archiving was dead for an unknown stretch and nothing
 told Owner. This checks the invariants that fail quietly and messages Owner
 ONLY when something is actually wrong (no news = good news, no spam).
 
 Rides the existing user_reminders 1-minute tick (cron.reminders.tick calls
-tick() here), with an internal ~24h gate — so it costs ~nothing per minute
-and never needs a cron.db reseed (the SEED GOTCHA).
+tick() here). Two independent gates keep the per-minute cost ~nothing and
+avoid a cron.db reseed (the SEED GOTCHA):
 
-Checks:
-  1. ollama reachable (every LLM call depends on :11434)
-  2. disk space margin
-  3. memory backup freshness — the last commit on the GitHub archive repo
-     (the silent-archive case). Skipped cleanly if no token is configured.
-  4. recent cron-job failures (last 24h)
+  * daily sweep (~24h gate): disk margin, memory-backup freshness, recent
+    cron failures, and ollama *daemon* reachability.
+  * cloud-auth watchdog (~30m gate): a REAL /api/chat inference against the
+    orchestrator model, because that is the one thing the daily sweep was
+    blind to. On 2026-07-05 the Pi's ollama daemon silently signed out of
+    ollama.com; every `-cloud` model 401'd for ~11h (broke the morning
+    briefing, all replies) and nothing alerted — because the old ollama
+    check hit /api/tags, which lists LOCAL models and returns 200 even when
+    cloud auth is dead. The watchdog exercises the actual cloud path and
+    alerts on the up->down transition (Telegram + Discord, @mention), with a
+    recovery notice and a 6h re-nudge while still down.
 
-Sends through cron.reminders.telethon_client (already injected by main_v2).
+Sends through cron.reminders.telethon_client (already injected by main_v2)
+and core.discord_ping (the #agent-reports webhook).
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -30,6 +39,15 @@ _STAMP = Path.home() / ".agent_data" / "health_check_last"
 _INTERVAL_S = 24 * 3600
 _BACKUP_STALE_DAYS = 3
 _DISK_MIN_GB = 2.0
+
+# --- cloud-auth watchdog tuning -------------------------------------------
+_AUTH_STATE = Path.home() / ".agent_data" / "auth_health.json"
+_AUTH_INTERVAL_S = 30 * 60      # how often to actually probe the cloud path
+_FAIL_THRESHOLD = 2            # consecutive failed probes before we alarm
+_RENUDGE_S = 6 * 3600          # while still down, re-remind at most this often
+_PROBE_ATTEMPTS = 3            # within-tick retries (filters transient blips)
+_PROBE_BACKOFF_S = 5.0
+_PROBE_TIMEOUT_S = 20.0
 
 
 def _due(now: float) -> bool:
@@ -50,14 +68,17 @@ def _mark(now: float) -> None:
 
 
 def _check_ollama() -> str | None:
+    """Daemon reachability only. NOTE: /api/tags lists LOCAL models and
+    returns 200 even when ollama.com cloud auth is dead — the cloud path is
+    validated separately by the auth watchdog (_check_ollama_auth)."""
     try:
         import requests
         from core.config import OLLAMA_URL
         r = requests.get(OLLAMA_URL.replace("/api/chat", "/api/tags"), timeout=5)
         if r.status_code != 200:
-            return f"ollama returned HTTP {r.status_code}"
+            return f"ollama daemon returned HTTP {r.status_code}"
     except Exception as e:  # noqa: BLE001
-        return f"ollama unreachable ({type(e).__name__})"
+        return f"ollama daemon unreachable ({type(e).__name__})"
     return None
 
 
@@ -129,20 +150,175 @@ def _check_cron_failures() -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Cloud-auth watchdog
+# ---------------------------------------------------------------------------
+
+def _check_ollama_auth() -> str | None:
+    """Exercise the REAL cloud inference path (POST /api/chat with the
+    orchestrator model). Returns None on success, else a short reason.
+
+    Retries within the call to absorb transient cloud blips, so a single
+    returned reason means every attempt failed. This is deliberately the
+    same path every real reply/briefing uses, so it catches the ollama.com
+    sign-out that /api/tags cannot see."""
+    import requests
+    from core.config import OLLAMA_URL, MODEL
+
+    last = "unknown error"
+    for attempt in range(_PROBE_ATTEMPTS):
+        try:
+            r = requests.post(
+                OLLAMA_URL,
+                json={
+                    "model": MODEL,
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "stream": False,
+                    "think": False,
+                    "options": {"num_predict": 1},
+                },
+                timeout=_PROBE_TIMEOUT_S,
+            )
+            if r.status_code == 401:
+                last = "Unauthorized — signed out of ollama.com"
+            elif r.status_code != 200:
+                last = f"HTTP {r.status_code}"
+            else:
+                try:
+                    body = r.json()
+                except Exception:
+                    body = {}
+                if isinstance(body, dict) and body.get("error"):
+                    last = str(body["error"])[:120]
+                else:
+                    return None  # healthy
+        except Exception as e:  # noqa: BLE001
+            last = type(e).__name__
+        if attempt < _PROBE_ATTEMPTS - 1:
+            time.sleep(_PROBE_BACKOFF_S)
+    return last
+
+
+def _load_auth_state() -> dict:
+    try:
+        return json.loads(_AUTH_STATE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_auth_state(st: dict) -> None:
+    try:
+        _AUTH_STATE.parent.mkdir(parents=True, exist_ok=True)
+        _AUTH_STATE.write_text(json.dumps(st), encoding="utf-8")
+    except Exception:
+        logger.debug("auth watchdog: could not persist state")
+
+
+def _fmt_dur(secs: float) -> str:
+    secs = int(max(0, secs))
+    h, rem = divmod(secs, 3600)
+    m = rem // 60
+    return f"{h}h {m}m" if h else f"{m}m"
+
+
+async def _notify(text: str, *, ping_owner: bool = False) -> None:
+    """Best-effort fan-out to Owner on Telegram AND Discord. Never raises."""
+    try:
+        from cron import reminders as _rem
+        from core.config import ALLOWED_CHAT_IDS
+        client = getattr(_rem, "telethon_client", None)
+        if client is not None and ALLOWED_CHAT_IDS:
+            await client.send_message(ALLOWED_CHAT_IDS[0], text)
+    except Exception:
+        logger.exception("health alert: telegram send failed")
+    try:
+        from core import discord_ping
+        await discord_ping.post(text, ping_owner=ping_owner)
+    except Exception:
+        logger.exception("health alert: discord send failed")
+
+
+async def _auth_watch(now: float) -> str:
+    """Fast cloud-auth watchdog with its own 30m gate. Returns a short note
+    for the cron log; alerts Owner on the up->down transition (and recovery).
+    Never raises into the caller."""
+    st = _load_auth_state()
+    if now - float(st.get("last_check", 0) or 0) < _AUTH_INTERVAL_S:
+        return ""
+    st["last_check"] = now
+
+    reason = await asyncio.to_thread(_check_ollama_auth)
+
+    if reason is None:
+        note = " auth-ok"
+        if st.get("state") == "down":
+            down = _fmt_dur(now - float(st.get("down_since", now) or now))
+            await _notify(
+                f"✅ Zara back online — cloud models reachable again "
+                f"(was down ~{down}).",
+                ping_owner=False,
+            )
+            note = " auth-recovered"
+        st.update(state="up", fails=0)
+        st.pop("down_since", None)
+        st.pop("first_fail", None)
+        _save_auth_state(st)
+        return note
+
+    # a failing probe
+    st["fails"] = int(st.get("fails", 0)) + 1
+    st.setdefault("first_fail", now)
+
+    if st.get("state") != "down" and st["fails"] >= _FAIL_THRESHOLD:
+        st["state"] = "down"
+        st["down_since"] = float(st.get("first_fail", now) or now)
+        st["last_alert"] = now
+        _save_auth_state(st)
+        await _notify(
+            "🚨 Zara is DOWN — cloud models unreachable.\n"
+            f"Reason: {reason}\n"
+            "Every reply and the morning briefing fail until this is fixed.\n"
+            "Fix: on the Pi (Termius) run  `ollama signin`  and open the link "
+            "it prints, or re-approve the device at ollama.com.",
+            ping_owner=True,
+        )
+        return " auth-DOWN-alerted"
+
+    if st.get("state") == "down" and (now - float(st.get("last_alert", 0) or 0)) >= _RENUDGE_S:
+        st["last_alert"] = now
+        _save_auth_state(st)
+        down = _fmt_dur(now - float(st.get("down_since", now) or now))
+        await _notify(
+            f"🚨 Zara still DOWN (~{down}) — cloud models unreachable.\n"
+            f"Reason: {reason}\nRun  `ollama signin`  on the Pi to restore.",
+            ping_owner=True,
+        )
+        return " auth-still-down"
+
+    _save_auth_state(st)
+    return f" auth-fail({st['fails']})"
+
+
 async def tick() -> str:
-    """Cron callable (driven by cron.reminders.tick). Daily-gated; pings
-    Owner only when a check fails. Never raises into the caller."""
+    """Cron callable (driven by cron.reminders.tick). Runs the fast
+    cloud-auth watchdog every tick (own 30m gate), then the daily-gated
+    full sweep. Pings Owner only when something is wrong. Never raises."""
     now = time.time()
+
+    auth_note = ""
+    try:
+        auth_note = await _auth_watch(now)
+    except Exception:
+        logger.exception("auth watchdog failed")
+
     if not _due(now):
-        return "not due"
+        return ("not due" + auth_note).strip()
     _mark(now)  # mark BEFORE running so a slow check can't double-fire
 
     # Run the blocking probes OFF the event-loop thread. A bare requests.get
     # on the loop thread of the long-running bot fails ~instantly (the same
     # false-positive that hit proactive.py's telemetry) AND would block the
     # loop for up to ~20s; asyncio.to_thread avoids both.
-    import asyncio
-
     def _run_all() -> list[str]:
         return [p for p in (
             _check_ollama(), _check_disk(),
@@ -153,16 +329,9 @@ async def tick() -> str:
 
     if not problems:
         logger.info("health check: all green")
-        return "all green"
+        return ("all green" + auth_note).strip()
 
     msg = "🩺 health check found issue(s):\n" + "\n".join(f"• {p}" for p in problems)
-    try:
-        from cron import reminders as _rem
-        from core.config import ALLOWED_CHAT_IDS
-        client = getattr(_rem, "telethon_client", None)
-        if client is not None and ALLOWED_CHAT_IDS:
-            await client.send_message(ALLOWED_CHAT_IDS[0], msg)
-    except Exception:
-        logger.exception("health check: failed to send alert")
+    await _notify(msg)
     logger.warning("health check: %s", "; ".join(problems))
-    return f"issues: {len(problems)}"
+    return (f"issues: {len(problems)}" + auth_note).strip()
