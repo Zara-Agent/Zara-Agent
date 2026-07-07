@@ -49,6 +49,12 @@ _PROBE_ATTEMPTS = 3            # within-tick retries (filters transient blips)
 _PROBE_BACKOFF_S = 5.0
 _PROBE_TIMEOUT_S = 20.0
 
+# under-voltage / brownout watchdog (Pi throttle flags)
+_POWER_STATE = Path.home() / ".agent_data" / "power_health.json"
+_POWER_INTERVAL_S = 10 * 60     # how often to read the throttle flags
+_POWER_RENUDGE_S = 3 * 3600     # while power still bad, renudge at most this often
+_VCGENCMD = "/usr/bin/vcgencmd"
+
 
 def _due(now: float) -> bool:
     try:
@@ -333,6 +339,83 @@ async def _auth_watch(now: float) -> str:
     return f" auth-fail({st['fails']})"
 
 
+def _read_throttled() -> int | None:
+    """Raspberry Pi throttling/undervoltage bitmask, or None if unavailable."""
+    import subprocess
+    try:
+        out = subprocess.run([_VCGENCMD, "get_throttled"],
+                             capture_output=True, text=True, timeout=10)
+        return int(out.stdout.strip().split("=", 1)[1], 16)
+    except Exception:
+        return None
+
+
+def _save_power_state(st: dict) -> None:
+    try:
+        _POWER_STATE.parent.mkdir(parents=True, exist_ok=True)
+        _POWER_STATE.write_text(json.dumps(st), encoding="utf-8")
+    except Exception:
+        logger.debug("power watchdog: could not persist state")
+
+
+async def _power_watch(now: float) -> str:
+    """Watch for under-voltage/brownouts. Bits: 0x1 = UV now, 0x10000 = UV has
+    occurred, 0x40000 = throttling has occurred. UV on this box corrupts SSD
+    writes and drops WiFi, so alert loudly. Own 10m gate. Never raises."""
+    try:
+        st = json.loads(_POWER_STATE.read_text(encoding="utf-8"))
+    except Exception:
+        st = {}
+    if now - float(st.get("last_check", 0) or 0) < _POWER_INTERVAL_S:
+        return ""
+    st["last_check"] = now
+
+    val = await asyncio.to_thread(_read_throttled)
+    if val is None:
+        return ""  # not a Pi / vcgencmd missing — stay quiet
+
+    live_uv = bool(val & 0x1)
+    occurred = val & 0xF0000                 # any "has occurred" bit
+    alerted = int(st.get("alerted_occurred", 0))
+
+    # A clean reboot clears the occurred bits — reset memory so the next
+    # brownout after a reboot alerts again.
+    if occurred == 0 and not live_uv:
+        st.update(alerted_occurred=0)
+        st.pop("last_alert", None)
+        _save_power_state(st)
+        return " power-ok"
+
+    new_occurrence = bool(occurred & ~alerted)
+    renudge = live_uv and (now - float(st.get("last_alert", 0) or 0)) >= _POWER_RENUDGE_S
+
+    if new_occurrence or renudge:
+        st["alerted_occurred"] = alerted | occurred
+        st["last_alert"] = now
+        _save_power_state(st)
+        parts = []
+        if live_uv:
+            parts.append("under-voltage RIGHT NOW")
+        if val & 0x10000:
+            parts.append("under-voltage has occurred")
+        if val & 0x40000:
+            parts.append("throttling has occurred")
+        what = "; ".join(parts) or f"throttle flags {hex(val)}"
+        await _notify(
+            "⚡ Pi POWER WARNING — " + what + ".\n"
+            "Under-voltage on this box silently corrupts SSD writes "
+            "(zero-length files / git corruption) and drops WiFi.\n"
+            "Fix: use the official 27W (5V/5A) USB-C supply, and run the USB "
+            "drive off a powered hub (not the Pi). "
+            f"(raw: {hex(val)})",
+            ping_owner=True,
+        )
+        return " power-ALERTED"
+
+    _save_power_state(st)
+    return " power-warn"
+
+
 async def tick() -> str:
     """Cron callable (driven by cron.reminders.tick). Runs the fast
     cloud-auth watchdog every tick (own 30m gate), then the daily-gated
@@ -345,8 +428,14 @@ async def tick() -> str:
     except Exception:
         logger.exception("auth watchdog failed")
 
+    power_note = ""
+    try:
+        power_note = await _power_watch(now)
+    except Exception:
+        logger.exception("power watchdog failed")
+
     if not _due(now):
-        return ("not due" + auth_note).strip()
+        return ("not due" + auth_note + power_note).strip()
     _mark(now)  # mark BEFORE running so a slow check can't double-fire
 
     # Run the blocking probes OFF the event-loop thread. A bare requests.get
@@ -363,9 +452,9 @@ async def tick() -> str:
 
     if not problems:
         logger.info("health check: all green")
-        return ("all green" + auth_note).strip()
+        return ("all green" + auth_note + power_note).strip()
 
     msg = "🩺 health check found issue(s):\n" + "\n".join(f"• {p}" for p in problems)
     await _notify(msg)
     logger.warning("health check: %s", "; ".join(problems))
-    return (f"issues: {len(problems)}" + auth_note).strip()
+    return (f"issues: {len(problems)}" + auth_note + power_note).strip()
