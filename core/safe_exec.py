@@ -152,16 +152,32 @@ def validate(command: str) -> tuple[list[str] | None, str | None]:
         return None, "pip install is disabled (set ZARA_EXEC_ALLOW_INSTALL=1 to enable)."
 
     # Path-escape guard on file-looking argv tokens.
+    def _path_ok(val: str) -> str | None:
+        if ".." in val.split("/") or ".." in val.split("\\"):
+            return f"path traversal ('..') is not allowed: {val!r}"
+        if os.path.isabs(val):
+            try:
+                Path(val).resolve().relative_to(PROJECT_DIR)
+            except Exception:
+                return f"absolute path outside the project dir is not allowed: {val!r}"
+        return None
+
     for tok in argv[1:]:
         if tok.startswith("-"):
+            # A flag can still smuggle a path: --output=/etc/passwd or
+            # --file=../../.agent_env sail past a naive dash-skip. Check
+            # the value half of --flag=value / -x=value forms. (A bare
+            # '-flag' carries no attached path, so it stays exempt.)
+            if "=" in tok:
+                val = tok.split("=", 1)[1]
+                if val:
+                    err = _path_ok(val)
+                    if err:
+                        return None, err
             continue
-        if ".." in tok.split("/") or ".." in tok.split("\\"):
-            return None, f"path traversal ('..') is not allowed: {tok!r}"
-        if os.path.isabs(tok):
-            try:
-                Path(tok).resolve().relative_to(PROJECT_DIR)
-            except Exception:
-                return None, f"absolute path outside the project dir is not allowed: {tok!r}"
+        err = _path_ok(tok)
+        if err:
+            return None, err
     return argv, None
 
 
