@@ -1633,8 +1633,14 @@ async def _tts(text: str, out_path: Path) -> bool:
         logger.warning("tts edge-tts failed: %s", e)
         return False
     try:
-        subprocess.run(["ffmpeg", "-y", "-i", str(mp3), "-c:a", "libopus",
-                        "-b:a", "96k", str(out_path)], capture_output=True, timeout=30)
+        # ffmpeg transcode is blocking (up to 30s) — run it in a thread so it
+        # never stalls the Discord event loop / heartbeat. Every other blocking
+        # call in this file is offloaded the same way; this one was the last
+        # sync call left directly on an async def.
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, lambda: subprocess.run(
+            ["ffmpeg", "-y", "-i", str(mp3), "-c:a", "libopus",
+             "-b:a", "96k", str(out_path)], capture_output=True, timeout=30))
     except Exception:  # noqa: BLE001
         pass
     try:
