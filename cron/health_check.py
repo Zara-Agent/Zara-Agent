@@ -221,6 +221,35 @@ def _fmt_dur(secs: float) -> str:
     return f"{h}h {m}m" if h else f"{m}m"
 
 
+# The daemon runs with HOME=/opt/zara-data, so its cloud identity lives
+# there; fall back to the interactive HOME. Cloud auth on this build is
+# device-signin only (OLLAMA_API_KEY is ignored for serving — verified), and
+# the signin de-authorizes server-side every day or two, so make recovery a
+# single tap: the connect URL is just name + base64(public key), exactly what
+# `ollama signin` prints, computed here without spawning the TUI.
+_DAEMON_PUBKEY_CANDIDATES = (
+    Path("/opt/zara-data/.ollama/id_ed25519.pub"),
+    Path.home() / ".ollama" / "id_ed25519.pub",
+)
+
+
+def _signin_url() -> str:
+    """Best-effort ollama.com device re-auth URL. '' if the key isn't found."""
+    import base64
+    import getpass
+    for p in _DAEMON_PUBKEY_CANDIDATES:
+        try:
+            pub = p.read_text(encoding="utf-8").strip()
+        except Exception:
+            continue
+        if pub.startswith("ssh-"):
+            # ollama emits standard base64 with the padding stripped; match it
+            # exactly so the link authorizes.
+            key = base64.b64encode(pub.encode()).decode().rstrip("=")
+            return f"https://ollama.com/connect?name={getpass.getuser()}&key={key}"
+    return ""
+
+
 async def _notify(text: str, *, ping_owner: bool = False) -> None:
     """Best-effort fan-out to Owner on Telegram AND Discord. Never raises."""
     try:
@@ -274,12 +303,14 @@ async def _auth_watch(now: float) -> str:
         st["down_since"] = float(st.get("first_fail", now) or now)
         st["last_alert"] = now
         _save_auth_state(st)
+        link = _signin_url()
+        fix = (f"👉 Re-auth (log into ollama.com first, then tap): {link}"
+               if link else "Fix: run `ollama signin` on the Pi.")
         await _notify(
             "🚨 Zara is DOWN — cloud models unreachable.\n"
             f"Reason: {reason}\n"
             "Every reply and the morning briefing fail until this is fixed.\n"
-            "Fix: on the Pi (Termius) run  `ollama signin`  and open the link "
-            "it prints, or re-approve the device at ollama.com.",
+            f"{fix}",
             ping_owner=True,
         )
         return " auth-DOWN-alerted"
@@ -288,9 +319,12 @@ async def _auth_watch(now: float) -> str:
         st["last_alert"] = now
         _save_auth_state(st)
         down = _fmt_dur(now - float(st.get("down_since", now) or now))
+        link = _signin_url()
+        fix = (f"👉 Re-auth: {link}" if link
+               else "Run `ollama signin` on the Pi to restore.")
         await _notify(
             f"🚨 Zara still DOWN (~{down}) — cloud models unreachable.\n"
-            f"Reason: {reason}\nRun  `ollama signin`  on the Pi to restore.",
+            f"Reason: {reason}\n{fix}",
             ping_owner=True,
         )
         return " auth-still-down"
