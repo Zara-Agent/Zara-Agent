@@ -1556,6 +1556,13 @@ async def _morning_briefing():
     rem = _briefing_reminders_today()
     if rem:
         parts.append("\n⏰ **Scheduled reminders:**\n" + rem)
+    try:
+        from core.tasks import pending_lines as _pending_tasks
+        _tk = _pending_tasks()
+        if _tk:
+            parts.append("\n📝 **Today's tasks:**\n" + "\n".join(f"• {t}" for t in _tk))
+    except Exception:
+        pass
     gh = await loop.run_in_executor(None, _briefing_github)
     if gh:
         parts.append(f"\n🐙 **GitHub:** {gh}")

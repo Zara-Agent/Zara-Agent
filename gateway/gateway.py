@@ -1551,6 +1551,8 @@ def _builtin_skills() -> list[Skill]:
     # never breaks gateway construction.
     from tools.n8n_tools import n8n_list_workflows_fn, n8n_run_workflow_fn
     from tools.price_tools import track_price_fn, untrack_price_fn, price_watches_fn
+    from tools.research_tools import book_lookup_fn, shop_search_fn
+    from tools.task_tools import add_task_fn, list_tasks_fn, complete_task_fn, clear_tasks_fn
     from tools.resume_tools import build_resume_fn, update_resume_fn
     from tools.career_tools import draft_application_fn, interview_prep_fn
     from tools.notion_tools import (
@@ -1633,6 +1635,24 @@ def _builtin_skills() -> list[Skill]:
         Skill("price_watches", "List everything on Owner's price watchlist with current + lowest seen prices.",
               {"properties": {}, "required": []},
               price_watches_fn, category="shopping", always_on=True, tags=["price", "list", "watchlist", "deals"]),
+        Skill("shop_search", "Search online shops for a product and return options with prices and links (Amazon, Flipkart, Smartprix, etc.). Use when Owner wants the price of / where to buy / options for a product, e.g. 'boAt 255 neckband kitne ka', 'good earbuds under 2000'. Returns a shortlist; you then recommend the best picks.",
+              {"properties": {"query": {"type": "string", "description": "the product to search for"}}, "required": ["query"]},
+              shop_search_fn, category="shopping", always_on=True, tags=["shopping", "product", "price", "buy", "amazon", "flipkart", "deal"]),
+        Skill("book_lookup", "Look up a book (author, year, rating, buy link) via OpenLibrary. Use when Owner asks about a book — details, is it good, who wrote it, where to buy. Pass title and/or author.",
+              {"properties": {"query": {"type": "string", "description": "book title and/or author"}}, "required": ["query"]},
+              book_lookup_fn, category="research", always_on=True, tags=["book", "books", "read", "author", "openlibrary"]),
+        Skill("add_task", "Add one or more items to Owner's daily to-do list. Use whenever he says what he needs/plans/wants to do — 'aaj ye karna hai', 'add task X', 'ye mere kaam hain: a, b, c'. Pass task='...' (multiple allowed via newlines/semicolons) or tasks=[...]. These appear in his morning briefing.",
+              {"properties": {"task": {"type": "string"}, "tasks": {"type": "array", "items": {"type": "string"}}}, "required": []},
+              add_task_fn, category="tasks", always_on=True, tags=["task", "todo", "to-do", "kaam", "plan", "list", "add"]),
+        Skill("list_tasks", "Show Owner's current to-do list (pending items).",
+              {"properties": {"include_done": {"type": "boolean", "default": False}}, "required": []},
+              list_tasks_fn, category="tasks", always_on=True, tags=["task", "todo", "list", "kaam", "show"]),
+        Skill("complete_task", "Mark a task as done — by its #id or matching text. Use when Owner says he finished/did something on his list.",
+              {"properties": {"task": {"type": "string"}}, "required": ["task"]},
+              complete_task_fn, category="tasks", always_on=True, tags=["task", "done", "complete", "finished", "hogaya"]),
+        Skill("clear_tasks", "Clear tasks. which='done' (default) removes completed; which='all' wipes the whole list.",
+              {"properties": {"which": {"type": "string", "enum": ["done", "all"]}}, "required": []},
+              clear_tasks_fn, category="tasks", always_on=False, tags=["task", "clear", "reset"]),
         Skill("n8n_list_workflows", "List the automation workflows in Owner's n8n instance (name, id, active/inactive). Use when Owner asks what automations exist.",
               {"properties": {}, "required": []},
               n8n_list_workflows_fn, category="automation", always_on=False, tags=["n8n", "automation", "workflow", "list"]),

@@ -3,6 +3,7 @@ web_utils.py — Web pipeline: fetch, HTML→Markdown, DuckDuckGo search,
                Ollama-based summarisation.
 """
 import logging
+import os
 import re
 import time
 from typing import Dict
@@ -271,6 +272,62 @@ def _format_search_items(query: str, items: list[dict]) -> str:
     return f"🔍 Search: '{query}'\n\n" + "\n\n".join(lines)
 
 
+def _ddg_search(query: str, num_results: int = 5) -> list[dict]:
+    """Real general-web search via DuckDuckGo (ddgs lib). Primary backend for
+    product/book/how-to queries that News+Wikipedia cannot answer. No API key."""
+    from ddgs import DDGS
+    out: list[dict] = []
+    for r in DDGS().text(query, max_results=num_results):
+        url = r.get("href", "")
+        out.append({
+            "title": r.get("title", "") or url,
+            "url": url,
+            "source": (urlparse(url).hostname or "web").replace("www.", ""),
+            "date": "",
+            "snippet": r.get("body", ""),
+        })
+    return out
+
+
+def _brave_search(query: str, num_results: int = 5) -> list[dict]:
+    """Optional premium backend: Brave Search API. Used automatically when
+    BRAVE_API_KEY is set in the env (free tier ~2000 queries/mo). More reliable
+    than scraping if DDG ever rate-limits. Returns [] with no key."""
+    key = os.environ.get("BRAVE_API_KEY", "").strip()
+    if not key:
+        return []
+    r = requests.get(
+        "https://api.search.brave.com/res/v1/web/search",
+        params={"q": query, "count": num_results},
+        headers={"X-Subscription-Token": key, "Accept": "application/json"},
+        timeout=15)
+    data = (r.json().get("web", {}) or {}).get("results", []) or []
+    out: list[dict] = []
+    for d in data[:num_results]:
+        url = d.get("url", "")
+        out.append({
+            "title": d.get("title", "") or url,
+            "url": url,
+            "source": (urlparse(url).hostname or "web").replace("www.", ""),
+            "date": "",
+            "snippet": re.sub(r"<[^>]+>", "", d.get("description", "") or ""),
+        })
+    return out
+
+
+def _web_backend(query: str, num_results: int = 5) -> list[dict]:
+    """General-web results: prefer Brave (if a key is set), else the keyless
+    DuckDuckGo (ddgs) backend."""
+    if os.environ.get("BRAVE_API_KEY", "").strip():
+        try:
+            items = _brave_search(query, num_results)
+            if items:
+                return items
+        except Exception as e:
+            logger.warning(f"search: brave backend failed, using ddg: {e}")
+    return _ddg_search(query, num_results)
+
+
 def search_structured(query: str, num_results: int = 5) -> list[dict]:
     """Blend two free, reliable backends — Google News RSS (current events)
     and Wikipedia (authoritative/evergreen) — ordered by the query's intent,
@@ -294,7 +351,14 @@ def search_structured(query: str, num_results: int = 5) -> list[dict]:
     except Exception as e:
         logger.warning(f"search: wikipedia backend failed: {e}")
 
-    ordered = (news_items + wiki_items) if is_news else (wiki_items + news_items)
+    web_items: list[dict] = []
+    try:
+        web_items = _web_backend(query, num_results)
+    except Exception as e:
+        logger.warning(f"search: ddg backend failed: {e}")
+
+    # Real web results lead general/product/book queries; news leads news queries.
+    ordered = (news_items + web_items + wiki_items) if is_news else (web_items + wiki_items + news_items)
 
     # De-dup by url (fallback title) preserving order, then cap.
     seen: set = set()

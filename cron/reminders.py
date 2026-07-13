@@ -122,7 +122,8 @@ def add_reminder(chat_id: int, schedule: str, text: str) -> dict:
     """
     if not text or not text.strip():
         raise ValueError("reminder text is empty")
-    schedule = (schedule or "").strip()
+    from cron.nl_schedule import normalize_schedule
+    schedule = normalize_schedule((schedule or "").strip())
     oneshot = _parse_oneshot(schedule)   # raises CronError on bad @at
     if oneshot is not None:
         next_fire = oneshot

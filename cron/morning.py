@@ -170,6 +170,24 @@ def _get_client():
         return None
 
 
+def _split_msg(text: str, limit: int = 4000):
+    """Split a long briefing into <=limit-char chunks on line boundaries
+    (Telegram caps a single message at 4096)."""
+    if len(text) <= limit:
+        return [text]
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > limit:
+            if cur:
+                chunks.append(cur)
+            cur = line
+        else:
+            cur = (cur + "\n" + line) if cur else line
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 async def maybe_send(memory) -> str:
     """Send the briefing if it's past briefing time and none was sent
     today. Returns a short status note for the cron log ('' = no-op).
@@ -207,14 +225,37 @@ async def maybe_send(memory) -> str:
             loop.run_in_executor(None, _overnight_agent_results),
             loop.run_in_executor(None, _shared_sections_safe),
         )
-        raw = _compose_raw(reflection, weather, reminders, results, shared)
-        text = await loop.run_in_executor(None, _rephrase_blocking, raw)
-        await client.send_message(chat_id, f"🌅 {text}")
+        try:
+            from core.tasks import pending_lines as _pending
+            tasks_lines = _pending()
+        except Exception:
+            tasks_lines = []
+        # Warm Hinglish greeting from gemma over the soft bits (reflection +
+        # weather), then the FULL structured detail appended verbatim so nothing
+        # is lost. The old path fed EVERYTHING to gemma with an "a chat message"
+        # cap, so it shrank the whole briefing — that is why TG looked tiny next
+        # to Discord's detailed one.
+        intro_raw = "\n\n".join(x for x in [reflection, weather] if x) or "Good morning!"
+        text = await loop.run_in_executor(None, _rephrase_blocking, intro_raw)
+        detail = []
+        if tasks_lines:
+            detail.append("📝 Today's tasks:\n" + "\n".join(f"• {t}" for t in tasks_lines))
+        if reminders:
+            detail.append("⏰ Today's reminders:\n" + "\n".join(f"• {r}" for r in reminders))
+        if results:
+            detail.append("✅ Finished overnight:\n" + "\n".join(f"• {r}" for r in results))
+        for _title, _lines in (shared or []):
+            detail.append(f"{_title}:\n" + "\n".join(f"• {l}" for l in _lines))
+        msg = f"🌅 {text}"
+        if detail:
+            msg += "\n\n" + "\n\n".join(detail)
+        for _chunk in _split_msg(msg):
+            await client.send_message(chat_id, _chunk)
         try:
             memory.add(chat_id, "assistant", f"[Morning briefing] {text}")
         except Exception:
             pass
-        logger.info(f"morning: briefing sent to {chat_id} ({len(text)} chars)")
+        logger.info(f"morning: briefing sent to {chat_id} ({len(msg)} chars)")
         return " briefing-sent"
     except Exception as e:
         logger.exception(f"morning briefing failed: {e}")
