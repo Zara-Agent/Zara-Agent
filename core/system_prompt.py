@@ -15,7 +15,7 @@ import requests
 from core.config import ZARA_URL, DATA_DIR
 
 # ── Zara mode cache ───────────────────────────────────────────────────────────
-_zara_mode_cache = {"mode": "friday", "ts": 0}
+_zara_mode_cache = {"mode": "casual", "ts": 0}
 
 
 def get_zara_mode() -> Tuple[str, int]:
@@ -25,7 +25,7 @@ def get_zara_mode() -> Tuple[str, int]:
         mode_file = Path(DATA_DIR) / "zara_mode.json"
         if mode_file.exists():
             data = json.loads(mode_file.read_text())
-            return data.get("mode", "friday"), 0
+            return data.get("mode", "casual"), 0
     except Exception:
         pass
 
@@ -36,7 +36,7 @@ def get_zara_mode() -> Tuple[str, int]:
     try:
         r = requests.get(f"{ZARA_URL}/api/mode", timeout=2)
         d = r.json()
-        mode = d.get("mode", "friday")
+        mode = d.get("mode", "casual")
         _zara_mode_cache.update({
             "mode":        mode,
             "ts":          now,
@@ -247,7 +247,28 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
 
     ecc_rules = load_ecc_rules()
 
-    return base_replaced + "\n\n" + overlay_replaced + base_caps + ecc_rules + german_replaced
+    recent_updates = load_recent_updates()
+    return base_replaced + "\n\n" + overlay_replaced + base_caps + recent_updates + ecc_rules + german_replaced
+
+
+
+def load_recent_updates() -> str:
+    """Injects the real, dated changelog so Zara answers "what was your last update"
+    with actual shipped changes instead of hallucinating old persona flavour."""
+    try:
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(base, ".memory", "changelog.md")
+        text = Path(path).read_text(encoding="utf-8").strip()
+        if not text:
+            return ""
+        return (
+            "\n\n---\n"
+            "## FACTUAL RECENT UPDATES (authoritative -- cite these verbatim when asked "
+            "'what changed', 'your last/latest update', or what you can now do)\n"
+            + text + "\n"
+        )
+    except Exception:
+        return ""
 
 
 def load_ecc_rules() -> str:
