@@ -1905,12 +1905,18 @@ async def _scheduler():
             "briefing-08:00": ("08:00", _morning_briefing),
             "proactive-13:00": ("13:00", _proactive),
             "proactive-19:00": ("19:00", _proactive)}
+    # Self-initiated outreach — silenced by /proactive off (reads the live flag).
+    proactive_jobs = set(jobs)
+    import core.config as _cfg
     while True:
         try:
             now = datetime.datetime.now()
             today, hm = now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
             for key, (slot, fn) in jobs.items():
                 if hm == slot and _sched_fired.get(key) != today:
+                    if key in proactive_jobs and not _cfg.PROACTIVE_ENABLED:
+                        logger.info("scheduler: skipping %s (proactive off)", key)
+                        continue  # don't mark fired; re-enabling can let it run
                     _sched_fired[key] = today
                     logger.info("scheduler: firing %s", key)
                     asyncio.create_task(fn())
