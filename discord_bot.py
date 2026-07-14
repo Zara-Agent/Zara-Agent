@@ -1520,68 +1520,19 @@ async def _morning_briefing():
     ch = _find_channel(_clients.get("zara"), "general")
     if ch is None:
         return
-    loop = asyncio.get_event_loop()
-    parts = ["☀️ **Good morning, Owner!**",
-             f"📅 {datetime.datetime.now().strftime('%A, %d %B %Y')}"]
-    w = await loop.run_in_executor(None, _briefing_weather)
-    if w:
-        parts.append(f"🌤️ {w}")
-    # Apple Calendar/Reminders sent by the iPhone shortcut (consumed once);
-    # when present they take precedence over the iCal/Discord fallbacks.
-    pl = {}
+    reflection = ""
     try:
-        import json as _j
-        pp = Path(DATA_DIR) / "morning_payload.json"
-        if pp.exists():
-            pl = _j.loads(pp.read_text())
-            pp.unlink(missing_ok=True)
-    except Exception:
-        pl = {}
-
-    def _fmt(v):
-        if isinstance(v, list):
-            return "\n".join(f"• {str(x).strip()}" for x in v if str(x).strip())
-        return str(v).strip()
-
-    ev = pl.get("events")
-    if ev:
-        parts.append("\n📆 **Today's calendar:**\n" + _fmt(ev))
-    else:
-        cal = await loop.run_in_executor(None, _briefing_calendar)
-        if cal:
-            parts.append("\n📆 **Today's calendar:**\n" + cal)
-    arem = pl.get("reminders")
-    if arem:
-        parts.append("\n✅ **Reminders:**\n" + _fmt(arem))
-    rem = _briefing_reminders_today()
-    if rem:
-        parts.append("\n⏰ **Scheduled reminders:**\n" + rem)
-    try:
-        from core.tasks import pending_lines as _pending_tasks
-        _tk = _pending_tasks()
-        if _tk:
-            parts.append("\n📝 **Today's tasks:**\n" + "\n".join(f"• {t}" for t in _tk))
-    except Exception:
-        pass
-    gh = await loop.run_in_executor(None, _briefing_github)
-    if gh:
-        parts.append(f"\n🐙 **GitHub:** {gh}")
-    try:
-        from core.briefing import shared_sections
-        for _title, _lines in await loop.run_in_executor(None, shared_sections):
-            parts.append(f"\n**{_title}:**\n"
-                         + "\n".join(f"\u2022 {l}" for l in _lines))
-    except Exception as e:  # noqa: BLE001
-        logger.warning("briefing shared sections failed: %s", e)
-    try:
-        import agents.subagent_base as sab
-        res = await sab.SubAgentRunner.run(
-            "ml_intern", "Give 3 short bullets of the most important AI/ML news "
-            "from the last day, each with a source link.", {"gateway": _gw}, None)
-        if res.output:
-            parts.append("\n🗞️ **AI/ML news:**\n" + res.output)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("briefing news failed: %s", e)
+        reflection = _gw.memory._meta_get(DISCORD_CHAT_ID, "morning_reflection", "") or ""
+        if reflection:
+            _gw.memory._meta_set(DISCORD_CHAT_ID, "morning_reflection", "")
+    except Exception:  # noqa: BLE001
+        reflection = ""
+    from core.briefing import compose_briefing
+    intro, sections = await compose_briefing(gateway=_gw, reflection=reflection)
+    parts = [f"\U0001F305 {intro}",
+             f"\U0001F4C5 {datetime.datetime.now().strftime('%A, %d %B %Y')}"]
+    for _title, _body in sections:
+        parts.append(f"\n**{_title}:**\n{_body}")
     await _send(ch, "\n".join(parts))
 
 

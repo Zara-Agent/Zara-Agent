@@ -218,37 +218,12 @@ async def maybe_send(memory) -> str:
         except Exception:
             pass
 
-        loop = asyncio.get_event_loop()
-        weather, reminders, results, shared = await asyncio.gather(
-            loop.run_in_executor(None, _weather_line),
-            loop.run_in_executor(None, _todays_reminders, chat_id),
-            loop.run_in_executor(None, _overnight_agent_results),
-            loop.run_in_executor(None, _shared_sections_safe),
-        )
-        try:
-            from core.tasks import pending_lines as _pending
-            tasks_lines = _pending()
-        except Exception:
-            tasks_lines = []
-        # Warm Hinglish greeting from gemma over the soft bits (reflection +
-        # weather), then the FULL structured detail appended verbatim so nothing
-        # is lost. The old path fed EVERYTHING to gemma with an "a chat message"
-        # cap, so it shrank the whole briefing — that is why TG looked tiny next
-        # to Discord's detailed one.
-        intro_raw = "\n\n".join(x for x in [reflection, weather] if x) or "Good morning!"
-        text = await loop.run_in_executor(None, _rephrase_blocking, intro_raw)
-        detail = []
-        if tasks_lines:
-            detail.append("📝 Today's tasks:\n" + "\n".join(f"• {t}" for t in tasks_lines))
-        if reminders:
-            detail.append("⏰ Today's reminders:\n" + "\n".join(f"• {r}" for r in reminders))
-        if results:
-            detail.append("✅ Finished overnight:\n" + "\n".join(f"• {r}" for r in results))
-        for _title, _lines in (shared or []):
-            detail.append(f"{_title}:\n" + "\n".join(f"• {l}" for l in _lines))
-        msg = f"🌅 {text}"
-        if detail:
-            msg += "\n\n" + "\n\n".join(detail)
+        from core.briefing import compose_briefing
+        intro, sections = await compose_briefing(reflection=reflection, include_news=True)
+        text = intro
+        msg = f"\U0001F305 {intro}"
+        for _title, _body in sections:
+            msg += f"\n\n{_title}:\n{_body}"
         for _chunk in _split_msg(msg):
             await client.send_message(chat_id, _chunk)
         try:

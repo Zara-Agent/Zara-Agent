@@ -127,3 +127,234 @@ def shared_sections() -> list[tuple[str, list[str]]]:
         if lines:
             out.append((title, lines))
     return out
+
+
+# ── unified morning-briefing composer ────────────────────────────────────────
+# Both surfaces render this identical section list so the two briefings can't
+# drift: Telegram (cron/morning.py) and Discord (discord_bot._morning_briefing).
+_OVERNIGHT_LOOKBACK_H = 16
+_OVERNIGHT_MARKER = "finished a delegated task"
+
+
+def rephrase_intro(raw: str) -> str:
+    """One gemma call to say the soft intro (reflection + weather) in Zara's
+    warm Hinglish voice. Falls back to the raw text on any failure."""
+    import json as _json
+    from urllib.request import Request, urlopen
+    try:
+        from core.config import OLLAMA_URL, MODEL
+        payload = _json.dumps({
+            "model": MODEL,
+            "messages": [
+                {"role": "system", "content": (
+                    "You are Zara, Owner's warm, playful AI companion. He chats "
+                    "with you in Hinglish. Turn the briefing notes below into a "
+                    "short good-morning message in your own natural voice "
+                    "(Hinglish welcome). Do not invent facts, events or "
+                    "reminders that are not in the notes. No asterisk actions. "
+                    "Under 120 words.")},
+                {"role": "user", "content": raw},
+            ],
+            "stream": False,
+            "options": {"temperature": 0.7, "num_ctx": 4096},
+        }).encode("utf-8")
+        req = Request(OLLAMA_URL, data=payload,
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=90) as resp:
+            body = _json.loads(resp.read().decode("utf-8"))
+        text = (body.get("message", {}) or {}).get("content", "").strip()
+        return text or raw
+    except Exception as e:  # noqa: BLE001
+        logger.warning("briefing: intro rephrase failed: %s", e)
+        return raw
+
+
+def calendar_today() -> str:
+    """Today's events from the Google Calendar private iCal URL (no OAuth)."""
+    try:
+        from core.config import CAL_ICAL_URL
+    except Exception:
+        return ""
+    if not CAL_ICAL_URL:
+        return ""
+    import requests, datetime as _dt, re
+    try:
+        txt = requests.get(CAL_ICAL_URL, timeout=15).text
+    except Exception as e:  # noqa: BLE001
+        logger.warning("briefing: calendar fetch failed: %s", e)
+        return ""
+    txt = txt.replace("\r\n", "\n").replace("\n ", "")  # unfold folded lines
+    today = _dt.date.today()
+    events = []
+    for block in txt.split("BEGIN:VEVENT")[1:]:
+        block = block.split("END:VEVENT")[0]
+        ms = re.search(r"\nDTSTART[^:\n]*:([0-9TZ]+)", block)
+        if not ms:
+            continue
+        raw = ms.group(1)
+        try:
+            d = _dt.datetime.strptime(raw[:8], "%Y%m%d").date()
+        except Exception:
+            continue
+        if d != today:
+            continue
+        tm = ""
+        if "T" in raw and len(raw) >= 13:
+            try:
+                dt = _dt.datetime.strptime(raw[:15], "%Y%m%dT%H%M%S")
+                if raw.endswith("Z"):  # UTC -> local (Asia/Kolkata +5:30)
+                    dt += _dt.timedelta(hours=5, minutes=30)
+                tm = dt.strftime("%H:%M")
+            except Exception:
+                tm = ""
+        msum = re.search(r"\nSUMMARY[^:\n]*:(.*)", block)
+        summary = (msum.group(1).strip() if msum else "(event)")
+        events.append((tm or "99:99", summary))
+    if not events:
+        return ""
+    events.sort()
+    return "\n".join(f"\u2022 {(t + ' \u2014 ') if t != '99:99' else ''}{s}"
+                      for t, s in events)
+
+
+def github_summary() -> str:
+    """Unread GitHub notification count line (env token)."""
+    token = os.environ.get("GITHUB_MEMORY_TOKEN", "")
+    if not token:
+        return ""
+    import requests
+    try:
+        r = requests.get("https://api.github.com/notifications",
+                         headers={"Authorization": f"Bearer {token}",
+                                  "Accept": "application/vnd.github+json",
+                                  "User-Agent": "zara-briefing"},
+                         params={"all": "false", "per_page": 50}, timeout=20)
+        if r.status_code == 200:
+            n = len(r.json())
+            return (f"{n} unread notification(s) \u2014 see #projects"
+                    if n else "all caught up \u2705")
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def overnight_results() -> list:
+    """Sub-agent results delivered in the last ~16h (overnight)."""
+    import datetime as _dt
+    try:
+        from memory_layer.store import Store
+        store = Store()
+        cutoff = _dt.datetime.now() - _dt.timedelta(hours=_OVERNIGHT_LOOKBACK_H)
+        days = {cutoff.strftime("%Y-%m-%d"), _dt.datetime.now().strftime("%Y-%m-%d")}
+        out = []
+        for day in sorted(days):
+            for e in store.iter_entries(day):
+                if _OVERNIGHT_MARKER in (e.preview or ""):
+                    out.append(e.preview.strip())
+        return out[-5:]
+    except Exception as e:  # noqa: BLE001
+        logger.debug("briefing: overnight read failed: %s", e)
+        return []
+
+
+def todays_reminders() -> list:
+    """Union of the Telegram (cron) and Discord reminder stores due in the
+    next 24h, as bullet 'HH:MM - text' lines, so both briefings match."""
+    import time, datetime as _dt, json as _json
+    now = time.time()
+    end = now + 86400
+    merged = {}  # (hm, text) -> next_fire  (dedupes identical entries)
+
+    def _take(items):
+        for r in items or []:
+            nf = r.get("next_fire") or 0
+            if r.get("enabled", True) and now <= nf <= end:
+                hm = _dt.datetime.fromtimestamp(nf).strftime("%H:%M")
+                merged[(hm, (r.get("text") or "").strip())] = nf
+
+    try:
+        from cron.reminders import list_reminders
+        _take(list_reminders())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from core.config import DATA_DIR
+        p = Path(DATA_DIR) / "discord_reminders.json"
+        _take(_json.loads(p.read_text()) if p.exists() else [])
+    except Exception:  # noqa: BLE001
+        pass
+    return [f"\u2022 {hm} \u2014 {txt}"
+            for (hm, txt), nf in sorted(merged.items(), key=lambda kv: kv[1])]
+
+
+def _tasks_lines() -> list:
+    try:
+        from core.tasks import pending_lines
+        return pending_lines()
+    except Exception:  # noqa: BLE001
+        return []
+
+
+async def _noop_str() -> str:
+    return ""
+
+
+async def _ai_news_bullets(gateway=None) -> str:
+    """3 short AI/ML news bullets with source links via the ml_intern agent."""
+    try:
+        import agents.subagent_base as sab
+        try:
+            import agents.ml_intern_agent  # noqa: F401  (ensure it self-registers)
+        except Exception:
+            pass
+        ctx = {"gateway": gateway} if gateway is not None else {}
+        res = await sab.SubAgentRunner.run(
+            "ml_intern", "Give 3 short bullets of the most important AI/ML news "
+            "from the last day, each with a source link.", ctx, None)
+        out = (getattr(res, "output", "") or "").strip()
+        if getattr(res, "status", "") == "error" or out[:6].lower() in ("error:", "[error"):
+            return ""  # a failed news fetch omits the section, never dumps an error
+        return out
+    except Exception as e:  # noqa: BLE001
+        logger.warning("briefing: news failed: %s", e)
+        return ""
+
+
+async def compose_briefing(*, gateway=None, reflection: str = "",
+                           include_news: bool = True):
+    """Build the unified morning briefing. Returns (intro, sections): intro is
+    the warm Hinglish greeting, sections is an ordered list of (title, body)
+    tuples. Both Telegram and Discord render this identically."""
+    import asyncio
+    loop = asyncio.get_event_loop()
+    weather = await loop.run_in_executor(None, weather_line)
+    intro_raw = "\n\n".join(x for x in [reflection, weather] if x) or "Good morning!"
+    intro, tasks, reminders, overnight, cal, gh, shared, news = await asyncio.gather(
+        loop.run_in_executor(None, rephrase_intro, intro_raw),
+        loop.run_in_executor(None, _tasks_lines),
+        loop.run_in_executor(None, todays_reminders),
+        loop.run_in_executor(None, overnight_results),
+        loop.run_in_executor(None, calendar_today),
+        loop.run_in_executor(None, github_summary),
+        loop.run_in_executor(None, shared_sections),
+        _ai_news_bullets(gateway) if include_news else _noop_str(),
+    )
+    sections = []
+    if tasks:
+        sections.append(("\U0001F4DD Today's tasks",
+                         "\n".join(f"\u2022 {t}" for t in tasks)))
+    if reminders:
+        sections.append(("\u23F0 Reminders", "\n".join(reminders)))
+    if overnight:
+        sections.append(("\u2705 Finished overnight",
+                         "\n".join(f"\u2022 {r}" for r in overnight)))
+    if cal:
+        sections.append(("\U0001F4C6 Today's calendar", cal))
+    if gh:
+        sections.append(("\U0001F419 GitHub", gh))
+    for title, lines in (shared or []):
+        if lines:
+            sections.append((title, "\n".join(f"\u2022 {l}" for l in lines)))
+    if news:
+        sections.append(("\U0001F5DE\uFE0F AI/ML news", news))
+    return intro, sections
