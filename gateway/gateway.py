@@ -1553,7 +1553,8 @@ def _builtin_skills() -> list[Skill]:
     from tools.price_tools import track_price_fn, untrack_price_fn, price_watches_fn
     from tools.research_tools import book_lookup_fn, shop_search_fn
     from tools.task_tools import add_task_fn, list_tasks_fn, complete_task_fn, clear_tasks_fn
-    from tools.resume_tools import build_resume_fn, update_resume_fn
+    from tools.resume_tools import (build_resume_fn, tailor_resume_fn,
+                                     update_resume_fn)
     from tools.career_tools import draft_application_fn, interview_prep_fn
     from tools.notion_tools import (
         notion_search_fn, notion_read_fn, notion_create_fn, notion_append_fn, notion_save_fn,
@@ -1623,6 +1624,9 @@ def _builtin_skills() -> list[Skill]:
         Skill("build_resume", "Regenerate Owner's resume PDF from his stored resume data and send it to the chat. Use when he asks for his resume / to rebuild or re-send it.",
               {"properties": {}, "required": []},
               build_resume_fn, category="career", always_on=True, tags=["resume", "cv", "job", "pdf"]),
+        Skill("tailor_resume", "Tailor Owner's resume to ONE specific job and send him the tailored PDF. Use whenever he sends a job link/posting or asks for a resume 'for this job'. Pass job_url for a link, or jd_text if he pasted the description. Only re-angles real facts from his resume — never invents experience, and never applies to the job.",
+              {"properties": {"job_url": {"type": "string"}, "jd_text": {"type": "string"}, "title": {"type": "string"}}, "required": []},
+              tailor_resume_fn, category="career", always_on=True, tags=["resume", "cv", "job", "tailor", "pdf"]),
         Skill("update_resume", "Update one field of Owner's resume then rebuild+send it. field = phone/email/location/summary/linkedin/github/name (value replaces it), or field='open_source' (value is appended as a new Open Source bullet, e.g. a merged PR). Use when he says things like 'add my phone 98...', 'add this LangChain PR <link>', 'update my summary to ...'.",
               {"properties": {"field": {"type": "string"}, "value": {"type": "string"}}, "required": ["field", "value"]},
               update_resume_fn, category="career", always_on=True, tags=["resume", "cv", "update", "edit"]),

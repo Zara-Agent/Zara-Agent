@@ -537,6 +537,72 @@ def _make_router() -> web.RouteTableDef:
         logger.info(f"Webhook: delivered file to Telegram — {os.path.basename(path)}")
         return web.json_response({"ok": True, "delivered": os.path.basename(path)})
 
+    @router.post("/resume/tailor")
+    async def resume_tailor(request: web.Request):
+        """Tailor Owner's resume to one job and send him the PDF on Telegram.
+
+        Called by the n8n "Resume Tailor" workflow — n8n owns the flow (Telegram
+        link in, Job Scan matches, fetching the posting), but it can't run
+        tectonic or the telethon client, so the compile + delivery live here.
+
+        Body: {"job_url": "...", | "jd_text": "...",
+               "title": "optional label", "deliver": true}
+        Never applies to anything; it produces a PDF for Owner to send himself.
+        """
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+
+        job_url = (data.get("job_url") or "").strip()
+        jd_text = (data.get("jd_text") or "").strip()
+        title = (data.get("title") or "").strip()
+        deliver = data.get("deliver", True)
+        if not job_url and not jd_text:
+            return web.json_response(
+                {"error": "job_url or jd_text required"}, status=400)
+
+        # Fetching, the LLM call and 1-3 LaTeX passes are all blocking and can
+        # take ~20s — keep them off the webhook's event loop.
+        import asyncio
+        loop = asyncio.get_event_loop()
+        try:
+            from core.resume_tailor import tailor_and_build
+            res = await loop.run_in_executor(
+                None, lambda: tailor_and_build(jd_text=jd_text, job_url=job_url))
+        except Exception as e:
+            logger.exception("resume/tailor failed")
+            return web.json_response({"error": str(e)}, status=500)
+
+        out = {"ok": True, "pdf": res["pdf"], "notes": res["notes"],
+               "tailored": res["tailored"], "delivered": False}
+        if not deliver:
+            return web.json_response(out)
+
+        client = _state["telethon_client"]
+        owner_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else None
+        if not client or not owner_id:
+            out["error"] = "telegram client unavailable"
+            return web.json_response(out, status=503)
+        head = f"\U0001F4C4 Resume tailored for {title or 'this role'}"
+        if job_url:
+            head += f"\n{job_url}"
+        if res["notes"]:
+            head += f"\n\n{res['notes']}"
+        head += "\n\n(you apply \u2014 I never send applications)"
+        try:
+            await client.send_file(owner_id, res["pdf"],
+                                   caption=head[:1024])
+            out["delivered"] = True
+        except Exception as e:
+            logger.exception("resume/tailor delivery failed")
+            out["error"] = str(e)
+            return web.json_response(out, status=500)
+        logger.info("Webhook: delivered tailored resume (%s)", title or job_url)
+        return web.json_response(out)
+
     @router.get("/ping")
     async def ping(request: web.Request):
         return web.json_response({"status": "alive", "time": datetime.now().isoformat()})

@@ -7,6 +7,7 @@ sends it to the chat.
 from __future__ import annotations
 
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -69,3 +70,42 @@ async def update_resume_fn(args, *, ctx):
     except Exception as e:
         return f"[error] saved the change but rebuild failed: {e}"
     return await _send_pdf(ctx, path, f"Updated your resume ({what}).")
+
+
+# n8n owns the resume-tailoring flow ("Resume Tailor" workflow); this just
+# hands it the job. n8n calls back into webhook.py:/resume/tailor, which
+# compiles the PDF and sends it here — so the file arrives on its own.
+N8N_TAILOR_URL = os.environ.get(
+    "N8N_RESUME_WEBHOOK", "http://192.168.0.2:5678/webhook/resume-tailor")
+
+
+async def tailor_resume_fn(args, *, ctx):
+    """Tailor Owner's resume to one job link / description and send the PDF.
+
+    Never applies to the job — it only produces a resume for Owner to send.
+    """
+    job_url = (args.get("job_url") or args.get("url") or "").strip()
+    jd_text = (args.get("jd_text") or args.get("description") or "").strip()
+    title = (args.get("title") or "").strip()
+    if not job_url and not jd_text:
+        return "[error] give me the job link (or paste the description)"
+
+    payload = {"job_url": job_url, "jd_text": jd_text, "title": title}
+
+    async def _run():
+        import asyncio
+        import requests
+        loop = asyncio.get_event_loop()
+        try:
+            await loop.run_in_executor(None, lambda: requests.post(
+                N8N_TAILOR_URL, json=payload, timeout=240))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("tailor_resume: n8n call failed: %s", e)
+
+    # ~35s (fetch + LLM + up to three LaTeX passes) is far longer than a tool
+    # round should block, and n8n delivers the PDF itself, so let it run.
+    import asyncio
+    asyncio.create_task(_run())
+    what = title or job_url or "that role"
+    return (f"Tailoring your resume for {what} — the PDF will land here in "
+            f"about half a minute. You apply yourself; I never submit anything.")
