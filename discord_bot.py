@@ -1857,7 +1857,13 @@ async def _scheduler():
             "proactive-13:00": ("13:00", _proactive),
             "proactive-19:00": ("19:00", _proactive)}
     # Self-initiated outreach — silenced by /proactive off (reads the live flag).
-    proactive_jobs = set(jobs)
+    # The morning briefing is deliberately NOT in here. It's a fixed 08:00
+    # digest Owner expects, not Zara deciding to talk at him, and he asked for
+    # it to keep coming with proactive off. The Telegram side never gated it
+    # either (cron.jobs.tick_proactive_messenger calls maybe_send
+    # unconditionally after the messenger's own tick), so gating it here made
+    # the two surfaces disagree about the same 08:00 briefing.
+    proactive_jobs = set(jobs) - {"briefing-08:00"}
     import core.config as _cfg
     while True:
         try:
