@@ -571,7 +571,8 @@ def _make_router() -> web.RouteTableDef:
         try:
             from core.resume_tailor import tailor_and_build
             res = await loop.run_in_executor(
-                None, lambda: tailor_and_build(jd_text=jd_text, job_url=job_url))
+                None, lambda: tailor_and_build(jd_text=jd_text, job_url=job_url,
+                                              title=title))
         except Exception as e:
             logger.exception("resume/tailor failed")
             return web.json_response({"error": str(e)}, status=500)

@@ -156,13 +156,31 @@ def tailor(jd_text: str, resume: dict | None = None) -> tuple[dict, str]:
 
 
 def tailor_and_build(*, jd_text: str = "", job_url: str = "",
-                     out_path: str | None = None) -> dict:
-    """job link or JD text -> {pdf, notes, tailored}. Never applies."""
+                     title: str = "", out_path: str | None = None) -> dict:
+    """job link or JD text -> {pdf, notes, tailored}. Never applies.
+
+    Every failure still returns a resume. Plenty of job boards block scrapers
+    (LinkedIn, Naukri) and the cloud LLM drops out for a day or two at a time
+    — if either meant "no PDF and no explanation", the feature would just look
+    broken. Owner gets the standard resume and an honest reason instead.
+    """
     from core.resume_latex import build
+    fetch_note = ""
     if not jd_text and job_url:
-        jd_text = fetch_jd(job_url)
+        try:
+            jd_text = fetch_jd(job_url)
+        except Exception as e:                   # noqa: BLE001
+            logger.warning("tailor: couldn't fetch %s: %s", job_url, e)
+            fetch_note = f"couldn't open the posting ({type(e).__name__})"
+
     if not (jd_text or "").strip():
-        raise ValueError("need jd_text or a fetchable job_url")
+        if not title:
+            raise ValueError("need jd_text, a fetchable job_url, or a title")
+        # The title is a thin brief, but "Junior AI Engineer @ Acme" is still
+        # enough to pick which of his real projects to lead with.
+        jd_text = f"Job title: {title}"
+        fetch_note = (fetch_note or "no description available") + \
+                     " — tailored from the job title alone"
 
     try:
         overrides, notes = tailor(jd_text)
@@ -170,5 +188,8 @@ def tailor_and_build(*, jd_text: str = "", job_url: str = "",
         # A failed tailor must still hand him a resume — the generic one.
         logger.warning("tailor failed, falling back to the stored resume: %s", e)
         overrides, notes = {}, f"(tailoring failed: {e} — sent the standard resume)"
+
+    if fetch_note:
+        notes = f"({fetch_note}) {notes}".strip()
     return {"pdf": build(overrides or None, out_path),
             "notes": notes, "tailored": bool(overrides)}
