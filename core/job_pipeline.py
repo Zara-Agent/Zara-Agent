@@ -54,40 +54,71 @@ def _words(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9+#]+", str(text).lower()))
 
 
+def _min_years(job: dict) -> int | None:
+    """Lowest years-of-experience the listing asks for, or None if it doesn't say.
+
+    The India boards (Naukri) put this in tags as "0-5 Yrs" / "2-4 Yrs"; RemoteOK
+    and HN never say. None means "unknown" — never punish a listing for that.
+    """
+    import re
+    blob = " ".join(str(t) for t in (job.get("tags") or [])) + " " + \
+           str(job.get("experience", ""))
+    m = re.search(r"(\d+)\s*(?:-\s*\d+\s*)?(?:\+\s*)?(?:yr|year)", blob, re.I)
+    return int(m.group(1)) if m else None
+
+
 def _score(job: dict, prof: dict) -> float:
-    """Cheap deterministic fit score on word-boundary token matching.
-    Myra can re-rank later."""
-    tags = job.get("tags") or []
-    if not isinstance(tags, list):
-        tags = [str(tags)]
-    tokens = _words(" ".join([
-        str(job.get("title", "")), " ".join(str(t) for t in tags),
-        str(job.get("location", "")),
-    ]))
+    """Cheap deterministic fit score. Myra can re-rank later.
+
+    Scores the TITLE, never the tags. Tags are seller-supplied and on RemoteOK
+    they are SEO spam — a "Billing Specialist" carries 26 of them including
+    python, ai and ml, which is exactly how it scored 17 in Owner's AI matches
+    despite the seniority penalty. The title is the one field an employer can't
+    stuff. Location is scored separately because it's a real field.
+    """
+    title_words = _words(job.get("title", ""))
+    loc_words = _words(job.get("location", ""))
     score = 0.0
+
     for s in prof.get("skills", []):
         sw = _words(s)
-        if sw and sw & tokens:  # at least one skill word matches
+        if sw and sw & title_words:
             score += 2
     for r in prof.get("target_roles", []):
         rw = _words(r)
-        if rw and rw & tokens:  # at least one role word matches
+        if rw and rw & title_words:
             score += 3
     for loc in prof.get("target_locs", []):
         lw = _words(loc)
-        if lw and lw & tokens:  # at least one location word matches
+        if lw and lw & loc_words:
             score += 1
-    if "remote" in tokens:
+    if "remote" in loc_words or "remote" in title_words:
         score += 1
-    # seniority fit: Owner is a fresher — senior/staff roles are noise,
-    # junior/entry roles are gold
-    title_words = _words(job.get("title", ""))
+
+    # He lives in City and wants India. A role he can actually take beats a
+    # better-matching one he can't.
+    if loc_words & {"india", "bengaluru", "bangalore", "city", "gurugram",
+                    "mumbai", "delhi", "noida", "hyderabad", "pune", "chennai"}:
+        score += 3
+
+    # Seniority: Owner is a fresher — senior roles are noise, entry roles gold.
     if title_words & {"senior", "staff", "principal", "lead", "architect",
-                      "manager", "head", "director"}:
-        score -= 4
+                      "manager", "head", "director", "vp", "chief"}:
+        score -= 6
     if title_words & {"junior", "intern", "entry", "graduate", "fresher",
                       "trainee", "associate"}:
         score += 3
+
+    # Real experience data when the board gives it, instead of guessing from
+    # the title. Unknown (None) is never punished.
+    yrs = _min_years(job)
+    if yrs is not None:
+        if yrs <= 1:
+            score += 4
+        elif yrs <= 2:
+            score += 2
+        else:
+            score -= 2 * (yrs - 2)   # 5+ yrs required -> firmly out
     return score
 
 
