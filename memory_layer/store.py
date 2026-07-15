@@ -12,12 +12,18 @@ preview, ts) and a ``turns_fts`` virtual table (FTS5 if the python
 build has it, else LIKE fallback). The index is **rebuildable from
 the markdown files** — never trust the index over the markdown.
 
-Thread safety: writes take a process-wide lock. Reads are racy but
+Thread safety: writes take a process-wide lock, plus an flock on
+``.memory/.append.lock`` so *separate processes* sharing one memory dir
+(telegram bot, discord bot, the desktop orb, the sync tool) can't lose
+each other's turns — an append is a read-modify-write of the whole day
+file, so without the flock the last writer wins. Reads are racy but
 that's fine; an in-flight append is a "you'll see the previous state
 until it lands" event, not corruption.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import re
 import sqlite3
 import threading
@@ -120,6 +126,33 @@ class Store:
 
     # ── append ────────────────────────────────────────────────────────────
 
+    @contextlib.contextmanager
+    def _append_flock(self):
+        """Exclusive lock across processes for the read-modify-write in
+        ``append_turn``. One lock for the whole store (not per-day): appends
+        are rare and short, so the coarser lock costs nothing and keeps the
+        ordering trivial.
+
+        Degrades to a no-op if flock isn't available (e.g. some network
+        filesystems) — an unlocked append is still what we did before.
+        """
+        lock_path = self._base / ".append.lock"
+        fh = None
+        try:
+            fh = open(lock_path, "a+")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            if fh is not None:
+                fh.close()
+                fh = None
+        try:
+            yield
+        finally:
+            if fh is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                fh.close()
+
     def append_turn(self, day: str, ts_iso: str, role: str,
                     content: str) -> IndexEntry:
         """Append a turn to ``<day>.md`` and add a row to the index.
@@ -128,20 +161,21 @@ class Store:
         appended twice, the second call is a no-op and returns the
         original entry. This protects against the gateway re-trying a
         fire-and-forget write on restart.
+
+        The idempotency check and the write happen under the same locks,
+        so two processes racing the same turn can't both get past the
+        check and double-append it.
         """
-        # check idempotency by reading the index
-        with self._lock:
+        block = render_turn_block(ts_iso, role, content)
+        fpath = day_path_for(self._base, day)
+        with self._lock, self._append_flock():
             existing = self._conn.execute(
                 "SELECT day, ts_iso, role, start_line, end_line, preview"
                 "  FROM turns WHERE day=? AND ts_iso=? AND role=? LIMIT 1",
                 (day, ts_iso, role),
             ).fetchone()
-        if existing:
-            return IndexEntry(*existing)
-
-        block = render_turn_block(ts_iso, role, content)
-        fpath = day_path_for(self._base, day)
-        with self._lock:
+            if existing:
+                return IndexEntry(*existing)
             if fpath.exists():
                 existing_text = fpath.read_text(encoding="utf-8")
                 # ensure file ends with a blank line before our block
