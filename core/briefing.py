@@ -82,12 +82,63 @@ def weather_line() -> str:
 def _jobs(limit: int = 3) -> list[str]:
     try:
         from core.job_pipeline import shortlist
+        jobs = shortlist(limit)
+        if jobs:
+            _tailor_top_job(jobs[0])
         return [
             f"{j['title']} @ {j['company']} ({j['location']}, fit {j['score']:.0f}) — {j['url']}"
-            for j in shortlist(limit)]
+            for j in jobs]
     except Exception as e:
         logger.debug("briefing: jobs failed: %s", e)
         return []
+
+
+# The briefing's best match of the day also gets a resume angled at it; the
+# rest are listed above with their links for Owner to apply to himself.
+#
+# This hangs off the briefing's own shortlist() call on purpose. shortlist()
+# marks the rows it returns as shown, so a second, independent call would hand
+# back *different* jobs — and Owner would get a resume for a role his briefing
+# never mentioned.
+def _tailor_top_job(job: dict) -> None:
+    """Fire the n8n Resume Tailor for `job`. Never blocks the briefing."""
+    import datetime
+    import os
+    import threading
+    from pathlib import Path
+
+    from core.config import DATA_DIR
+
+    if not job.get("url") and not job.get("title"):
+        return
+    # Telegram and Discord each compose a briefing from the same composer, so
+    # guard on the day or the best match gets tailored twice every morning.
+    today = datetime.date.today().isoformat()
+    mark = Path(DATA_DIR) / "resume_tailored_day"
+    try:
+        if mark.exists() and mark.read_text(encoding="utf-8").strip() == today:
+            return
+        mark.write_text(today, encoding="utf-8")
+    except Exception as e:  # noqa: BLE001
+        logger.debug("briefing: resume day-guard failed: %s", e)
+        return
+
+    url = os.environ.get("N8N_RESUME_WEBHOOK",
+                         "http://192.168.0.2:5678/webhook/resume-tailor")
+    payload = {"job_url": job.get("url", ""),
+               "title": " @ ".join(x for x in (job.get("title"),
+                                               job.get("company")) if x)}
+
+    def _fire():
+        try:
+            import requests
+            requests.post(url, json=payload, timeout=240)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("briefing: resume tailor for top job failed: %s", e)
+
+    # ~35s of fetch + LLM + LaTeX; the briefing must not wait on it.
+    threading.Thread(target=_fire, daemon=True).start()
+    logger.info("briefing: tailoring resume for top match %r", payload["title"])
 
 
 def _mail(limit: int = 5) -> list[str]:
