@@ -64,7 +64,9 @@ model to `download_media` — which failed with "a chat message".
 
 When you send a voice note, Zara replies with voice too (`send_voice_reply`).
 `synthesize_voice` uses **edge-tts** (Microsoft, needs internet) → mp3 →
-ffmpeg → ogg/opus voice note. gTTS is the offline-ish fallback.
+ffmpeg → ogg/opus voice note. If edge-tts fails it falls back to **gTTS**
+(Google — also needs internet), which always speaks English (`lang="en",
+tld="ie"`), so the mode-aware Hindi voice is lost on the fallback path.
 
 ### Which voice
 

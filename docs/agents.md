@@ -28,8 +28,9 @@ prompt):
   running/debugging code, building a feature, real file/system work, deep
   multi-source research, training, or screening a resume. For those, call
   `run_agent` in the first turn.
-- **Answer simple things herself.** A quick question, a short opinion, "a chat message" — do NOT delegate. Routing everything to Rhea is wrong.
-- **Be honest about status**: say "a chat message" and never
+- **Answer simple things herself.** A quick question, a short opinion, "what do
+  you think" — do NOT delegate. Routing everything to Rhea is wrong.
+- **Be honest about status**: say "Rhea's on it, result incoming ⏳" and never
   claim done before the agent's result actually arrives.
 
 Sub-agents can delegate to each other too (the `delegate` skill), capped at
@@ -52,7 +53,8 @@ For bigger jobs she delegates to Rhea (`run_agent('coder')`) instead.
 ## Gotchas
 
 - Report in Zara's voice, not raw plumbing — the pet-name map turns
-  "a chat message" into "a chat message". See `_agent_display_name`.
+  "✅ coder done (saved to …)" into "Rhea's got it". See `pet_name()` in
+  `agents/subagent_base.py`.
 - The 2-hop delegation cap is a loop guard; don't raise it casually.
-- Generated skills are sandboxed on purpose. If a skill "a chat message",
+- Generated skills are sandboxed on purpose. If a skill "can't read a file",
   that's the firewall, not a bug — the work belongs in a real agent instead.
