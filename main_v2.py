@@ -826,6 +826,40 @@ async def run():
                             "[photo]")
             except Exception as e:
                 logger.warning(f"reply-to-photo analysis failed: {e}")
+        # If they replied to a VOICE note / audio, transcribe it and feed
+        # the text in — so "iska matlab?" / "a chat message" on a voice note
+        # works, instead of the model trying (and failing) to download it.
+        try:
+            _rvdoc = getattr(getattr(replied, "media", None), "document", None)
+            _rvmime = (getattr(_rvdoc, "mime_type", "") or "") if _rvdoc else ""
+            _is_rvoice = bool(getattr(replied, "voice", None)) or _rvmime.startswith("audio/")
+        except Exception:
+            _is_rvoice = False
+        if _is_rvoice:
+            try:
+                import asyncio as _aio, tempfile as _tf, shutil as _sh2
+                from utils.voice_handler import transcribe_voice as _tv
+                if status_q is not None:
+                    status_q.put_nowait("listening to the voice note…")
+                async with event.client.action(event.chat_id, "typing"):
+                    _vd = _tf.mkdtemp(prefix="vreply_")
+                    _vp = await replied.download_media(file=_vd)
+                    _slang = getattr(gw.session_for(event.chat_id), "stt_lang", "hybrid")
+                    _vtext = await _aio.to_thread(_tv, Path(_vp), _slang) if _vp else ""
+                    _sh2.rmtree(_vd, ignore_errors=True)
+                if _vtext:
+                    _cap = ""
+                    try:
+                        _cap = (replied.text or replied.raw_text or "").strip()
+                    except Exception:
+                        pass
+                    _capline = f"Its caption was: {_cap!r}\n" if _cap else ""
+                    q = text or "What did I say in this voice note?"
+                    return (f"[The user is replying to a voice note they sent "
+                            f"earlier. {_capline}Transcript of it:\n{_vtext}\n]"
+                            f"\n\n{q}", "[voice]")
+            except Exception as e:
+                logger.warning(f"reply-to-voice transcription failed: {e}")
         # Replied-to is a FILE (document that isn't a photo/video we already
         # handled above): tell the model exactly how to get it. Without
         # this the model only saw "[MessageMediaDocument]" — no filename,
@@ -1059,7 +1093,7 @@ async def run():
                 # Reply-to-photo/video injects a visual analysis into the
                 # prompt; don't let the delegation guard scan that and
                 # mis-route (e.g. to Myra) — Zara answers about the media.
-                _media_reply = replied_to in ("[video]", "[photo]")
+                _media_reply = replied_to in ("[video]", "[photo]", "[voice]")
                 return await gw.handle_user_message(
                     event.chat_id, text, status_q=status_q,
                     message_id=event.id, suppress_delegation=_media_reply,
@@ -1268,7 +1302,7 @@ async def run():
                 if path is None:
                     await event.respond("[voice] couldn't download your voice note.")
                     return
-                stt_lang = getattr(gw.session_for(event.chat_id), "stt_lang", "auto")
+                stt_lang = getattr(gw.session_for(event.chat_id), "stt_lang", "hybrid")
                 text = transcribe_voice(path, lang=stt_lang)
                 path.unlink(missing_ok=True)
 
