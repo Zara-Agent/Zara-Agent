@@ -1188,6 +1188,11 @@ async def run():
     def _is_video_msg(e) -> bool:
         if not (e.is_private and e.sender_id in ALLOWED_CHAT_IDS and e.media):
             return False
+        # A video/animated sticker is BOTH .video and .sticker in Telethon.
+        # Let the sticker handler own it (one short reaction); don't ALSO run
+        # the frame-by-frame essay path here — that was the double reply.
+        if getattr(e, "sticker", None):
+            return False
         if getattr(e, "video", None) or getattr(e, "gif", None):
             return True
         doc = getattr(e.media, "document", None)
@@ -1213,9 +1218,23 @@ async def run():
                 except Exception:
                     pass
             caption = (event.message.message or "").strip()
-            question = caption or "What is in this video? Summarise it."
-            prompt = (f"[The user sent a video clip. A frame-by-frame visual "
-                      f"analysis of it:\n{analysis}\n]\n\n{question}")
+            if caption:
+                # He asked something specific — answer it using the frames.
+                prompt = (f"[The user sent a video clip. A frame-by-frame visual "
+                          f"analysis of it:\n{analysis}\n]\n\n{caption}")
+            else:
+                # No caption = no question. React like a friend who just
+                # watched it: ONE short natural line grounded in what actually
+                # happens — NOT a summary of the obvious (he sent it, he knows),
+                # NOT generic filler. He'll reply and ask if he wants detail.
+                prompt = (f"[Owner sent a video clip with no caption. A "
+                          f"frame-by-frame visual analysis of it, for YOUR eyes "
+                          f"only — do NOT repeat it back:\n{analysis}\n]\n\n"
+                          f"React the way a friend would after watching it — one "
+                          f"short, natural line that shows you actually saw it and "
+                          f"reacts to what's in it. Do NOT narrate or summarise "
+                          f"what it shows. If it barely needs a reply, a tiny "
+                          f"genuine reaction is fine.")
             # suppress_delegation: the prompt embeds the visual analysis, and
             # the work-delegation guard scans the whole prompt — words in the
             # description ("screen"/"interview"/…) were mis-routing "see this

@@ -1506,10 +1506,28 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                         emoji = attr.alt or ""
                         break
             
-            # 3. Convert to PNG using Pillow for 100% LLM Vision compatibility
+            # 3. Get a still the vision model can actually read.
             png_path = dl_dir / f"sticker_{ts}.png"
             image_path = None
-            if webp_path.exists() and webp_path.suffix.lower() == ".webp":
+            _smime = (getattr(event.document, "mime_type", "") or "").lower()
+            if _smime.startswith("video/"):
+                # Video sticker (.webm): Pillow can't open it, so the old
+                # code fed vision a broken byte and it misread the sticker
+                # (e.g. "a chat message"). Grab a representative
+                # frame with ffmpeg instead.
+                try:
+                    import subprocess
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-i", str(webp_path),
+                         "-vf", "thumbnail", "-frames:v", "1", str(png_path)],
+                        capture_output=True, timeout=20)
+                    if png_path.exists() and png_path.stat().st_size > 0:
+                        image_path = str(png_path)
+                except Exception as fe:
+                    logger.warning(f"sticker frame extract failed: {fe}")
+                # No usable frame (or Lottie .tgs) → react from the emoji alt.
+            else:
+                # Static .webp sticker → Pillow to PNG.
                 try:
                     from PIL import Image
                     with Image.open(webp_path) as im:
@@ -1517,7 +1535,6 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                     image_path = str(png_path)
                 except Exception as ce:
                     logger.error(f"Failed to convert WebP sticker to PNG: {ce}")
-                    # Fallback to direct WebP if Pillow conversion fails
                     image_path = str(webp_path)
 
             # Owner doesn't want a visual essay every time he sends a sticker.
@@ -1733,10 +1750,12 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                 # context, don't narrate everything you see.
                 prompt_text = (
                     f"{reply_ctx}[Owner sent a photo with no caption.{ocr_desc} "
-                    f"React naturally and briefly — a line or two, like a friend "
-                    f"glancing at it. Note what's in it for context, but don't "
-                    f"write a detailed visual description or multiple messages "
-                    f"unless he actually asks.]"
+                    f"Actually look at it and react the way a friend would who "
+                    f"just glanced at it — one or two natural lines that engage "
+                    f"with what's genuinely in it. Do NOT narrate or list what "
+                    f"you see (he sent it, he already knows) and do NOT give a "
+                    f"generic filler reaction that ignores the content. If he "
+                    f"wants a full breakdown he'll ask.]"
                 )
                 
             import core.config as config
