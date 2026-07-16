@@ -213,12 +213,22 @@ async def synthesize_voice(text: str, out_path: Path, max_chars: int = 700) -> b
         logger.warning("voice: nothing to synthesize after cleaning")
         return False
 
-    from core.config import VOICE_NAME, VOICE_RATE, VOICE_PITCH
+    from core.config import VOICE_NAME, VOICE_NAME_EN, VOICE_RATE, VOICE_PITCH
+    # Voice follows the active persona mode: the English personas
+    # (friday / jarvis / hermes) speak in the English voice; everything
+    # else (casual, etc.) uses the Hindi voice so Hinglish sounds natural.
+    try:
+        import json as _json
+        from core.config import DATA_DIR as _DD
+        _mode = _json.loads((Path(_DD) / "zara_mode.json").read_text()).get("mode", "casual")
+    except Exception:
+        _mode = "casual"
+    _voice = VOICE_NAME_EN if _mode in ("friday", "jarvis", "hermes") else VOICE_NAME
     mp3_tmp = out_path.with_suffix(".mp3")
     try:
         import edge_tts
         communicate = edge_tts.Communicate(
-            clean, VOICE_NAME, rate=VOICE_RATE, pitch=VOICE_PITCH
+            clean, _voice, rate=VOICE_RATE, pitch=VOICE_PITCH
         )
         await communicate.save(str(mp3_tmp))
     except Exception as e:

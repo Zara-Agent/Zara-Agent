@@ -290,7 +290,8 @@ VOICE_DIR        = Path(os.environ.get("VOICE_DIR", f"{DATA_DIR}/voice"))
 # Rate/pitch default to neutral (the old -12%/-4Hz sounded sluggish).
 # FRIDAY-style: en-IE-EmilyNeural (Irish English female). English-only — she
 # understands Hindi but always replies/speaks in English.
-VOICE_NAME       = os.environ.get("VOICE_NAME", "en-IE-EmilyNeural")
+VOICE_NAME       = os.environ.get("VOICE_NAME", "hi-IN-SwaraNeural")
+VOICE_NAME_EN    = os.environ.get("VOICE_NAME_EN", "en-IE-EmilyNeural")
 VOICE_RATE       = os.environ.get("VOICE_RATE", "+0%")
 VOICE_PITCH      = os.environ.get("VOICE_PITCH", "+0Hz")
 
