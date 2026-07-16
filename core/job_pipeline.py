@@ -122,6 +122,17 @@ def _score(job: dict, prof: dict) -> float:
     return score
 
 
+def _canon_url(url: str) -> str:
+    """Canonical job URL for dedup + display: strip the tracking query string
+    (LinkedIn position/refId/trackingId, etc.) that changes on every scrape.
+    Those params bloat the store (the same job keeps getting re-added as "new")
+    and their +/=/& characters mangle the link when it's clicked from a chat
+    message, so the job looks "invalid". The clean /jobs/view/...-<id> form is
+    stable and always clickable."""
+    u = (url or "").strip()
+    return u.split("?", 1)[0].split("#", 1)[0] if u else u
+
+
 def ingest(listings: list[dict]) -> dict:
     """Dedupe + score + store listings. Returns counts."""
     prof = _profile()
@@ -130,7 +141,8 @@ def ingest(listings: list[dict]) -> dict:
         for j in listings or []:
             if not isinstance(j, dict):
                 continue
-            jid = str(j.get("id") or j.get("url") or "")[:500]
+            _url = _canon_url(str(j.get("url", "")))
+            jid = str(j.get("id") or _url or "")[:500]
             if not jid:
                 continue
             if c.execute("SELECT 1 FROM jobs WHERE id=?", (jid,)).fetchone():
@@ -142,7 +154,7 @@ def ingest(listings: list[dict]) -> dict:
                 (jid,
                  str(j.get("title", ""))[:300],
                  str(j.get("company", ""))[:200],
-                 str(j.get("url", ""))[:500],
+                 _url[:500],
                  str(j.get("location", ""))[:200],
                  str(j.get("source", ""))[:50],
                  json.dumps(j.get("tags", []))[:1000],
