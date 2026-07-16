@@ -306,5 +306,6 @@ BOOTSTRAP_BUDGET = int(os.environ.get("BOOTSTRAP_BUDGET_CHARS", "4000"))
 GERMAN_TIP_HOUR = int(os.environ.get("GERMAN_TIP_HOUR", "9"))
 
 # ── Ensure dirs exist ─────────────────────────────────────────────────────────
-os.makedirs("/sdcard/evolver", exist_ok=True)
+EVOLVER_DIR = os.environ.get("EVOLVER_DIR", os.path.join(DATA_DIR, "evolver"))
+os.makedirs(EVOLVER_DIR, exist_ok=True)
 os.makedirs(DATA_DIR, exist_ok=True)
