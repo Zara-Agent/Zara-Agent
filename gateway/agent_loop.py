@@ -151,11 +151,38 @@ class AgentLoop:
         messages: list = []
         messages.append(self._build_system_message(session))
         # Prior turns (user + assistant) as chat history
-        for prev in session.recent_turns()[:-1]:  # exclude the one we just started
+        prior_turns = list(session.recent_turns()[:-1])  # exclude the one we just started
+        for prev in prior_turns:
             if prev.user_text:
                 messages.append(UserMessage(content=prev.user_text))
             if prev.assistant_text:
                 messages.append(AssistantMessage(content=prev.assistant_text))
+
+        # Recent-conversation preamble: explicit recap so small models
+        # (qwen3-4b-fast) can't miss short follow-ups like 'install it'
+        # or 'no, the other one'. Even when prior turns are in the chat
+        # log, 4B-class models often fail to USE them when the new turn
+        # is terse. Forcing a structured recap in the system prompt
+        # makes -1 context unmissable.
+        prev_user = ''
+        prev_assistant = ''
+        for prev in reversed(prior_turns):
+            if not prev_user and prev.user_text:
+                prev_user = prev.user_text
+            if not prev_assistant and prev.assistant_text:
+                prev_assistant = prev.assistant_text
+            if prev_user and prev_assistant:
+                break
+        if prev_user or prev_assistant:
+            sys_msg = messages[0]
+            if hasattr(sys_msg, 'content'):
+                recap_lines = ['# Recent conversation (most recent first)']
+                if prev_user:
+                    recap_lines.append(f'- Last user said: {prev_user!r}')
+                if prev_assistant:
+                    recap_lines.append(f'- You replied: {prev_assistant!r}')
+                sys_msg.content = sys_msg.content + '\n\n' + '\n'.join(recap_lines)
+
         messages.append(UserMessage(content=user_text))
 
         rounds = 0
@@ -448,6 +475,19 @@ class AgentLoop:
                 bootstrap_text = self.bootstrap_store.build_snapshot()
             except Exception as e:
                 logger.warning("bootstrap snapshot failed: %s", e)
+            # Quiet facts: known to Zara in live chat, but never placed
+            # in build_snapshot() so proactive/briefing/consolidation do
+            # not surface them unprompted. Injected on this path only.
+            try:
+                _q = self.bootstrap_store.read_file("explicit_quiet.md").strip()
+                if _q:
+                    bootstrap_text += (
+                        "\n\n# Quiet context (you KNOW these; never bring "
+                        "them up proactively or unprompted — only if Owner "
+                        "raises it first)\n\n" + _q
+                    )
+            except Exception as _qe:
+                logger.warning("quiet bootstrap read failed: %s", _qe)
         girl_block = ""
         extras = "\n\n".join(filter(None, [
             persona_text.strip(),
