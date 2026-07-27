@@ -427,7 +427,7 @@ def default_jobs() -> list[Job]:
             schedule="@every 5m",
             callable="cron.jobs:tick_dreaming",
             description="Cognitive reflection / memory consolidation (post-sleep only)",
-            timeout_seconds=300.0,
+            timeout_seconds=600.0,  # 2026-07-24: was 300, was timing out nightly (13x)
             retry=RetryPolicy(max_attempts=1),
             quiet=QuietHours(start_hour=8, end_hour=23),  # only fires at night
             tags=["memory", "dreaming", "background"],

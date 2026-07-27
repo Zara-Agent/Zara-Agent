@@ -210,10 +210,13 @@ def cancel_reminder(reminder_id: str, chat_id: Optional[int] = None) -> bool:
 # ---------------------------------------------------------------------------
 
 async def tick() -> str:
-    """Cron callable: fire any due reminders, reschedule recurring ones."""
+    """Cron callable: fire any due reminders, reschedule recurring ones.
+    Also rides the scheduled-agents + daily health watchdog on the same
+    1-minute tick — those calls run whether or not there are user
+    reminders, so the auth/power watchdogs stay live. (2026-07-24: the
+    old early-return-on-empty-items short-circuited the watchdog and
+    the health probe went silently stale.)"""
     items = _load()
-    if not items:
-        return "no reminders"
     now = time.time()
     fired = 0
     changed = False
