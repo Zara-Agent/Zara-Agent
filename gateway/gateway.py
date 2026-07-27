@@ -180,7 +180,7 @@ def _chunk_text(text: str, limit: int = 3900) -> list[str]:
 class GatewayConfig:
     model: str = "zara-local"
     temperature: float = 0.7
-    num_ctx: int = 8192
+    num_ctx: int = 32768  # 2026-07-27: bumped from 8192 for system prompt bloat
     max_tool_rounds: int = 8
     owner: str = "Owner"
     # Either a static string (back-compat) or a callable(chat_id) -> str
@@ -314,6 +314,18 @@ async def ollama_llm(url: str) -> LLMCallable:
                 "think": False,
                 "options": req.options,
             }
+            # 2026-07-27 DEBUG: log payload size + first/last message keys
+            import logging as _logging
+            _logging.getLogger("gateway").warning(
+                "DEBUG ollama POST model=%s messages=%d first_role=%s last_role=%s "
+                "first_len=%d last_len=%d options_keys=%s",
+                payload.get("model"), len(payload.get("messages", [])),
+                payload["messages"][0].get("role") if payload.get("messages") else None,
+                payload["messages"][-1].get("role") if payload.get("messages") else None,
+                len(str(payload["messages"][0])) if payload.get("messages") else 0,
+                len(str(payload["messages"][-1])) if payload.get("messages") else 0,
+                list(payload.get("options", {}).keys()),
+            )
             async with aiohttp.ClientSession() as s:
                 async with s.post(chat_url, json=payload, timeout=300) as r:
                     r.raise_for_status()
@@ -2163,18 +2175,18 @@ class Gateway:
         # ZARA_DEMOTE_TOOLS="" keeps all always-on; or override the list.
         try:
             import os as _tt_os
-            _default_demote = (
-                "create_skill,eval_skill,list_evolved_skills,mutation_history,"
-                "reload_skill,remove_skill,rollback_skill,describe_skill,"
-                "create_agent_skill,session_stats,zara_healthcheck,"
-                "code_complexity,find_dead_code,repo_map,"
-                "read_page,save_to_inbox,search_pages,check_email,draft_email,"
-                "commit_and_push,create_repo,publish_directory,"
-                "job_search,team_board,team_post,portfolio_analytics,analyze_video,"
-                "ask_documents,index_document,list_documents,reach_trending,"
-                "list_scheduled_tasks,cancel_scheduled_task,snooze_reminder,"
-                "set_sparring_mode,set_stt_language,set_proactive,back_up_memory"
-            )
+            # 2026-07-28: massively expanded demote list. qwen3-4b-fast's
+            # 8K context window can't handle 60+ always-on tool schemas
+            # (~40K chars) plus bootstrap (~12K) plus chat history. 400s.
+            # Keep only the truly essential tools always-on; everything
+            # else moves to on-demand (model finds via search_tools).
+            _keep_always_on = {
+                "search_tools","speak","send_sticker",
+                "read_file","write_file","edit_file","list_directory","grep",
+                "run_agent",
+            }
+            _all = {s.name for s in self.registry.all() if getattr(s, "always_on", False)}
+            _default_demote = ",".join(sorted(_all - _keep_always_on))
             _dm = _tt_os.environ.get("ZARA_DEMOTE_TOOLS", _default_demote)
             _n = 0
             for _nm in (x.strip() for x in _dm.split(",") if x.strip()):

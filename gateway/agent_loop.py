@@ -180,8 +180,9 @@ class AgentLoop:
         *,
         model: str = "zara-local",
         temperature: float = 0.7,
-        num_ctx: int = 8192,
+        num_ctx: int = 32768,  # 2026-07-27: bumped from 8192 for system prompt bloat
         max_tool_rounds: int = 8,
+        chat_history_turns: int = 6,  # 2026-07-27: cap prior turns sent to LLM (was unbounded)
         owner: str = "Owner",
         persona: str | Callable[[int], str] = "",
         bootstrap_store: Any = None,
@@ -193,6 +194,7 @@ class AgentLoop:
         self.temperature = temperature
         self.num_ctx = num_ctx
         self.max_tool_rounds = max_tool_rounds
+        self.chat_history_turns = chat_history_turns
         self.owner = owner
         self.persona = persona
         self.bootstrap_store = bootstrap_store
@@ -230,7 +232,7 @@ class AgentLoop:
         # Rehydrated turns (user_ts == 0.0) render as '[time unknown]'.
         import time as _t
         _now_ts = _t.time()
-        prior_turns = list(session.recent_turns()[:-1])  # exclude the one we just started
+        prior_turns = list(session.recent_turns()[:-1])[-self.chat_history_turns:]  # 2026-07-27: cap to last N turns (default 6)
         for prev in prior_turns:
             # user_ts is the user-side timestamp; assistant_ts is
             # for Zara's reply. Either works for the age tag (they're
@@ -593,22 +595,46 @@ class AgentLoop:
         # also start with /no_think, qwen3 keeps the thinking mode on. Cheap
         # defense: wrap user_text below with the same prefix on the user
         # side too. build_hermes adds it to the system side.
-        return SystemMessage(content=build_hermes_system_prompt(
+        # 2026-07-28: prepend /no_think HERE (tracked) instead of relying on
+        # the untracked protocol/messages.py patch. qwen3 chatml only
+        # honors /no_think when it's the literal first token of the
+        # conversation. We also wrap user_text with /no_think below as
+        # belt-and-suspenders. All in this one tracked file.
+        rendered = build_hermes_system_prompt(
             tools_block=tools_block,
             extra=extras,
             owner=self.owner,
             identity=self.identity,
-        ))
+        )
+        if not rendered.startswith("/no_think"):
+            rendered = "/no_think\n\n" + rendered
+        return SystemMessage(content=rendered)
 
     def _registry_summary_extras(self) -> str:
         """Include a one-line-per-skill index of the long-tail tools so
-        the model knows search_tools() is worth using."""
+        the model knows search_tools() is worth using.
+
+        2026-07-28: capped at 30 entries. With 141 long-tail tools the
+        full list was 23K chars — bigger than the tools block itself.
+        Keep the most-used tools visible; everything else is reachable
+        via search_tools() (which is always-on).
+        """
         long_tail = self.registry.long_tail()
         if not long_tail:
             return ""
+        # Sort by usage counter if available, else alphabetical. Usage
+        # stats come from SkillRegistry; falls back to name.
+        def _sort_key(s):
+            uses = getattr(s, "use_count", 0) or 0
+            return (-uses, s.name)
+        sorted_lt = sorted(long_tail, key=_sort_key)
+        head = sorted_lt[:30]
+        rest = len(sorted_lt) - len(head)
         lines = ["# Tools available on demand (call search_tools to use)"]
-        for s in sorted(long_tail, key=lambda x: x.name):
+        for s in head:
             lines.append(f"- {s.name}: {s.description}")
+        if rest > 0:
+            lines.append(f"... and {rest} more. Use search_tools(query) to find them.")
         return "\n".join(lines)
 
     def _resolve_paths_against_history(
