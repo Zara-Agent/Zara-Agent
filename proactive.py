@@ -948,7 +948,7 @@ class DreamingLoop:
             telemetry_snippet = "\n".join(errors[-15:]) if errors else "No critical telemetry events reported."
             
             # 3. Retrieve yesterday's chat transcripts
-            recent_convo = self.memory.get(chat_id, limit=35)
+            recent_convo = self.memory.get(chat_id, limit=15)  # 2026-07-24: 35 was timing out nightly
             convo_text = "\n".join(f"{m['role']}: {m['content']}" for m in recent_convo)
             
             # 4. Fetch active facts
@@ -985,7 +985,7 @@ class DreamingLoop:
                         "stream": False,
                         "options": {"temperature": 0.7, "num_ctx": 4096}
                     },
-                    timeout=180
+                    timeout=300  # 2026-07-24: was 180, was timing out nightly
                 )
                 return resp.json().get("message", {}).get("content", "").strip()
                 

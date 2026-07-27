@@ -37,6 +37,36 @@ ssd_pct=$(df --output=pcent /mnt | tail -1 | tr -dc '0-9')
 [ "${sd_pct:-0}" -ge "$SD_LIMIT" ] && issues+=("SD card at ${sd_pct}% — needs cleanup")
 [ "${ssd_pct:-0}" -ge "$SSD_LIMIT" ] && issues+=("SSD at ${ssd_pct}%")
 
+# discord real-connectivity: the service can be "active" while every bot is
+# disconnected — the process stays alive on its scheduler task, so
+# `is-active` alone can't see dead bots (this exact case took Zara offline
+# for a day). When truly logged in, each bot holds an outbound gateway
+# connection on :443, so count those against the service's own PID. Require
+# two consecutive misses before self-healing (flap suppression), one restart
+# per outage. The service's own retry loop should recover first; this is the
+# backstop for a fully wedged process.
+if systemctl is-active --quiet zara-discord; then
+    dpid=$(systemctl show -p MainPID --value zara-discord 2>/dev/null)
+    gw=0
+    if [ -n "$dpid" ] && [ "$dpid" != 0 ]; then
+        gw=$(ss -tnpH state established 2>/dev/null | grep "pid=$dpid," | grep -c ':443 ')
+    fi
+    if [ "${gw:-0}" -ge 1 ]; then
+        rm -f /tmp/pi_nurse_discord_down
+    else
+        if [ -f /tmp/pi_nurse_discord_down ]; then
+            if sudo -n systemctl restart zara-discord 2>/dev/null; then
+                fixed+=("zara-discord active but 0 bots connected — restarted")
+            else
+                issues+=("zara-discord active but 0 bots connected — restart FAILED")
+            fi
+            rm -f /tmp/pi_nurse_discord_down
+        else
+            touch /tmp/pi_nurse_discord_down
+        fi
+    fi
+fi
+
 # ollama: Zara's brain. n8n can't reach loopback, so this check lives here.
 # One alert per outage, cleared on recovery.
 oll=$(curl -s -m 8 http://localhost:11434/api/version 2>/dev/null)

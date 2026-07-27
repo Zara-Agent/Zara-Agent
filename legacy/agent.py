@@ -33,6 +33,14 @@ from core.config import (
 )
 from legacy.evolver import GeneticEvolver
 from legacy.hindsight import HindsightMemory
+
+# 2026-07-24: Evolver Engine has been auto-mutating telegram / file / Discord
+# tools whenever they error, producing "ImportError: __import__ not found"
+# in the sandbox and spamming users with "🧬 Evolver Engine Activated" DMs
+# for tools it has no business touching.  Gate auto-mutation behind an
+# explicit allowlist.  Empty by default = effectively disabled.  To re-enable
+# for a specific tool, add its name to the set below.
+EVOLVER_ALLOWED_TOOLS: set = set()
 from legacy.memory import ConversationMemory
 from core.security import is_path_safe, sanitize_command
 from core.system_prompt import build_system_prompt
@@ -573,19 +581,23 @@ class AndroidAgent:
     # ── tool execution (with evolution) ───────────────────────────────────────
     async def execute_tool(self, name: str, params: Dict, chat_id: int,
                            update=None, event=None) -> str:
+        evolver_enabled = name in EVOLVER_ALLOWED_TOOLS
         try:
-            champion = self.evolver.get_champion(name)
-            if champion:
-                sr = self.evolver.sandbox_execute(champion["code"], params)
-                self.evolver.log_execution(champion["id"], name, params, sr)
-                if sr["status"] == "success":
-                    return f"🧬 [Evolved {champion['id'][:8]}]\n{sr['data']}"
-                logger.warning(f"Evolved code failed: {sr['error']}")
+            # Only honor stored champion genes for explicitly-allowed tools.
+            if evolver_enabled:
+                champion = self.evolver.get_champion(name)
+                if champion:
+                    sr = self.evolver.sandbox_execute(champion["code"], params)
+                    self.evolver.log_execution(champion["id"], name, params, sr)
+                    if sr["status"] == "success":
+                        return f"🧬 [Evolved {champion['id'][:8]}]\n{sr['data']}"
+                    logger.warning(f"Evolved code failed: {sr['error']}")
 
             result_str = await self._native_execute(name, params, chat_id,
                                                     update=update, event=event)
 
-            if result_str.startswith("❌") or result_str.startswith("⚠"):
+            if (evolver_enabled
+                    and (result_str.startswith("❌") or result_str.startswith("⚠"))):
                 logger.info(f"Triggering evolution for {name}")
                 
                 # Proactively notify the user of evolution start
