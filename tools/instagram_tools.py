@@ -20,6 +20,7 @@ import logging
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
@@ -43,8 +44,39 @@ SUPPORTED_DOMAINS = {
 }
 
 
+# Resolve once per process: prefer the binary (faster startup, no
+# interpreter spinup), fall back to `python3 -m yt_dlp` when the
+# binary isn't installed (Pi: pip install yt-dlp leaves only the
+# module, no /usr/bin/yt-dlp symlink).
+_YTDLP_CMD: list[str] | None = None
+
+
+def _resolve_ytdlp() -> list[str]:
+    global _YTDLP_CMD
+    if _YTDLP_CMD is not None:
+        return _YTDLP_CMD
+    if shutil.which("yt-dlp"):
+        _YTDLP_CMD = ["yt-dlp"]
+    else:
+        _YTDLP_CMD = [sys.executable, "-m", "yt_dlp"]
+    return _YTDLP_CMD
+
+
 def _have_ytdlp() -> bool:
-    return shutil.which("yt-dlp") is not None
+    """True if yt-dlp is reachable, either as a binary or as a module.
+
+    Caches the resolution at module import; cheap to call repeatedly.
+    """
+    try:
+        _resolve_ytdlp()
+        return True
+    except Exception:
+        return False
+
+
+def _ytdlp_argv(*args: str) -> list[str]:
+    """Build a yt-dlp argv with the correct executable prefix."""
+    return _resolve_ytdlp() + list(args)
 
 
 def _detect_platform(url: str) -> str | None:
@@ -86,7 +118,8 @@ def _download(url: str, fmt: str = "mp4", platform: str | None = None):
         (Path, info_dict) or (None, error_message)
     """
     if not _have_ytdlp():
-        return None, "yt-dlp is not installed. Run: pip install yt-dlp"
+        return None, ("yt-dlp is not available. Install with: pip install yt-dlp"
+                      " — the python module is enough, no binary needed.")
     
     detected = platform or _detect_platform(url)
     if not detected:
@@ -98,9 +131,11 @@ def _download(url: str, fmt: str = "mp4", platform: str | None = None):
     
     # Get metadata first to extract title
     info_argv = [
-        "yt-dlp", "--dump-json", "--no-download",
-        "--no-playlist",  # Single item only
-        url
+        *_ytdlp_argv(
+            "--dump-json", "--no-download",
+            "--no-playlist",  # Single item only
+            url,
+        ),
     ]
     
     title = "download"
@@ -130,34 +165,36 @@ def _download(url: str, fmt: str = "mp4", platform: str | None = None):
     
     if fmt == "mp3":
         argv = [
-            "yt-dlp",
-            "-o", tmpl,
-            "-x", "--audio-format", "mp3",
-            "--audio-quality", "0",  # Best quality
-            "--no-playlist",
-            "--restrict-filenames",
-            "--max-filesize", "50M",
-            url
+            *_ytdlp_argv(
+                "-o", tmpl,
+                "-x", "--audio-format", "mp3",
+                "--audio-quality", "0",  # Best quality
+                "--no-playlist",
+                "--restrict-filenames",
+                "--max-filesize", "50M",
+                url,
+            ),
         ]
     else:
         # Video: prioritize smaller size for Telegram
         # Try: h264 720p mp4 with audio, fallback to best under 50MB
         argv = [
-            "yt-dlp",
-            "-o", tmpl,
-            "-f", (
-                "bestvideo[height<=720][filesize<50M][ext=mp4]+"
-                "bestaudio[ext=m4a]/"
-                "bestvideo[height<=720][filesize<50M]+bestaudio/"
-                "best[height<=720][filesize<50M]/"
-                "best[filesize<50M]/best"
+            *_ytdlp_argv(
+                "-o", tmpl,
+                "-f", (
+                    "bestvideo[height<=720][filesize<50M][ext=mp4]+"
+                    "bestaudio[ext=m4a]/"
+                    "bestvideo[height<=720][filesize<50M]+bestaudio/"
+                    "best[height<=720][filesize<50M]/"
+                    "best[filesize<50M]/best"
+                ),
+                "--merge-output-format", "mp4",
+                "--max-filesize", "50M",
+                "--no-playlist",
+                "--restrict-filenames",
+                "--no-warnings",
+                url,
             ),
-            "--merge-output-format", "mp4",
-            "--max-filesize", "50M",
-            "--no-playlist",
-            "--restrict-filenames",
-            "--no-warnings",
-            url
         ]
     
     try:
@@ -214,8 +251,11 @@ def _extract_caption(url: str) -> tuple[str | None, str | None]:
         return None, "yt-dlp not installed"
     
     argv = [
-        "yt-dlp", "--dump-json", "--no-download",
-        "--no-playlist", url
+        *_ytdlp_argv(
+            "--dump-json", "--no-download",
+            "--no-playlist",
+            url,
+        ),
     ]
     
     try:
