@@ -306,6 +306,21 @@ BOOTSTRAP_BUDGET = int(os.environ.get("BOOTSTRAP_BUDGET_CHARS", "4000"))
 # ── German tutor ──────────────────────────────────────────────────────────────
 GERMAN_TIP_HOUR = int(os.environ.get("GERMAN_TIP_HOUR", "9"))
 
+
+# ── Needle local router ───────────────────────────────────────────────────────
+# When enabled, registers the `needle_route` skill — a 26M-param local
+# function-calling model that picks the right tool for a query in ~50-200ms.
+# gemma is the meta-router; she invokes needle when she wants a fast
+# classification over a fixed skill set. Off by default until 8 fine-tuned
+# category checkpoints are in place.
+NEEDLE_ROUTER_ENABLED = os.environ.get("ZARA_NEEDLE_ROUTER", "0") == "1"
+NEEDLE_ROUTER_PATH = os.environ.get(
+    "ZARA_NEEDLE_PATH", "/home/user/needle"
+)
+NEEDLE_CONFIDENCE_THRESHOLD = float(
+    os.environ.get("ZARA_NEEDLE_CONFIDENCE", "0.40")
+)
+
 # ── Ensure dirs exist ─────────────────────────────────────────────────────────
 EVOLVER_DIR = os.environ.get("EVOLVER_DIR", os.path.join(DATA_DIR, "evolver"))
 os.makedirs(EVOLVER_DIR, exist_ok=True)
