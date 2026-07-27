@@ -271,8 +271,7 @@ class AgentLoop:
                     recap_lines.append(f'- You replied: {prev_assistant!r}')
                 sys_msg.content = sys_msg.content + '\n\n' + '\n'.join(recap_lines)
 
-        # 2026-07-27: /no_think on the user side too (see comment above).
-        messages.append(UserMessage(content="/no_think " + user_text))
+        messages.append(UserMessage(content=user_text))
 
         rounds = 0
         all_tool_calls: list[dict[str, Any]] = []
@@ -587,27 +586,12 @@ class AgentLoop:
             session.system_extras_text(),
             self._registry_summary_extras(),
         ]))
-        # 2026-07-27: belt-and-suspender /no_think. build_hermes_system_prompt
-        # already prepends it, but qwen3 chatml (--no-jinja) only honors
-        # /no_think as the literal first token of the conversation. The
-        # system prompt is one token, but chatml concatenates "<|im_start|>user
-        # <first user message>" right after — if the first user message doesn't
-        # also start with /no_think, qwen3 keeps the thinking mode on. Cheap
-        # defense: wrap user_text below with the same prefix on the user
-        # side too. build_hermes adds it to the system side.
-        # 2026-07-28: prepend /no_think HERE (tracked) instead of relying on
-        # the untracked protocol/messages.py patch. qwen3 chatml only
-        # honors /no_think when it's the literal first token of the
-        # conversation. We also wrap user_text with /no_think below as
-        # belt-and-suspenders. All in this one tracked file.
         rendered = build_hermes_system_prompt(
             tools_block=tools_block,
             extra=extras,
             owner=self.owner,
             identity=self.identity,
         )
-        if not rendered.startswith("/no_think"):
-            rendered = "/no_think\n\n" + rendered
         return SystemMessage(content=rendered)
 
     def _registry_summary_extras(self) -> str:
