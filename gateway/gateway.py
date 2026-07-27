@@ -359,17 +359,38 @@ async def ollama_llm(url: str) -> LLMCallable:
 # ---------------------------------------------------------------------------
 
 def _builtin_skills() -> list[Skill]:
+    from core.config import (
+        MODEL as _CFG_MODEL,
+        OLLAMA_URL as _CFG_OLLAMA_URL,
+        NEEDLE_ROUTER_ENABLED, NEEDLE_ROUTER_PATH, NEEDLE_CONFIDENCE_THRESHOLD,
+    )
     """The skills every agent gets, no config needed.  These are the
     'analyze your own code' toolkit."""
     skills: list[Skill] = []
 
     def list_skills_fn(args, *, ctx):
+        # Compact default: small + countable. LLMs (gemma in particular) cannot
+        # reliably count entries in a giant JSON array of full descriptions.
+        # We return {count, always_on, names} so a "how many" question can be
+        # answered with a single int. Pass verbose=True for the full schemas
+        # (when the model needs to pick which skill to call by name).
         cat = args.get("category")
+        verbose = bool(args.get("verbose", False))
         if cat:
-            names = [s.name for s in ctx.gateway.registry.with_category(cat)]
+            skills = list(ctx.gateway.registry.with_category(cat))
         else:
-            names = [s.name for s in ctx.gateway.registry.all()]
-        return [ctx.gateway.registry.describe(n) for n in names]
+            skills = list(ctx.gateway.registry.all())
+        if verbose:
+            return [ctx.gateway.registry.describe(s.name) for s in skills]
+        names = [s.name for s in skills]
+        always_on = [s.name for s in skills if getattr(s, "always_on", False)]
+        return {
+            "count": len(names),
+            "always_on": len(always_on),
+            "long_tail": len(names) - len(always_on),
+            "names": names,
+            "always_on_names": always_on,
+        }
 
     def search_tools_fn(args, *, ctx):
         q = args.get("query", "")
@@ -1549,7 +1570,10 @@ def _builtin_skills() -> list[Skill]:
 
     # Notion integration (v2). Imported lazily so a missing requests/token
     # never breaks gateway construction.
-    from tools.n8n_tools import n8n_list_workflows_fn, n8n_run_workflow_fn
+    from tools.n8n_tools import (
+        n8n_list_workflows_fn, n8n_run_workflow_fn,
+        n8n_create_workflow_fn, update_latex_resume_fn,
+    )
     from tools.price_tools import track_price_fn, untrack_price_fn, price_watches_fn
     from tools.research_tools import book_lookup_fn, shop_search_fn
     from tools.task_tools import add_task_fn, list_tasks_fn, complete_task_fn, clear_tasks_fn
@@ -1579,40 +1603,40 @@ def _builtin_skills() -> list[Skill]:
               {"properties": {"url": {"type": "string"}}, "required": ["url"]},
               youtube_transcript_fn, category="youtube", always_on=False, tags=["youtube", "transcript", "summarise"]),
 
-        Skill("notion_search", "Search the user's Notion workspace for pages/databases by text. Returns matches with their ids. Use first to find a page before reading/appending.",
+        Skill("search_pages", "Search the user's Notion workspace for pages/databases by text. Returns matches with their ids. Use first to find a page before reading/appending.",
               {"properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 10}}, "required": ["query"]},
               notion_search_fn, category="notion", always_on=True, tags=["notion", "search", "notes"]),
-        Skill("notion_read", "Read a Notion page's title and text content. Accepts a page id or a notion.so URL.",
+        Skill("read_page", "Read a Notion page's title and text content. Accepts a page id or a notion.so URL.",
               {"properties": {"page_id": {"type": "string", "description": "page id or notion.so URL"}}, "required": ["page_id"]},
               notion_read_fn, category="notion", always_on=True, tags=["notion", "read", "notes"]),
-        Skill("notion_create", "Create a new Notion page under a parent page, with an optional body. Use notion_search to find the parent_id.",
+        Skill("draft_page", "Create a new Notion page under a parent page, with an optional body. Use search_pages to find the parent_id.",
               {"properties": {"parent_id": {"type": "string"}, "title": {"type": "string"}, "content": {"type": "string"}}, "required": ["parent_id", "title"]},
               notion_create_fn, category="notion", always_on=False, tags=["notion", "create", "write"]),
-        Skill("notion_append", "Append text (as paragraphs) to an existing Notion page.",
+        Skill("append_to_page", "Append text (as paragraphs) to an existing Notion page.",
               {"properties": {"page_id": {"type": "string"}, "content": {"type": "string"}}, "required": ["page_id", "content"]},
               notion_append_fn, category="notion", always_on=False, tags=["notion", "append", "write"]),
-        Skill("notion_save", "Save content (a web clip, research summary, idea, or anything) to Notion as a NEW page. Composes with reach_read / web_fetch: read something, then save it. Saves under parent_id, or NOTION_INBOX_PAGE_ID, or a page named 'Inbox'.",
+        Skill("save_to_inbox", "Save content (a web clip, research summary, idea, or anything) to Notion as a NEW page. Composes with reach_read / web_fetch: read something, then save it. Saves under parent_id, or NOTION_INBOX_PAGE_ID, or a page named 'Inbox'.",
               {"properties": {"title": {"type": "string"}, "content": {"type": "string"}, "parent_id": {"type": "string", "description": "optional parent page id/URL; defaults to your Notion inbox"}}, "required": ["title"]},
               notion_save_fn, category="notion", always_on=True, tags=["notion", "save", "clip", "web", "research"]),
-        Skill("github_create_repo", "Create a new GitHub repository on Owner's account (youruser). Use whenever asked to make/create a git repo or put something on GitHub. Returns the repo URL. To publish existing code/a folder, use github_publish_dir instead.",
+        Skill("create_repo", "Create a new GitHub repository on Owner's account (youruser). Use whenever asked to make/create a git repo or put something on GitHub. Returns the repo URL. To publish existing code/a folder, use publish_directory instead.",
               {"properties": {"name": {"type": "string"}, "private": {"type": "boolean", "default": True}, "description": {"type": "string"}}, "required": ["name"]},
               github_create_repo_fn, category="git", always_on=True, tags=["git", "github", "repo", "create"]),
-        Skill("github_publish_dir", "Create a GitHub repo (if needed) and push a local folder to it in one step — git init, commit, and push. Use to publish a project or workspace to GitHub. 'path' is the folder to publish.",
+        Skill("publish_directory", "Create a GitHub repo (if needed) and push a local folder to it in one step — git init, commit, and push. Use to publish a project or workspace to GitHub. 'path' is the folder to publish.",
               {"properties": {"path": {"type": "string"}, "name": {"type": "string"}, "private": {"type": "boolean", "default": True}, "description": {"type": "string"}, "message": {"type": "string", "default": "Initial commit"}}, "required": ["path"]},
               github_publish_dir_fn, category="git", always_on=True, tags=["git", "github", "repo", "push", "publish"]),
-        Skill("github_commit_push", "Commit ALL changes in an existing local git repo and push them. Use to save/ship work in a repo that already exists (e.g. after Rhea edits code). path = the repo folder.",
+        Skill("commit_and_push", "Commit ALL changes in an existing local git repo and push them. Use to save/ship work in a repo that already exists (e.g. after Rhea edits code). path = the repo folder.",
               {"properties": {"path": {"type": "string"}, "message": {"type": "string"}, "branch": {"type": "string", "description": "optional: commit on this branch"}}, "required": ["path", "message"]},
               github_commit_push_fn, category="git", always_on=True, tags=["git", "commit", "push", "ship"]),
-        Skill("github_clone", "Clone a GitHub repo into the agent workspace so you/Rhea can work on it. repo = name, owner/name, or a git url.",
+        Skill("clone_repository", "Clone a GitHub repo into the agent workspace so you/Rhea can work on it. repo = name, owner/name, or a git url.",
               {"properties": {"repo": {"type": "string"}, "dest": {"type": "string"}}, "required": ["repo"]},
               github_clone_fn, category="git", always_on=False, tags=["git", "clone", "checkout"]),
-        Skill("github_list_repos", "List Owner's most recently-updated GitHub repos (name + description + visibility).",
+        Skill("list_repositories", "List Owner's most recently-updated GitHub repos (name + description + visibility).",
               {"properties": {"limit": {"type": "integer", "default": 30}}, "required": []},
               github_list_repos_fn, category="git", always_on=False, tags=["git", "github", "list", "repos"]),
-        Skill("github_open_pr", "Open a pull request on a repo. head = the branch with your changes, base = target (default main).",
+        Skill("open_pull_request", "Open a pull request on a repo. head = the branch with your changes, base = target (default main).",
               {"properties": {"repo": {"type": "string"}, "title": {"type": "string"}, "head": {"type": "string"}, "base": {"type": "string", "default": "main"}, "body": {"type": "string"}}, "required": ["repo", "title", "head"]},
               github_open_pr_fn, category="git", always_on=False, tags=["git", "github", "pr", "pull-request"]),
-        Skill("github_create_issue", "Create an issue on a GitHub repo.",
+        Skill("open_issue", "Create an issue on a GitHub repo.",
               {"properties": {"repo": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"}}, "required": ["repo", "title"]},
               github_create_issue_fn, category="git", always_on=False, tags=["git", "github", "issue"]),
         Skill("draft_application", "Draft a tailored cover-letter angle + 'why I fit' blurb for a job, grounded in Owner's resume. Pass job='<pasted job description>' or job_id=<id from the briefing's job matches>; with neither, uses his current top match. A DRAFT for him to review — never auto-sends.",
@@ -1659,10 +1683,16 @@ def _builtin_skills() -> list[Skill]:
               clear_tasks_fn, category="tasks", always_on=False, tags=["task", "clear", "reset"]),
         Skill("n8n_list_workflows", "List the automation workflows in Owner's n8n instance (name, id, active/inactive). Use when Owner asks what automations exist.",
               {"properties": {}, "required": []},
-              n8n_list_workflows_fn, category="automation", always_on=False, tags=["n8n", "automation", "workflow", "list"]),
-        Skill("n8n_run_workflow", "Run/trigger one of Owner's n8n automation workflows by name (must have a Webhook trigger). Use when Owner asks to run/trigger an automation, e.g. 'run the price check'. Optional payload dict is passed to the workflow.",
+              n8n_list_workflows_fn, category="automation", always_on=True, tags=["n8n", "automation", "workflow", "list"]),
+        Skill("n8n_run_workflow", "Run/trigger one of Owner's n8n automation workflows by name (must have a Webhook trigger). Use when Owner asks to run/trigger an automation, e.g. 'run the price check'. Optional payload dict is passed to the workflow. If the workflow's JSON response includes 'pdf_path' or 'file_path', the file is auto-sent to the current chat.",
               {"properties": {"name": {"type": "string"}, "payload": {"type": "object"}}, "required": ["name"]},
               n8n_run_workflow_fn, category="automation", always_on=True, tags=["n8n", "automation", "workflow", "run", "trigger"]),
+        Skill("n8n_create_workflow", "Create a new n8n workflow from a workflow-JSON definition and import it into n8n. Pass workflow_json (same shape as the n8n UI Import-from-File accepts). Validates that the JSON has a Webhook trigger and a 'path' set, then POSTs to n8n's REST API. By default the new workflow is INACTIVE (Owner has to activate it in the n8n UI). Use this when Owner says 'make me an n8n workflow that does X' or you (Zara) decide a new automation is worth building. After creation, you MUST also append a one-paragraph entry to the `tools.md` bootstrap file (so future you knows when to fire the new workflow) and tell the user the workflow's name + webhook path.",
+              {"properties": {"workflow_json": {"type": "string", "description": "full n8n workflow JSON as a string"}, "activate": {"type": "boolean", "default": False}}, "required": ["workflow_json"]},
+              n8n_create_workflow_fn, category="automation", always_on=True, tags=["n8n", "automation", "workflow", "create", "build", "import"]),
+        Skill("update_latex_resume", "Update Owner's LaTeX resume from a free-text instruction and send the rebuilt PDF to the chat. Pass `instruction` as a natural-language description of what changed (e.g. 'started a new role at Anthropic in June 2026 as a Member of Technical Staff doing AI safety interpretability research' or 'change the first Rinex.ai bullet to mention YOLOv11' or 'add Hindi to my skills' or 'drop the courses line'). The n8n workflow `resume-update` parses this with Ollama, patches resume.tex, rebuilds the PDF with tectonic, and returns it. This is the high-level entry point — use it whenever Owner says things like 'update my resume', 'I started a new job', 'add this to my CV', 'change X to Y in my resume'.",
+              {"properties": {"instruction": {"type": "string", "description": "natural-language description of the change"}}, "required": ["instruction"]},
+              update_latex_resume_fn, category="career", always_on=True, tags=["resume", "cv", "update", "edit", "latex", "pdf"]),
         Skill("zara_healthcheck", "Run a self-diagnostic: Ollama/model status, token validity (Notion, GitHub), memory store, and disk. Use when something seems broken or Owner asks if you/your integrations are working.",
               {"properties": {}, "required": []},
               zara_healthcheck_fn, category="meta", always_on=True, tags=["health", "status", "diagnostics", "debug"]),
@@ -1673,9 +1703,9 @@ def _builtin_skills() -> list[Skill]:
               {"properties": {"limit": {"type": "integer", "default": 20}}, "required": []},
               team_board_fn, category="team", always_on=True, tags=["team", "board", "status", "agents"]),
 
-        Skill("list_skills", "List all skills the agent currently has. Optionally filter by category.",
-              {"properties": {"category": {"type": "string"}}, "required": []},
-              list_skills_fn, category="meta", tags=["skills", "introspect"]),
+        Skill("list_skills", "List the skills the agent has. Default returns {count, always_on, long_tail, names[]} so you can answer how many or read the names cheaply. Pass verbose=true for full schemas (descriptions + parameters) when you need to pick which one to call. Optionally filter by category. ALWAYS call this when the user asks how many skills you have - the answer is in the count field.",
+              {"properties": {"category": {"type": "string"}, "verbose": {"type": "boolean", "default": False}}, "required": []},
+              list_skills_fn, category="meta", always_on=True, tags=["skills", "introspect", "count"]),
         Skill("search_tools", "Search the long-tail tool catalog by free-text query. Use this when the always-on tools don't cover your need.",
               {"properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 10}}, "required": ["query"]},
               search_tools_fn, category="meta", always_on=True, tags=["skills", "search"]),
@@ -2025,6 +2055,24 @@ def _builtin_skills() -> list[Skill]:
               job_search_fn, category="jobs", always_on=True,
               tags=["jobs", "job-search", "career", "hiring"]),
     ])
+    # ── needle (local 26M-param function-calling router) ────────────
+    # Only registered when NEEDLE_ROUTER_ENABLED is on. The skill wraps
+    # the 8 fine-tuned category needles (in /home/user/needle/checkpoints/finetuned/).
+    # gemma uses this to offload "which tool should I call?" for short,
+    # well-formed queries to a fast local model.
+    if NEEDLE_ROUTER_ENABLED:
+        try:
+            from router.needle_tools import register_needle_tools
+            # Make the needle package importable
+            import sys as _sys
+            if NEEDLE_ROUTER_PATH not in _sys.path:
+                _sys.path.insert(0, NEEDLE_ROUTER_PATH)
+            # Lazy-load via the gateway's gateway.registry list
+            register_needle_tools(skills)
+            logger.info("needle_router: skill registered (path=%s, conf=%.2f)",
+                        NEEDLE_ROUTER_PATH, NEEDLE_CONFIDENCE_THRESHOLD)
+        except Exception as e:
+            logger.warning("needle_router: failed to register skill: %s", e)
     return skills
 
 
@@ -2120,8 +2168,8 @@ class Gateway:
                 "reload_skill,remove_skill,rollback_skill,describe_skill,"
                 "create_agent_skill,session_stats,zara_healthcheck,"
                 "code_complexity,find_dead_code,repo_map,"
-                "notion_read,notion_save,notion_search,check_email,draft_email,"
-                "github_commit_push,github_create_repo,github_publish_dir,"
+                "read_page,save_to_inbox,search_pages,check_email,draft_email,"
+                "commit_and_push,create_repo,publish_directory,"
                 "job_search,team_board,team_post,portfolio_analytics,analyze_video,"
                 "ask_documents,index_document,list_documents,reach_trending,"
                 "list_scheduled_tasks,cancel_scheduled_task,snooze_reminder,"
@@ -2567,9 +2615,12 @@ class Gateway:
                 from memory_layer import memory_enforce as _me
                 _intent = _me.detect_memory_intent(text)
                 if _intent and not _me.already_handled(result.tool_calls):
+                    from core.config import OLLAMA_URL as _OU, MODEL as _MD
+                    _clf = (lambda b: _me.classify_quiet(b, _OU, _MD)) \
+                        if _intent.op == "remember" else None
                     logger.info(
                         f"memory-enforce chat={chat_id} "
-                        + _me.apply(_intent, self.bootstrap_store))
+                        + _me.apply(_intent, self.bootstrap_store, classify=_clf))
             except Exception as e:
                 logger.exception(f"memory-enforce failed for {chat_id}: {e}")
 
