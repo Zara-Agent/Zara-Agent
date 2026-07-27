@@ -21,6 +21,8 @@ Side-by-side mode:
 Use /v2 <text> to skip the old path and only get the gateway reply.
 """
 
+import re
+
 import asyncio
 import logging
 import subprocess
@@ -86,6 +88,31 @@ from tools.parse_tg_tool_schema import extract_schema_from_description
 from core.system_prompt import build_system_prompt as _build_v1_persona
 
 logger = logging.getLogger(__name__)
+# ── reply-context cleanup: strip tool-output blocks ──────────────────
+# When the user replies to a bot message that contained an appended tool
+# error (legacy agent used to tack "⚙️ **send_reaction** Output: ```...```"
+# onto its outgoing text), the LLM saw the error string as if the user
+# had said it, and parrotted the same canned response back.  This helper
+# drops those blocks so the LLM only sees real user text.
+_REPLY_TOOL_OUTPUT_RE = re.compile(
+    r"\u26ed\ufe0f\s+\*\*[^*]+\*\*\s+Output:\s*\n```[^\n]*\n.*?```",
+    flags=re.DOTALL,
+)
+_REPLY_TOOL_INLINE_RE = re.compile(
+    r"\n\n\*\*[^*]+\*\*:\s+[^\n]+(?=\n|$)",
+    flags=re.MULTILINE,
+)
+
+
+def _strip_tool_blocks(text):
+    if not text:
+        return text
+    out = _REPLY_TOOL_OUTPUT_RE.sub("", text)
+    out = _REPLY_TOOL_INLINE_RE.sub("", out)
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+    return out
+
+
 
 
 # ── logging (same as main.py) ────────────────────────────────────────────────
@@ -255,11 +282,11 @@ def _register_tg_registry_as_skills(gw: Gateway):
     long_tail = 0
     for tool_name, meta in agent_mod._TG_REGISTRY.items():
         try:
-            # send_reaction removed: the small model looped on it (retrying
-            # invalid emojis / NOT_MODIFIED), burning tool rounds so real
-            # work — e.g. run_agent("coder") — never got reached. Drop it.
-            if tool_name == "send_reaction":
-                continue
+            # send_reaction: was dropped because the small model looped
+            # (guessing target/message_id, retrying invalid emojis, NOT_MODIFIED).
+            # Safe to re-enable now - the wrapper below auto-fills target +
+            # message_id from CallContext, and the tool short-circuits on
+            # NOT_MODIFIED so retries can't burn tool rounds. 2026-07-24.
             desc = meta.get("description", tool_name) or tool_name
             schema = extract_schema_from_description(desc)
             fn = meta.get("fn")
@@ -279,6 +306,13 @@ def _register_tg_registry_as_skills(gw: Gateway):
                         _name in _CHAT_TARGET_TOOLS or "send" in _name
                     ):
                         args["target"] = str(ctx.chat_id)
+                    # send_reaction: also auto-fill message_id from the
+                    # message we're responding to. Docstring promises it; now
+                    # it actually happens.
+                    if (_name == "send_reaction" and ctx is not None
+                            and ctx.message_id is not None
+                            and not args.get("message_id")):
+                        args["message_id"] = int(ctx.message_id)
                     # Read-side default: current chat when target omitted.
                     if (ctx is not None and ctx.chat_id is not None
                             and _name in _CHAT_DEFAULT_TOOLS
@@ -368,6 +402,51 @@ async def _heartbeat_loop():
         except Exception:
             pass
         await asyncio.sleep(300)  # 5 min
+
+
+async def _gh_alert_drain(client):
+    """Drain GitHub-401 escalation records written by zara-discord.
+
+    discord_bot.py appends to /home/user/.agent_data/gh_alerts.jsonl
+    whenever a GitHub token fails 3+ times in an hour. This task reads
+    each line, DMs Owner, and removes the consumed record. Cheap loop
+    (every 15s); no work if the file is empty or missing.
+    """
+    import json as _json
+    from pathlib import Path as _P
+    p = _P("/home/user/.agent_data/gh_alerts.jsonl")
+    while True:
+        try:
+            if p.exists() and p.stat().st_size > 0:
+                # read all, then rewrite file with only unconsumed lines
+                lines = p.read_text(encoding="utf-8").splitlines()
+                kept: list[str] = []
+                for ln in lines:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        rec = _json.loads(ln)
+                    except Exception:
+                        continue
+                    msg = rec.get("msg")
+                    if msg:
+                        try:
+                            await client.send_message(123456789, msg)
+                        except Exception as _e:  # noqa: BLE001
+                            logger.warning("gh alert dm failed: %s", _e)
+                            kept.append(ln)  # retry next tick
+                    # else drop the record (we already sent it)
+                if kept:
+                    p.write_text("\n".join(kept) + "\n", encoding="utf-8")
+                else:
+                    try:
+                        p.unlink()
+                    except Exception:
+                        pass
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("gh_alert_drain tick error: %s", _e)
+        await asyncio.sleep(15)
 
 
 # ── main coroutine ──────────────────────────────────────────────────────────
@@ -521,6 +600,11 @@ async def run():
     # liveness heartbeat (paired with the stack watchdog + recovery notice)
     asyncio.create_task(_heartbeat_loop())
 
+    # 2026-07-24: drain GitHub 401-escalation alerts written by zara-discord
+    # when a token fails 3+ times in an hour. Cheap 15s loop, no-op when
+    # the file is empty.
+    asyncio.create_task(_gh_alert_drain(client))
+
     # One-time portfolio backfill so the analytics/graph aren't empty —
     # scans recent channel history (INSERT OR IGNORE, safe to repeat).
     from core.config import PORTFOLIO_CHANNEL_ID as _PF_CH
@@ -630,10 +714,17 @@ async def run():
             r"<tool_call>\b.*?</tool_call>",
             "", text, flags=_re.DOTALL | _re.IGNORECASE,
         )
-        # Strip the [Replying to: ...] prefix
+        # Strip the reply-target phrasing if the LLM echoes it back in
+        # its final reply. Match both the old [Replying to: ...] and
+        # the new structured "The user is replying to this earlier
+        # message: ... > ..." format we inject at the prompt layer.
         text = _re.sub(
             r"^\s*\[Replying to:[^\]]*\]\s*\n+",
             "", text, count=1, flags=_re.IGNORECASE,
+        )
+        text = _re.sub(
+            r"^\s*The user is replying to this earlier message:.*?Their new message is:.*?(?=\Z|\n\n)",
+            "", text, count=1, flags=_re.IGNORECASE | _re.DOTALL,
         )
         # Collapse runs of 3+ blank lines that may have been left
         # behind after stripping, then lstrip.
@@ -873,7 +964,9 @@ async def run():
             size_kb = int(getattr(_rdoc2, "size", 0) or 0) // 1024
             cap = ""
             try:
-                cap = (replied.text or replied.raw_text or "").strip()
+                cap = _strip_tool_blocks(
+                    (replied.text or replied.raw_text or "").strip()
+                )
             except Exception:
                 pass
             capline = f" Its caption was: {cap!r}." if cap else ""
@@ -886,7 +979,9 @@ async def run():
                 f"[file: {fname or mime}]",
             )
         try:
-            replied_text = (replied.text or replied.raw_text or "").strip()
+            replied_text = _strip_tool_blocks(
+                (replied.text or replied.raw_text or "").strip()
+            )
         except Exception:
             replied_text = ""
         if not replied_text and getattr(replied, "media", None):
@@ -894,8 +989,17 @@ async def run():
             replied_text = f"[{replied.media.__class__.__name__}]"
         if not replied_text:
             return text, None
+        # Phrase the reply-target in a structured way so small models
+        # (qwen3-4b-fast) can't miss it. The previous format used
+        # repr() which 4B models often treat as a no-op string and
+        # ignore. Plain quoted prose works better.
+        quoted = (replied_text[:400] + '...') if len(replied_text) > 400 else replied_text
         return (
-            f"[Replying to: {replied_text!r}]\n\n{text}",
+            f"The user is replying to this earlier message:\n\n"
+            f"  > {quoted}\n\n"
+            f"Their new message is:\n\n"
+            f"  > {text}\n\n"
+            f"Treat the earlier message as established context when interpreting the new one.",
             replied_text,
         )
 
