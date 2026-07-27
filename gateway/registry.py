@@ -42,6 +42,27 @@ logger = logging.getLogger(__name__)
 class SkillRegistry:
     """A name -> Skill mapping with search and reload."""
 
+    # Aliases for renamed skills - maps OLD name -> NEW name.
+    # Loaded from settings at construction; lets the LLM use either
+    # the new canonical name (e.g. "search_pages") or the legacy
+    # name (e.g. "notion_search") without us breaking.
+    _ALIASES: dict[str, str] = {
+        # notion: legacy "notion_*" -> verb-based
+        "notion_search":   "search_pages",
+        "notion_read":     "read_page",
+        "notion_create":   "draft_page",
+        "notion_append":   "append_to_page",
+        "notion_save":     "save_to_inbox",
+        # git: legacy "github_*" -> verb-based
+        "github_create_repo":   "create_repo",
+        "github_publish_dir":   "publish_directory",
+        "github_commit_push":   "commit_and_push",
+        "github_clone":         "clone_repository",
+        "github_list_repos":    "list_repositories",
+        "github_open_pr":       "open_pull_request",
+        "github_create_issue":  "open_issue",
+    }
+
     def __init__(self):
         self._skills: dict[str, Skill] = {}
 
@@ -79,7 +100,18 @@ class SkillRegistry:
         return True
 
     def get(self, name: str) -> Optional[Skill]:
-        return self._skills.get(name)
+        # Resolve legacy aliases transparently: if the caller asks for
+        # an old name we still know (e.g. "notion_search") and it isn't
+        # registered, look up the canonical new name (e.g.
+        # "search_pages") instead. This lets the LLM, logs, and any
+        # saved tool_calls use either name without us breaking.
+        skill = self._skills.get(name)
+        if skill is not None:
+            return skill
+        canonical = self._ALIASES.get(name)
+        if canonical is not None:
+            return self._skills.get(canonical)
+        return None
 
     def has(self, name: str) -> bool:
         return name in self._skills

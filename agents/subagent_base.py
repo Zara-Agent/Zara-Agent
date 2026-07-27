@@ -291,9 +291,13 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
 _FALLBACK_MODELS: Dict[str, List[str]] = {
     # glm-4.6 / minimax-m2 were RETIRED by ollama.com on 2026-06-16 (HTTP
     # 410) — ladders refreshed to models verified live on 2026-07-03.
-    "coder": ["qwen3-coder:480b-cloud", "kimi-k2.5:cloud"],
+    "coder": ["kimi-k2.5:cloud"],  # qwen3-coder:480b-cloud retired 2026-07-24 (HTTP 410 nightly)
     "reasoner": ["kimi-k2.6:cloud", "kimi-k2.5:cloud"],
-    "ml_intern": ["kimi-k2.6:cloud", "kimi-k2.5:cloud"],
+    # 2026-07-24: kimi-k2.6:cloud returns a refusal ("I don't have real-time
+    # access to news...") on ml_intern's news-brief payload — not a hard
+    # empty, but useless. Put kimi-k2.5 first so a single failure retries
+    # the working model before falling through to the refusaler.
+    "ml_intern": ["kimi-k2.5:cloud", "kimi-k2.6:cloud"],
     "recruiter": ["kimi-k2.6:cloud"],
 }
 
