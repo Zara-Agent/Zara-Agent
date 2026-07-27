@@ -55,6 +55,14 @@ BOOTSTRAP_FILES: tuple[str, ...] = (
     "chats.md",
 )
 
+QUIET_FILE: str = "explicit_quiet.md"
+# Readable/writable but deliberately NOT in BOOTSTRAP_FILES: it is
+# excluded from build_snapshot() and therefore never auto-read by
+# proactive / briefing / consolidation. It holds "known but never
+# surface unprompted" facts, injected only into the live interactive
+# chat prompt (see gateway/agent_loop.py).
+_ALLOWED_FILES: tuple[str, ...] = BOOTSTRAP_FILES + (QUIET_FILE,)
+
 
 def _default_content(name: str) -> str:
     """Return a minimal template for a bootstrap file."""
@@ -134,7 +142,7 @@ class BootstrapStore:
         store = BootstrapStore()
         text = store.read_file("explicit.md")
         store.update_file("explicit.md", "add", "", "Owner loves matcha.")
-        snapshot = store.build_snapshot(budget=4000)
+        snapshot = store.build_snapshot(budget=12000)
     """
 
     def __init__(self, base_dir: Optional[Path] = None) -> None:
@@ -148,7 +156,7 @@ class BootstrapStore:
     # ── helpers ─────────────────────────────────────────────────────────────
 
     def _file_path(self, name: str) -> Path:
-        if name not in BOOTSTRAP_FILES:
+        if name not in _ALLOWED_FILES:
             raise ValueError(f"unknown bootstrap file: {name!r}")
         return self._base / name
 
@@ -248,7 +256,7 @@ class BootstrapStore:
 
     # ── snapshot ──────────────────────────────────────────────────────────────
 
-    def build_snapshot(self, budget: int = 4000) -> str:
+    def build_snapshot(self, budget: int = 12000) -> str:  # 2026-07-24: was 8000
         """Build a frozen snapshot of all bootstrap files, truncated to
         ``budget`` characters.
 
@@ -273,8 +281,8 @@ class BootstrapStore:
             self._snapshot_budget = budget
             return snapshot
 
-        # need to truncate — sort by mtime ascending (least recent first)
-        files_data.sort(key=lambda t: t[1])
+        # need to truncate — sort by mtime DESCENDING (most recent first; drop oldest first when over budget)
+        files_data.sort(key=lambda t: t[1], reverse=True)
         # try dropping whole files first
         truncated: list[tuple[str, float, str]] = []
         current_len = 0
@@ -297,7 +305,7 @@ class BootstrapStore:
         self._snapshot_budget = budget
         return snapshot
 
-    def inject_into_prompt(self, system_prompt: str, budget: int = 4000) -> str:
+    def inject_into_prompt(self, system_prompt: str, budget: int = 12000) -> str:  # 2026-07-24: was 8000
         """Append the bootstrap snapshot to a system prompt string."""
         snapshot = self.build_snapshot(budget)
         if not snapshot:

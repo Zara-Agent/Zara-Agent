@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Optional, Literal
+from typing import Callable, Optional, Literal
 
 # The memory tools gemma *could* have called. If any fired this turn, she
 # handled it herself and the guard stays out of the way.
@@ -99,17 +99,73 @@ def already_handled(tool_calls) -> bool:
     return False
 
 
-def apply(intent: MemoryIntent, bootstrap_store) -> str:
-    """Force the write into bootstrap ``explicit.md``. Returns a short log note.
-    Never raises — returns an ``[error] ...`` string on failure."""
+def apply(intent: MemoryIntent, bootstrap_store,
+          classify: Optional[Callable[[str], bool]] = None) -> str:
+    """Force the write into bootstrap memory. Returns a short log note.
+    Never raises — returns an ``[error] ...`` string on failure.
+
+    ``remember`` writes go to ``explicit.md`` (open — fine to surface
+    proactively) unless *classify* returns True, in which case they go to
+    ``explicit_quiet.md`` (known but never surfaced unprompted). ``forget``
+    is tried against both files."""
     if bootstrap_store is None:
         return "[error] no bootstrap_store"
     try:
         if intent.op == "forget":
             ok = bootstrap_store.update_file("explicit.md", "remove", intent.body, "")
-            return f"forget {'ok' if ok else 'no-match'}: {intent.body!r}"
+            okq = False
+            try:
+                okq = bootstrap_store.update_file("explicit_quiet.md", "remove", intent.body, "")
+            except Exception:
+                okq = False
+            return f"forget {'ok' if (ok or okq) else 'no-match'}: {intent.body!r}"
+        quiet = False
+        if classify is not None:
+            try:
+                quiet = bool(classify(intent.body))
+            except Exception:
+                quiet = False
+        target = "explicit_quiet.md" if quiet else "explicit.md"
         line = f"- {intent.body}"
-        ok = bootstrap_store.update_file("explicit.md", "add", "", line)
-        return f"remember {'ok' if ok else 'blocked'}: {intent.body!r}"
+        ok = bootstrap_store.update_file(target, "add", "", line)
+        tier = "quiet" if quiet else "open"
+        return f"remember[{tier}] {'ok' if ok else 'blocked'}: {intent.body!r}"
     except Exception as e:  # pragma: no cover - defensive
         return f"[error] {e}"
+
+
+def classify_quiet(body: str, ollama_url: str, model: str,
+                   timeout: float = 20.0) -> bool:
+    """True if a remembered fact should be QUIET (known, never surfaced
+    unprompted) rather than OPEN (fine in a proactive check-in). Fails
+    safe to False (open) on any error — the write must never be lost."""
+    import requests
+    sys_p = (
+        "You classify one remembered fact about Owner as QUIET or OPEN.\n"
+        "QUIET = personal or sensitive: a boundary or preference, feelings, "
+        "health, relationships, credentials/handles, or anything he would NOT "
+        "want a friend to bring up unprompted (e.g. 'I hate surprise calls', "
+        "'don\u2019t mention my ex', 'therapy is on Mondays').\n"
+        "OPEN = neutral logistics or context a friend could naturally mention "
+        "in a check-in (e.g. 'interview Thursday 3pm', 'building a Pi "
+        "assistant', 'trip to Goa next week').\n"
+        "Answer with EXACTLY one word: QUIET or OPEN."
+    )
+    try:
+        r = requests.post(
+            ollama_url,
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": sys_p},
+                    {"role": "user", "content": f'Fact: "{body}"'},
+                ],
+                "stream": False,
+                "options": {"temperature": 0.0, "num_predict": 4},
+            },
+            timeout=timeout,
+        )
+        out = (r.json().get("message", {}).get("content", "") or "").strip().upper()
+        return "QUIET" in out
+    except Exception:
+        return False
