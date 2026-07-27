@@ -52,6 +52,81 @@ from . import skill_health
 logger = logging.getLogger(__name__)
 
 
+
+# ---------------------------------------------------------------------------
+# Time-sensitivity helpers (2026-07-27)
+# ---------------------------------------------------------------------------
+# When the session deque is older than a few minutes, Zara should be able
+# to tell what time it is, when the user last spoke, and how long ago a
+# given thing was said. The system prompt gets an absolute "Now" line
+# and each prior turn in the chat log gets a relative "[<age> ago]" tag.
+#
+# Times are always rendered in IST (the user's local time).
+
+def _humanize_age(seconds: float) -> str:
+    """Render seconds-ago as a SHORT form (no trailing 'ago').
+
+    Returns 'just now', '5 min', '3 hours', '2 days', etc. The caller
+    composes this as '[<X> ago]' for chat-log tags. Negative values
+    fall through to 'just now' (defensive: clock skew should not
+    produce nonsense).
+    """
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{int(seconds/60)} min"
+    if seconds < 86400:
+        h = int(seconds/3600)
+        return f"{h} hour{'s' if h != 1 else ''}"
+    if seconds < 86400 * 2:
+        return "yesterday"
+    if seconds < 86400 * 7:
+        d = int(seconds/86400)
+        return f"{d} days"
+    if seconds < 86400 * 30:
+        w = int(seconds/86400/7)
+        return f"{w} week{'s' if w != 1 else ''}"
+    mo = int(seconds/86400/30)
+    return f"{mo} month{'s' if mo != 1 else ''}"
+
+
+def _format_now() -> str:
+    """Current IST time as '07:45 PM IST, Mon Jul 27'.
+
+    Uses zoneinfo when available (Py 3.9+); falls back to a fixed
+    +05:30 offset (India does not observe DST).
+    """
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Asia/Kolkata")).strftime(
+            "%I:%M %p IST, %a %b %d"
+        )
+    except Exception:
+        # Fallback: add +05:30 offset to UTC
+        from datetime import datetime, timedelta, timezone
+        ist = timezone(timedelta(hours=5, minutes=30))
+        return datetime.now(ist).strftime("%I:%M %p IST, %a %b %d")
+
+
+def _age_tag_for_turn(user_ts: float, now_ts: float) -> str:
+    """Format the elapsed-age tag for one prior turn.
+
+    user_ts <= 0 marks rehydrated turns whose real timestamp is not in
+    the markdown memory store. Render them as '[time unknown]' so the
+    LLM knows the value is missing rather than just-now.
+    """
+    if user_ts <= 0:
+        return "[time unknown]"
+    age = now_ts - user_ts
+    if age < 0:
+        age = 0  # defensive against clock skew
+    h = _humanize_age(age)
+    if h == "just now":
+        return "[just now]"
+    return f"[{h} ago]"
+
+
 # ---------------------------------------------------------------------------
 # LLM client interface
 # ---------------------------------------------------------------------------
@@ -150,13 +225,21 @@ class AgentLoop:
         # Build initial messages
         messages: list = []
         messages.append(self._build_system_message(session))
-        # Prior turns (user + assistant) as chat history
+        # Prior turns (user + assistant) as chat history. Each turn is
+        # tagged with its elapsed-age so the LLM can place it in time.
+        # Rehydrated turns (user_ts == 0.0) render as '[time unknown]'.
+        import time as _t
+        _now_ts = _t.time()
         prior_turns = list(session.recent_turns()[:-1])  # exclude the one we just started
         for prev in prior_turns:
+            # user_ts is the user-side timestamp; assistant_ts is
+            # for Zara's reply. Either works for the age tag (they're
+            # within a few seconds of each other); pick user_ts.
+            age_tag = _age_tag_for_turn(prev.user_ts, _now_ts)
             if prev.user_text:
-                messages.append(UserMessage(content=prev.user_text))
+                messages.append(UserMessage(content=f"{age_tag} {prev.user_text}"))
             if prev.assistant_text:
-                messages.append(AssistantMessage(content=prev.assistant_text))
+                messages.append(AssistantMessage(content=f"{age_tag} {prev.assistant_text}"))
 
         # Recent-conversation preamble: explicit recap so small models
         # (qwen3-4b-fast) can't miss short follow-ups like 'install it'
@@ -176,7 +259,10 @@ class AgentLoop:
         if prev_user or prev_assistant:
             sys_msg = messages[0]
             if hasattr(sys_msg, 'content'):
-                recap_lines = ['# Recent conversation (most recent first)']
+                recap_lines = [
+                    '# Recent conversation (most recent first)',
+                    f'- Now: {_format_now()}',
+                ]
                 if prev_user:
                     recap_lines.append(f'- Last user said: {prev_user!r}')
                 if prev_assistant:
