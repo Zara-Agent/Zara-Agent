@@ -271,7 +271,9 @@ class AgentLoop:
                     recap_lines.append(f'- You replied: {prev_assistant!r}')
                 sys_msg.content = sys_msg.content + '\n\n' + '\n'.join(recap_lines)
 
-        messages.append(UserMessage(content=user_text))
+        # 2026-07-28: force /no_think token first so qwen3 chatml thinking
+        # mode stays off (ollama --no-jinja ignores the payload flag).
+        messages.append(UserMessage(content="/no_think " + user_text))
 
         rounds = 0
         all_tool_calls: list[dict[str, Any]] = []
