@@ -68,6 +68,62 @@ _HOST = "api.mangadex.org"
 _dns_ready = False
 
 _READER = "https://mangadex.org/title/"
+
+# --- second source -------------------------------------------------------
+# MangaDex is the only aggregator with a documented public API that serves
+# page images (the at-home endpoint), which is why it is the one we download
+# from. Its *catalogue* is the weak point: it had nothing readable for
+# "Existence", so she could only say "nothing to send".
+#
+# MangaUpdates has an open, unauthenticated API with a far broader catalogue
+# (45 hits for that same title) — metadata only, no pages. So it is the
+# fallback for "what is this and where does it officially live", not a second
+# download source. Comick was the obvious candidate for that and sits behind a
+# Cloudflare bot challenge; getting past it means defeating an access control.
+_MU_API = "https://api.mangaupdates.com/v1"
+_MU_SERIES = "https://www.mangaupdates.com/series/"
+
+
+def _mu_search(title: str, limit: int = 5) -> list[dict]:
+    """Search MangaUpdates. Returns [] on any failure — this is a fallback and
+    must never be the reason a manga command dies."""
+    try:
+        from utils.dns_fallback import ensure_resolvable
+        ensure_resolvable("api.mangaupdates.com")
+    except Exception:
+        pass
+    try:
+        r = requests.post(f"{_MU_API}/series/search", timeout=25,
+                          headers={"Content-Type": "application/json",
+                                   "User-Agent": _HEADERS["User-Agent"]},
+                          json={"search": title, "perpage": max(1, min(limit, 10))})
+        r.raise_for_status()
+        return [x.get("record", {}) for x in (r.json().get("results") or [])]
+    except Exception as e:  # noqa: BLE001
+        logger.debug("mangaupdates search failed: %s", e)
+        return []
+
+
+def _mu_line(rec: dict) -> str:
+    bits = [f"**{rec.get('title') or 'untitled'}**"]
+    meta = []
+    if rec.get("year"):
+        meta.append(str(rec["year"]))
+    if rec.get("type"):
+        meta.append(str(rec["type"]))
+    rating = rec.get("bayesian_rating")
+    if rating:
+        meta.append(f"★{rating}")
+    gen = [g.get("genre") for g in (rec.get("genres") or [])][:3]
+    if gen:
+        meta.append(", ".join(g for g in gen if g))
+    if meta:
+        bits.append("  " + " · ".join(meta))
+    if rec.get("url"):
+        bits.append(f"  {rec['url']}")
+    return "\n".join(bits)
+
+
 _CHAPTER_READER = "https://mangadex.org/chapter/"
 
 
@@ -685,11 +741,17 @@ async def manga_download_fn(args, *, ctx=None):
         if not chs and lang:
             chs, total = await asyncio.to_thread(_chapters, m["id"], "", 100, False)
         if not chs:
-            # No link here. The rule is that a link is only worth sending when
-            # it gets him something the file couldn't — and this link opens a
-            # page with nothing readable on it, which is the one case where it
-            # is pure noise. (2026-07-30: he saw it and said so.)
-            return (f"❌ found “{_title_of(m)}” but MangaDex has no readable "
+            # No MangaDex link here: it opens a page with nothing readable on
+            # it, which is the one case where the link is pure noise (he said
+            # so on 2026-07-30). Fall back to MangaUpdates so a dead end at
+            # least becomes "a chat message".
+            name_ = _title_of(m)
+            alt = await asyncio.to_thread(_mu_search, name_, 3)
+            if alt:
+                return (f"❌ “{name_}” MangaDex pe readable chapters nahi hain — "
+                        f"file nahi bhej sakti.\n\nMangaUpdates pe mila:\n"
+                        + "\n".join(_mu_line(a) for a in alt[:2]))
+            return (f"❌ found “{name_}” but MangaDex has no readable "
                     f"chapters for it — nothing to send.")
         ch = _pick_chapter(chs, wanted)
         if ch is None:
@@ -851,3 +913,41 @@ async def manga_for_anime_fn(args, *, ctx=None):
                      f"I'd have to check per-episode notes to tell you exactly "
                      f"where to pick up.")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# cross-source lookup
+# ---------------------------------------------------------------------------
+async def manga_lookup_fn(args, *, ctx=None):
+    """Search both catalogues. MangaDex answers 'can I read it here',
+    MangaUpdates answers 'does it exist at all' — which is the question that
+    was going unanswered when MangaDex came back empty."""
+    q = (args.get("title") or args.get("query") or "").strip()
+    if not q:
+        return "❌ kaunsa manga? naam bata"
+
+    dex, mu = [], []
+    try:
+        dex = await asyncio.to_thread(_search, q, 3)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("manga_lookup: mangadex failed: %s", e)
+    try:
+        mu = await asyncio.to_thread(_mu_search, q, 4)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("manga_lookup: mangaupdates failed: %s", e)
+
+    if not dex and not mu:
+        return f"❌ {q!r} kisi bhi source pe nahi mila"
+
+    out = []
+    if dex:
+        out.append("📗 MangaDex (yahan se file bhej sakti hoon):")
+        for m in dex[:3]:
+            out.append(f"• {_title_of(m)}")
+    else:
+        out.append("📗 MangaDex: kuch nahi mila")
+    if mu:
+        out.append("\n📕 MangaUpdates (info only, file nahi):")
+        for r in mu[:3]:
+            out.append(_mu_line(r))
+    return "\n".join(out)

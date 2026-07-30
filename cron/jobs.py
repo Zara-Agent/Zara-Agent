@@ -496,6 +496,14 @@ def default_jobs() -> list[Job]:
         ),
         # Phase 8: idle memory layer maintenance
         memory_idle_job(),
+        Job(
+            name="anime_alerts",
+            schedule="@every 20m",
+            callable="tools.anime_alerts:tick_anime_alerts",
+            description="Ping Owner when a tracked anime's episode drops",
+            timeout_seconds=180.0,
+            retry=RetryPolicy(max_attempts=2, backoff_seconds=60.0),
+        ),
     ]
 
 

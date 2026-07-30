@@ -1699,7 +1699,7 @@ def _builtin_skills() -> list[Skill]:
     from tools.manga_tools import (
         manga_search_fn, manga_chapters_fn, manga_popular_fn,
         manga_discover_fn, manga_random_fn, manga_readlist_fn,
-        manga_download_fn, manga_for_anime_fn,
+        manga_download_fn, manga_for_anime_fn, manga_lookup_fn,
     )
     from core.job_apply import (
         job_fit_fn, cover_letter_fn,
@@ -1709,6 +1709,7 @@ def _builtin_skills() -> list[Skill]:
         # under it and drops one of the two same-named Skill entries.
         interview_prep_fn as interview_brief_fn,
     )
+    from tools.anime_alerts import anime_alert_fn
     from tools.memory_tools import memory_backup_fn
     from tools.team_tools import team_post_fn, team_board_fn
     from tools.git_tools import (
@@ -1871,6 +1872,12 @@ def _builtin_skills() -> list[Skill]:
         Skill("interview_brief", "Prep Owner for an interview against ONE SPECIFIC posting he has the link or text for: what they'll probe, STAR answers built from his real projects, where they'll push, and questions to ask back. Pass `url` or `text`. (For his current top job match without a link, use interview_prep instead.)",
               {"properties": {"url": {"type": "string"}, "text": {"type": "string"}}, "required": []},
               interview_brief_fn, category="jobs", always_on=False, tags=["interview", "prep", "star", "questions", "hr round", "technical round"]),
+        Skill("manga_lookup", "Look a manga up across BOTH catalogues: MangaDex (where a file can actually come from) and MangaUpdates (much bigger catalogue, info only). Use when a title isn't on MangaDex, when he asks what a manga is, or when manga_download came back empty. Answers 'does it even exist' as well as 'can I read it here'.",
+              {"properties": {"title": {"type": "string"}}, "required": ["title"]},
+              manga_lookup_fn, category="manga", always_on=False, tags=["manga", "lookup", "info", "exists", "mangaupdates", "search", "other sites"]),
+        Skill("anime_alert", "Track an anime and ping Owner when a new episode drops. action: add (default), remove, list. Use for 'iske episodes ka batana', 'notify me when <show> ep comes', 'alert lagao'. Checks every 20 min on its own — he does not need to ask again.",
+              {"properties": {"action": {"type": "string", "enum": ["add", "remove", "list"], "default": "add"}, "title": {"type": "string", "description": "anime title"}}, "required": []},
+              anime_alert_fn, category="anime", always_on=False, tags=["anime", "alert", "notify", "episode", "track", "airing", "reminder"]),
         Skill("memory_backup", "Back up your own memory to the private GitHub repo right now — transcripts, the search index, and the curated bootstrap facts. Use when Owner says 'back up your memory', 'push your memory', or before anything risky on the Pi. It also runs nightly on its own at 03:32, so say if there was nothing new to save.",
               {"properties": {}, "required": []},
               memory_backup_fn, category="meta", always_on=True, tags=["memory", "backup", "push", "sync", "github", "save"]),
