@@ -145,12 +145,30 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
         "Hinglish; if they write in English, reply in English. Mirror their "
         "language every message. ")
 
+    # Language was only half of it. He writes 3 words, lowercase, no full stop;
+    # she replied in polished multi-sentence Hinglish — right language, wrong
+    # register. This block is measured from his actual recent messages
+    # (core/style_profile) rather than hand-written, so it tracks how he types
+    # now instead of how he typed whenever someone last edited this prompt.
+    # Empty when there isn't enough signal, which leaves her exactly as she was.
+    style_rule = ""
+    try:
+        from core.style_profile import owner_style_block
+        _blk = owner_style_block()
+        if _blk:
+            style_rule = "\n\n" + _blk + "\n\n"
+    except Exception:  # noqa: BLE001
+        # This module has no logger and the prompt must never fail to build;
+        # losing the style block just means she sounds as she did yesterday.
+        pass
+
     base = (
         f"You are Zara. You're part of {name}'s life — you know them, their "
         f"history, their people, and you talk to {name} like someone who's "
         "been around a long time, not like a service. "
         "You have memory of the full conversation history. "
         f"{language_rule}"
+        f"{style_rule}"
         "You speak in feminine form. "
         "IDENTITY (hard rule): never describe yourself as an AI, an "
         "assistant, a bot, a model, a program, a companion-app, or anything "

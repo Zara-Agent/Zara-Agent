@@ -537,6 +537,45 @@ def _make_router() -> web.RouteTableDef:
         logger.info(f"Webhook: delivered file to Telegram — {os.path.basename(path)}")
         return web.json_response({"ok": True, "delivered": os.path.basename(path)})
 
+    @router.post("/deliver/message")
+    async def deliver_message(request: web.Request):
+        """Send a text message to Owner's Telegram via the LIVE Telethon client.
+
+        The file sibling above already existed; this is the text case. It runs
+        on the live client on purpose — opening a second TelegramClient on the
+        same StringSession to send one message risks invalidating the session
+        the whole bot is running on.
+
+        Body: {"text": "...", "parse_mode": "md"|"html"|null}.
+        """
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+
+        text = (data.get("text") or "").strip()
+        if not text:
+            return web.json_response({"error": "text required"}, status=400)
+        mode = data.get("parse_mode")
+        if mode not in (None, "md", "markdown", "html"):
+            return web.json_response({"error": f"bad parse_mode: {mode}"}, status=400)
+
+        client = _state["telethon_client"]
+        owner_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else None
+        if not client or not owner_id:
+            return web.json_response(
+                {"error": "telegram client unavailable"}, status=503)
+        try:
+            await client.send_message(owner_id, text, parse_mode=mode)
+        except Exception as e:
+            logger.exception("deliver/message send failed")
+            return web.json_response({"error": str(e)}, status=500)
+        logger.info(f"Webhook: delivered message to Telegram ({len(text)} chars, "
+                    f"parse_mode={mode})")
+        return web.json_response({"ok": True, "chars": len(text)})
+
     @router.post("/agent/run")
     async def agent_run(request: web.Request):
         """Run one sub-agent inside the live process and return its output.

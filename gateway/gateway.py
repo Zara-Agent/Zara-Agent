@@ -2531,6 +2531,18 @@ class Gateway:
                 f"start_cron: using {len(registry)} existing job(s) from {path}"
             )
 
+        # Keep .memory/bootstrap/cronjobs.md honest. It is injected into Zara's
+        # prompt, and hand-maintained it drifted for two months (3 invented jobs,
+        # all "pending", while 12 were running) — so she answered questions about
+        # her own schedule from fiction. Derived here, it cannot drift.
+        # NOTE: cron.jobs.ensure_seeded looks like the natural home for this and
+        # is dead code — nothing calls it. This is the live path.
+        try:
+            from cron.cronjobs_doc import refresh as _refresh_cronjobs_md
+            _refresh_cronjobs_md(list(registry.all()), db_path=path)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("cronjobs.md refresh skipped: %s", e)
+
         runner = Runner(registry, history)
         self._cron_runner = runner
 

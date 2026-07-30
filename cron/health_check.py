@@ -165,7 +165,13 @@ def _check_backup_freshness() -> str | None:
 def _check_cron_failures() -> str | None:
     try:
         import sqlite3
-        db = Path.home() / ".agent_data" / "cron.db"
+        # core.config.DATA_DIR, not Path.home(): the runner writes cron.db into
+        # AGENT_DATA_DIR (/opt/zara/.agent_data, 24MB and live),
+        # while ~/.agent_data/cron.db is a 0-byte leftover. This check read the
+        # empty one, so it reported "no cron failures" unconditionally — it
+        # stayed silent through the nightly `dreaming` timeouts.
+        from core.config import DATA_DIR
+        db = Path(DATA_DIR) / "cron.db"
         if not db.exists():
             return None
         since = time.time() - 86400
