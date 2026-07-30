@@ -89,7 +89,8 @@ async def _build_pwa_gateway():
     from core.system_prompt import build_system_prompt
 
     cfg = GatewayConfig(
-        model=MODEL, temperature=0.7, num_ctx=16384, max_tool_rounds=6,
+        # 2026-07-30: bumped 16384 -> 65536, same fix as main_v2.py.
+        model=MODEL, temperature=0.7, num_ctx=65536, max_tool_rounds=6,
         owner="Owner", persona=build_system_prompt,
         data_dir=Path(_DD), ollama_url=OLLAMA_URL,
     )

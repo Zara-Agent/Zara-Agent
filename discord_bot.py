@@ -70,7 +70,11 @@ async def _build_gateway():
     from core.system_prompt import build_system_prompt
 
     cfg = GatewayConfig(
-        model=MODEL, temperature=0.7, num_ctx=16384, max_tool_rounds=6,
+        # 2026-07-30: bumped 16384 -> 65536, same fix as main_v2.py --
+        # the inline tool-description system prompt alone was already
+        # bigger than 16384 tokens, trimming conversation history to
+        # nothing on every turn.
+        model=MODEL, temperature=0.7, num_ctx=65536, max_tool_rounds=6,
         owner="Owner",
         # Discord surface: tells her she has channel/file/voice/reminder tools
         # and <@id> mentions — NOT the telethon cross-chat tools / tg:// syntax.

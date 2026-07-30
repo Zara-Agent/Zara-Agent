@@ -181,7 +181,16 @@ def _chunk_text(text: str, limit: int = 3900) -> list[str]:
 class GatewayConfig:
     model: str = "zara-local"
     temperature: float = 0.7
-    num_ctx: int = 16384  # 2026-07-27: bumped from 8192 for system prompt bloat
+    # 2026-07-27: bumped 8192 -> 16384 for system prompt bloat.
+    # 2026-07-30: bumped again, 16384 -> 65536 -- the inline tool/skill
+    # description prompt alone had grown to 74k-87k chars (~21k-25k
+    # tokens), already bigger than 16384. TrimMiddleware was doing its
+    # job (protecting the system prompt from Ollama's silent front-drop)
+    # but had nothing left to keep: it dropped 33-35 messages on every
+    # single turn, so conversation history never survived past ~1
+    # exchange. All three live entry points (main_v2.py, discord_bot.py,
+    # zara_server.py) pass num_ctx explicitly and needed the same bump.
+    num_ctx: int = 65536
     max_tool_rounds: int = 8
     owner: str = "Owner"
     # Either a static string (back-compat) or a callable(chat_id) -> str

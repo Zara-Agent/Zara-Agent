@@ -180,7 +180,12 @@ async def _build_gateway(client: TelegramClient) -> Gateway:
     cfg = GatewayConfig(
         model=MODEL,
         temperature=0.7,
-        num_ctx=16384,
+        # 2026-07-30: the system prompt alone (all tool/skill descriptions
+        # inline, Hermes-style) now runs 74k-87k chars (~21k-25k tokens).
+        # At 16384 this left NO room for conversation history -- trim was
+        # dropping 33-35 messages on every single turn, so Zara had zero
+        # real memory even within one exchange. Bumped with real headroom.
+        num_ctx=65536,
         max_tool_rounds=6,
         owner="Owner",
         # Per-chat persona: v1's full system prompt (mode overlay,
