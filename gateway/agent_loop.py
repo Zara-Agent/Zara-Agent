@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import collections
 import difflib
 import logging
 import re
@@ -467,6 +468,21 @@ class AgentLoop:
 
             # Loop: let the LLM continue with the results
             continue
+
+        # Why a turn burned its tool budget is the single most useful thing
+        # to know afterwards, and until now `errors` was counted but never
+        # written down -- a run could log "errors=24" with no record of what
+        # the 24 were. Log the distinct reasons (capped) so a bad model or a
+        # broken tool is identifiable from the log alone.
+        if errors:
+            _kinds = collections.Counter(
+                str(e).split(":")[0].strip()[:60] for e in errors)
+            logger.warning(
+                "tool errors this turn (chat=%s model=%s): %d total -- %s",
+                getattr(session, "chat_id", "?"), self.model, len(errors),
+                "; ".join(f"{k} x{n}" for k, n in _kinds.most_common(6)))
+            for _e in errors[:3]:
+                logger.warning("  first errors: %s", str(_e)[:300])
 
         if rounds >= self.max_tool_rounds and not final_text:
             final_text = turn.assistant_text or "[hit max tool rounds]"

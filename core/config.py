@@ -176,9 +176,17 @@ VISION_FRAMES       = int(os.environ.get("VISION_FRAMES", "5"))
 # tags (2/2 on the raw payload); kimi-k2.5 verified end-to-end through the
 # real coder loop (plans, writes the file, runs it, asserts, honest success).
 # Fallbacks if it degrades: glm-4.6:cloud, minimax-m2:cloud.
-# 2026-07-29: kimi-k2.5 retires 2026-07-31. glm-5.2:cloud verified live
+# 2026-07-30: glm-5.2 -> kimi-k2.6. glm was benchmarked at 0/5 on
+# HERMES-style tool calls (the format the gateway actually uses --
+# tools in the system prompt, calls as <tool_call> text). It emits
+# broken shapes: args flattened to top level ({"name": "run_shell",
+# "cmd": "..."}) and name/args split across lines. It scores 5/5 only
+# on the OpenAI `tools` API field, which this codebase never uses.
+# kimi-k2.6 and kimi-k2.5 are 5/5, gpt-oss:120b 4/5; k2.5 retires
+# 2026-07-31 so k2.6 is the pick.
+# (superseded) 2026-07-29: kimi-k2.5 retires 2026-07-31. glm-5.2:cloud verified live
 # (chat 1.5s, tool call returns correct name + args).
-CODING_MODEL        = os.environ.get("CODING_MODEL", "glm-5.2:cloud")
+CODING_MODEL        = os.environ.get("CODING_MODEL", "kimi-k2.6:cloud")
 # Reasoning sub-agent model — for hard non-coding analysis/planning that
 # Zara delegates. Cloud tag = zero phone-RAM cost.
 # SWITCHED 2026-06-12 glm-5.1 → minimax-m2: benchmarked, glm-5.1 returned
