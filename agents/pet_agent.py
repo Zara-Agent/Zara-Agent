@@ -95,7 +95,7 @@ def ask_ollama(chat_id: str, user_text: str, system: str) -> str:
                 "messages": messages,
                 "stream": False,
                 "think": False,
-                "options": {"temperature": 0.95, "num_ctx": 512}
+                "options": {"temperature": 0.95, "num_ctx": 16384}
             },
             timeout=30
         )

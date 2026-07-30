@@ -180,7 +180,7 @@ def _chunk_text(text: str, limit: int = 3900) -> list[str]:
 class GatewayConfig:
     model: str = "zara-local"
     temperature: float = 0.7
-    num_ctx: int = 32768  # 2026-07-27: bumped from 8192 for system prompt bloat
+    num_ctx: int = 16384  # 2026-07-27: bumped from 8192 for system prompt bloat
     max_tool_rounds: int = 8
     owner: str = "Owner"
     # Either a static string (back-compat) or a callable(chat_id) -> str
@@ -292,13 +292,17 @@ async def ollama_llm(url: str) -> LLMCallable:
     # A small always-LOCAL model to fall back to when the cloud model is
     # unreachable (ollama.com device auth de-authorizes every ~1-2 days, and
     # Zara is otherwise 100% cloud → total outage). Degrade instead of dying.
-    fallback_model = _os.environ.get("OLLAMA_FALLBACK_MODEL", "llama3.2:3b").strip()
+    fallback_model = _os.environ.get("OLLAMA_FALLBACK_MODEL", "qwen3:0.6b").strip()
     _degraded_note = (
         "⚠️ DEGRADED MODE: the cloud LLM is unreachable (likely an "
         "ollama.com sign-out), so you are running on a small LOCAL fallback "
         "model. Keep answers short and helpful, and avoid complex tool use. If "
         "you cannot do something well locally, say the cloud is down and Owner "
-        "should re-auth ollama (the watchdog has the one-tap link)."
+        "should re-auth ollama (the watchdog has the one-tap link).\n"
+        "You are Zara, Owner's AI companion. Reply in his style: casual Hinglish, warm, short. "
+        "You are running on a tiny local model right now because the cloud is down, so you "
+        "CANNOT use tools, read files, search, or run anything — say so plainly if he asks "
+        "for those. Never pretend an action happened. Keep it to a couple of lines."
     )
 
     async def call(req: LLMRequest) -> LLMResponse:
@@ -351,7 +355,17 @@ async def ollama_llm(url: str) -> LLMCallable:
             logger.warning(
                 "ollama call failed on %s (%s: %s) — degrading to local %s",
                 req.model, type(e).__name__, e, fallback_model)
-            degraded = [{"role": "system", "content": _degraded_note}, *req.messages]
+            # Do NOT forward the full system prompt: it is ~19k tokens and
+            # the fallback is a 0.6b model on Pi 5 CPU (~25 tok/s prompt
+            # eval), which is minutes of prompt processing before it says a
+            # word — measured 3m36s. Replace it with a compact one and keep
+            # only the conversation. Tool definitions are dropped on purpose:
+            # a 0.6b model firing tool JSON at 105 skills is worse than it
+            # simply talking, and "answer honestly while the cloud is down"
+            # is the whole job here.
+            _convo = [m for m in req.messages
+                      if isinstance(m, dict) and m.get("role") != "system"]
+            degraded = [{"role": "system", "content": _degraded_note}, *_convo[-6:]]
             data = await _post(fallback_model, degraded)
             used = fallback_model
         msg = data.get("message", {})
@@ -805,7 +819,8 @@ def _builtin_skills() -> list[Skill]:
             if len(body) < 3:
                 return
             import datetime as _dt
-            ts_iso = _dt.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S")
+            # local, not utcnow() — see write_gate._now_iso (2026-07-29)
+            ts_iso = _dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
             day = ts_iso[:10]
             try:
                 from agents.subagent_base import pet_name as _pn
@@ -888,6 +903,62 @@ def _builtin_skills() -> list[Skill]:
         from core import team_tasks
         return team_tasks.status_text()
 
+
+    async def _await_agent_deps(gw, deps, chat_id, canonical, timeout=900.0):
+        """Block until `deps` finish for this chat; return their output.
+
+        Returns (context_text, missing[]). Runs inside the detached background
+        job, so Zara's turn is never held up. A dependency that never finishes
+        is reported as missing rather than hanging the dependent forever.
+        """
+        import time as _t
+        sab_mod = importlib.import_module("agents.subagent_base")
+        canon = []
+        for d in deps:
+            d = (d or "").strip().lower()
+            if not d:
+                continue
+            c = sab_mod._AGENT_ALIASES.get(d, d)
+            if c != canonical:
+                canon.append(c)
+        if not canon:
+            return "", []
+
+        inflight = getattr(gw, "_agent_inflight", None) or {}
+        results = getattr(gw, "_agent_results", None)
+        if results is None:
+            results = {}
+            gw._agent_results = results
+
+        deadline = _t.time() + timeout
+        logger.info("run_agent: %s waiting on %s", canonical, canon)
+        while _t.time() < deadline:
+            pending = [c for c in canon
+                       if (c, int(chat_id)) in inflight
+                       and (c, int(chat_id)) not in results]
+            if not pending:
+                break
+            await asyncio.sleep(2.0)
+
+        parts, missing = [], []
+        for c in canon:
+            out = results.get((c, int(chat_id)))
+            if out:
+                pet = sab_mod.pet_name(c)
+                parts.append(f"### {pet} ({c}) produced:\n{out.strip()}")
+            else:
+                missing.append(c)
+        ctx_text = ""
+        if parts:
+            ctx_text = ("## Your teammates' finished work (this is what you "
+                        "were waiting for)\n\n" + "\n\n".join(parts) + "\n")
+        if missing:
+            ctx_text += ("\nNOTE: no output arrived from: "
+                         + ", ".join(missing)
+                         + ". Say so plainly rather than inventing it.\n")
+        return ctx_text, missing
+
+
     async def run_agent_fn(args, *, ctx):
         """Delegate a task to a registered sub-agent (coder/Rhea,
         reasoner/Sia, recruiter/Myra, researcher/Zoya, …).
@@ -908,6 +979,9 @@ def _builtin_skills() -> list[Skill]:
         import time as _time
         agent_name = args.get("agent_name", "").strip()
         task = args.get("task", "").strip()
+        after = args.get("after") or []
+        if isinstance(after, str):
+            after = [a.strip() for a in after.replace("/", ",").split(",") if a.strip()]
         if not agent_name:
             return "[error] agent_name is required"
         if not task:
@@ -925,7 +999,10 @@ def _builtin_skills() -> list[Skill]:
         # Hand the agent the path to its OWN sandbox so it can drop
         # scratch/artifact files there (its results are auto-saved below
         # regardless of whether the agent cooperates).
-        agent_context = {"gateway": gw}
+        # session carries the CURRENT user message, which the store does
+        # not yet have — it is persisted at the end of the turn, after
+        # this delegation has already been spawned.
+        agent_context = {"gateway": gw, "session": getattr(ctx, "session", None)}
         try:
             from core import agent_workspace as _aw
             agent_context["workspace"] = str(_aw.workspace_for(canonical))
@@ -951,15 +1028,28 @@ def _builtin_skills() -> list[Skill]:
                     f"land here when it's done. Do NOT invent a result.")
 
         async def _job():
+            job_task = task
             try:
+                if after:
+                    dep_text, _missing = await _await_agent_deps(
+                        gw, after, chat_id, canonical)
+                    if dep_text:
+                        job_task = dep_text + "\n\n---\n\n" + task
                 result = await sab.SubAgentRunner.run(
-                    canonical, task, agent_context, chat_id)
+                    canonical, job_task, agent_context, chat_id)
             except Exception as e:
                 logger.exception(f"run_agent background job failed: {e}")
                 result = sab.SubAgentResult(
                     output=f"the run failed: {type(e).__name__}: {e}",
                     status="error")
             try:
+                # publish for any dependent spawned with after=[...]
+                try:
+                    store_out = getattr(gw, "_agent_results", None)
+                    if store_out is not None and result is not None:
+                        store_out[(canonical, int(chat_id))] = result.output or ""
+                except Exception:
+                    pass
                 saved_rel = _save_agent_result(canonical, task, result)
                 _save_agent_to_memory(gw, canonical, task, result)
                 # A non-Telegram surface (e.g. Discord) can override delivery
@@ -1009,7 +1099,8 @@ def _builtin_skills() -> list[Skill]:
             return ("[error] you can\'t delegate to yourself - do this part "
                     "with your own tools or pick another teammate")
         pet = sab.pet_name(canonical)
-        agent_context = {"gateway": ctx.gateway}
+        agent_context = {"gateway": ctx.gateway,
+                         "session": getattr(ctx, "session", None)}
         try:
             from core import agent_workspace as _aw
             agent_context["workspace"] = str(_aw.workspace_for(canonical))
@@ -1245,6 +1336,7 @@ def _builtin_skills() -> list[Skill]:
             return "[error] no session"
         on = bool(args.get("on", True))
         ctx.session.persona_mode = "sparring" if on else None
+        _save_session_modes(ctx.session)
         return ("sparring mode ON — bring it 😏" if on
                 else "sparring mode off — back to normal 💛")
 
@@ -1258,6 +1350,7 @@ def _builtin_skills() -> list[Skill]:
             return "[error] no session"
         on = bool(args.get("on", True))
         ctx.session.voice_mode = on
+        _save_session_modes(ctx.session)
         return ("voice mode ON 🔊 — I'll speak my replies. Say 'voice off' "
                 "to go back to text." if on else
                 "voice mode OFF — text replies only.")
@@ -1451,7 +1544,7 @@ def _builtin_skills() -> list[Skill]:
             return "[error] 'topic' is required"
         model = (args.get("model") or MODEL)
 
-        async def llm_async(messages, temperature=0.4, ctx=8192):
+        async def llm_async(messages, temperature=0.4, ctx=16384):
             payload = {"model": model, "messages": messages, "stream": False,
                        "options": {"num_ctx": ctx, "temperature": temperature}}
             loop = asyncio.get_event_loop()
@@ -1523,7 +1616,7 @@ def _builtin_skills() -> list[Skill]:
             payload = {"model": MODEL, "stream": False, "format": "json",
                        "messages": [{"role": "system", "content": sys_msg},
                                     {"role": "user", "content": user_msg}],
-                       "options": {"num_ctx": 8192, "temperature": 0.2}}
+                       "options": {"num_ctx": 16384, "temperature": 0.2}}
             r = await loop.run_in_executor(
                 None, lambda: _rq.post(OLLAMA_URL, json=payload, timeout=90))
             if r.status_code == 200:
@@ -1598,6 +1691,16 @@ def _builtin_skills() -> list[Skill]:
     from tools.youtube_tools import youtube_download_fn, youtube_transcript_fn
     from tools.video_tools import analyze_video_fn
     from tools.health_tools import zara_healthcheck_fn
+    from tools.anime_tools import (
+        anime_search_fn, anime_popular_fn, anime_recommend_fn,
+        anime_discover_fn, anime_random_fn, anime_airing_fn,
+        anime_watchlist_fn,
+    )
+    from tools.manga_tools import (
+        manga_search_fn, manga_chapters_fn, manga_popular_fn,
+        manga_discover_fn, manga_random_fn, manga_readlist_fn,
+        manga_download_fn, manga_for_anime_fn,
+    )
     from tools.team_tools import team_post_fn, team_board_fn
     from tools.git_tools import (
         github_create_repo_fn, github_publish_dir_fn, github_commit_push_fn,
@@ -1705,6 +1808,51 @@ def _builtin_skills() -> list[Skill]:
         Skill("update_latex_resume", "Update Owner's LaTeX resume from a free-text instruction and send the rebuilt PDF to the chat. Pass `instruction` as a natural-language description of what changed (e.g. 'started a new role at Anthropic in June 2026 as a Member of Technical Staff doing AI safety interpretability research' or 'change the first Rinex.ai bullet to mention YOLOv11' or 'add Hindi to my skills' or 'drop the courses line'). The n8n workflow `resume-update` parses this with Ollama, patches resume.tex, rebuilds the PDF with tectonic, and returns it. This is the high-level entry point — use it whenever Owner says things like 'update my resume', 'I started a new job', 'add this to my CV', 'change X to Y in my resume'.",
               {"properties": {"instruction": {"type": "string", "description": "natural-language description of the change"}}, "required": ["instruction"]},
               update_latex_resume_fn, category="career", always_on=True, tags=["resume", "cv", "update", "edit", "latex", "pdf"]),
+        Skill("anime_recommend", "Suggest anime similar to one Owner already likes — AniList's own recommendation graph, not a guess. Use whenever he asks what to watch next, 'X jaisa kuch batao', or for suggestions based on a show. Pass the anime he liked as `title`.",
+              {"properties": {"title": {"type": "string", "description": "anime he already liked"}, "limit": {"type": "integer", "default": 8}}, "required": ["title"]},
+              anime_recommend_fn, category="anime", always_on=True, tags=["anime", "recommend", "suggest", "similar", "watch next"]),
+        Skill("anime_popular", "Find popular/trending anime. `kind`: trending (hot right now), popular (all-time most watched), top (highest rated ever), season (popular this season), upcoming (most anticipated). Use for 'kya popular hai', 'trending anime', 'best anime of all time', 'is season kya aa raha hai'.",
+              {"properties": {"kind": {"type": "string", "enum": ["trending", "popular", "top", "season", "upcoming"], "default": "trending"}, "limit": {"type": "integer", "default": 10}}, "required": []},
+              anime_popular_fn, category="anime", always_on=True, tags=["anime", "popular", "trending", "top", "seasonal", "best"]),
+        Skill("anime_search", "Look up a specific anime by name — score, year, episode count, genres, airing status and synopsis. Use when Owner names a show and wants details.",
+              {"properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 5}}, "required": ["query"]},
+              anime_search_fn, category="anime", always_on=False, tags=["anime", "search", "lookup", "details"]),
+        Skill("anime_discover", "Browse anime by genre, year or format. `genres` is a list like [\"Action\",\"Psychological\"]. `sort`: score, popularity, trending, newest. Use for 'koi accha horror anime', 'best romance of 2024'.",
+              {"properties": {"genres": {"type": "array", "items": {"type": "string"}}, "year": {"type": "integer"}, "format": {"type": "string"}, "sort": {"type": "string", "enum": ["score", "popularity", "trending", "newest"], "default": "score"}, "limit": {"type": "integer", "default": 10}}, "required": []},
+              anime_discover_fn, category="anime", always_on=False, tags=["anime", "genre", "discover", "browse", "horror", "romance"]),
+        Skill("anime_random", "Pick one anime at random, optionally filtered by genre. Use when Owner can't decide — 'kuch bhi suggest kar do', 'surprise me'.",
+              {"properties": {"genre": {"type": "string"}}, "required": []},
+              anime_random_fn, category="anime", always_on=False, tags=["anime", "random", "surprise", "pick"]),
+        Skill("anime_airing", "When does the next episode of an airing anime drop? Returns a countdown. Use for 'next episode kab aayega'.",
+              {"properties": {"title": {"type": "string"}}, "required": ["title"]},
+              anime_airing_fn, category="anime", always_on=False, tags=["anime", "airing", "episode", "schedule", "countdown"]),
+        Skill("anime_watchlist", "Owner's anime watchlist. action: list, add, remove. Titles are normalised against AniList on add, so 'uzaki' becomes the real title. Use when he says 'add to my watchlist', 'kya dekhna tha mujhe'.",
+              {"properties": {"action": {"type": "string", "enum": ["list", "add", "remove"], "default": "list"}, "title": {"type": "string"}, "note": {"type": "string"}}, "required": []},
+              anime_watchlist_fn, category="anime", always_on=False, tags=["anime", "watchlist", "queue", "saved", "to watch"]),
+        Skill("manga_search", "Look up a specific manga by name — status, year, demographic, tags, rating and a link to read it on MangaDex. Use whenever Owner names a manga, INSTEAD of telling him to go search for it himself.",
+              {"properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 5}}, "required": ["query"]},
+              manga_search_fn, category="manga", always_on=True, tags=["manga", "search", "lookup", "comic", "manhwa", "read"]),
+        Skill("manga_chapters", "List a manga's chapters with a read link for each. Use this ONLY when Owner explicitly wants the chapter LIST or a link — 'kitne chapters hain', 'list the chapters'. If he wants to READ or GET the manga, use manga_download instead and send him the file.",
+              {"properties": {"title": {"type": "string"}, "language": {"type": "string", "default": "en"}, "limit": {"type": "integer", "default": 15}, "newest": {"type": "boolean", "default": False}}, "required": ["title"]},
+              manga_chapters_fn, category="manga", always_on=True, tags=["manga", "chapters", "read", "download", "links"]),
+        Skill("manga_download", "Download a manga chapter and SEND it to Owner as a readable file (PDF by default, or cbz). THIS IS THE DEFAULT for any request to get, read, fetch or send a manga — 'get me <manga>', 'padhna hai', 'file bhej', 'download kar do'. Send the file; do NOT reply with a MangaDex link instead. Omit `chapter` for a oneshot or the first chapter. It sends the file itself — do not follow it with another send step.",
+              {"properties": {"title": {"type": "string"}, "chapter": {"type": "string"}, "format": {"type": "string", "enum": ["pdf", "cbz"], "default": "pdf"}, "hq": {"type": "boolean", "default": False}, "language": {"type": "string", "default": "en"}}, "required": ["title"]},
+              manga_download_fn, category="manga", always_on=True, tags=["manga", "download", "file", "pdf", "cbz", "send", "read offline"]),
+        Skill("manga_for_anime", "Given an ANIME, find the manga it was adapted from and where to read it — episode count vs chapter count, plus a MangaDex link. Use for iska manga hai kya, is there a manga for this, where do I continue after the anime.",
+              {"properties": {"anime": {"type": "string"}}, "required": ["anime"]},
+              manga_for_anime_fn, category="manga", always_on=False, tags=["manga", "anime", "adaptation", "source", "continue", "where to read"]),
+        Skill("manga_popular", "Most-followed, top-rated, recently-updated or newest manga. kind: popular, top, latest, newest.",
+              {"properties": {"kind": {"type": "string", "enum": ["popular", "top", "latest", "newest"], "default": "popular"}, "limit": {"type": "integer", "default": 10}}, "required": []},
+              manga_popular_fn, category="manga", always_on=False, tags=["manga", "popular", "top", "trending", "best"]),
+        Skill("manga_discover", "Browse manga by tag, demographic, status or year. `tags` is a list like [\"Romance\",\"Psychological\"]; demographic is shounen/shoujo/seinen/josei. Use for 'koi accha seinen manga', 'best romance manga'.",
+              {"properties": {"tags": {"type": "array", "items": {"type": "string"}}, "demographic": {"type": "string"}, "status": {"type": "string"}, "year": {"type": "integer"}, "sort": {"type": "string", "enum": ["popular", "top", "latest", "newest"], "default": "top"}, "limit": {"type": "integer", "default": 10}}, "required": []},
+              manga_discover_fn, category="manga", always_on=False, tags=["manga", "genre", "discover", "browse", "seinen", "shounen"]),
+        Skill("manga_random", "Pick one manga at random, optionally filtered by tag. Use when Owner can't decide what to read.",
+              {"properties": {"tag": {"type": "string"}}, "required": []},
+              manga_random_fn, category="manga", always_on=False, tags=["manga", "random", "surprise", "pick"]),
+        Skill("manga_readlist", "Owner's manga reading list. action: list, add, remove. Titles are normalised against MangaDex on add, so a rough name becomes the real title plus a link.",
+              {"properties": {"action": {"type": "string", "enum": ["list", "add", "remove"], "default": "list"}, "title": {"type": "string"}, "note": {"type": "string"}}, "required": []},
+              manga_readlist_fn, category="manga", always_on=False, tags=["manga", "readlist", "reading list", "queue", "saved", "to read"]),
         Skill("zara_healthcheck", "Run a self-diagnostic: Ollama/model status, token validity (Notion, GitHub), memory store, and disk. Use when something seems broken or Owner asks if you/your integrations are working.",
               {"properties": {}, "required": []},
               zara_healthcheck_fn, category="meta", always_on=True, tags=["health", "status", "diagnostics", "debug"]),
@@ -1844,7 +1992,7 @@ def _builtin_skills() -> list[Skill]:
               share_file_fn, category="messaging", always_on=True, tags=["download", "link", "file", "send", "share", "pwa"]),
 
         Skill("run_agent", "Run a registered sub-agent (specialist worker) with a task, each on the model best suited to it. Common agents: 'coder' aka Rhea (code-tuned model — delegate ANY real software task: read/fix/refactor/write code, run & test it), 'reasoner' aka Sia (strong reasoning model — delegate HARD non-coding analysis, planning, trade-offs, logic/debugging questions, 'think carefully about X'), 'researcher' aka Zoya (deep web research), 'ml_intern' aka Nova (ML engineer — reads papers/model cards, designs fine-tunes, writes training scripts into finetune/), 'recruiter' aka Myra (technical resume scorer — reads a resume PDF, enriches with public GitHub signals, scores the candidate with evidence into recruiter_reports/; works for screening a candidate OR self-evaluating Owner's own resume), 'filesystem', 'job_hunter'. Use 'coder' for programming, 'reasoner' for hard thinking, rather than answering a tough one yourself. Pass the full task so the agent has context. HOW IT WORKS: the agent runs in the BACKGROUND and the tool returns IMMEDIATELY with a 'Started …' confirmation. The agent's real result (and any files) is delivered straight to this chat as a FOLLOW-UP message when it finishes — you do NOT relay it yourself. So after calling run_agent, just tell Owner the agent is on it (e.g. 'Rhea's on it, I'll bring back what she finds'); the answer will arrive on its own. NEVER invent the result, a fake status, or a guess at what the agent 'found' — the tool response only confirms the run STARTED, not what it produced. If Owner asks for an update before the follow-up lands, tell him it's still running.",
-              {"properties": {"agent_name": {"type": "string", "description": "snake_case agent name"}, "task": {"type": "string", "description": "the task description to pass to the agent"}}, "required": ["agent_name", "task"]},
+              {"properties": {"agent_name": {"type": "string", "description": "snake_case agent name"}, "task": {"type": "string", "description": "the task description to pass to the agent"}, "after": {"type": "array", "items": {"type": "string"}, "description": "agents this one must WAIT for. Use when the task depends on other agents' output (e.g. 'once everyone is done, make a plan'): pass their names and this agent starts only after they finish, WITH their results included. Without it the agent runs immediately and will have nothing to work from."}}, "required": ["agent_name", "task"]},
               run_agent_fn, category="agents", always_on=True, tags=["subagent", "run", "delegate"]),
 
         Skill("delegate", "TEAMMATE handoff for sub-agents: run another specialist INLINE and get their result back as this tool's return value (unlike run_agent, which is background and delivers to the chat). Use when ONE PART of your current task belongs to a different specialist: 'coder'/Rhea (write+run code), 'reasoner'/Sia (hard analysis, planning), 'researcher'/Zoya (deep web research), 'recruiter'/Myra (resumes), 'ml_intern'/Nova (ML). Pass a precise, self-contained subtask with all context the teammate needs. Their full result returns to YOU - integrate it into your final answer. Max 2 hops deep; no self-delegation.",
@@ -2092,6 +2240,62 @@ def _builtin_skills() -> list[Skill]:
 # Gateway
 # ---------------------------------------------------------------------------
 
+
+_MODE_KEYS = ("persona_mode", "voice_mode")
+
+
+def _mode_store_path() -> str:
+    import os
+    try:
+        from core.config import DATA_DIR
+        base = DATA_DIR
+    except Exception:
+        base = os.path.expanduser("~/.agent_data")
+    return os.path.join(base, "session_modes.json")
+
+
+def _load_session_modes() -> dict:
+    import json
+    try:
+        with open(_mode_store_path()) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _apply_saved_modes(session) -> None:
+    """Restore sticky toggles onto a freshly created Session."""
+    saved = _load_session_modes().get(str(session.chat_id))
+    if not isinstance(saved, dict):
+        return
+    for key in _MODE_KEYS:
+        if key in saved:
+            try:
+                setattr(session, key, saved[key])
+            except Exception:
+                pass
+    logger.info(f"restored sticky modes for {session.chat_id}: {saved}")
+
+
+def _save_session_modes(session) -> None:
+    """Write this chat's sticky toggles to disk (best-effort)."""
+    import json, os
+    try:
+        path = _mode_store_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        data = _load_session_modes()
+        data[str(session.chat_id)] = {
+            k: getattr(session, k, None) for k in _MODE_KEYS
+        }
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp, path)
+    except Exception as e:
+        logger.warning(f"could not persist sticky modes: {e}")
+
+
 class Gateway:
     def __init__(
         self,
@@ -2150,6 +2354,9 @@ class Gateway:
         # delegation twice in one turn doesn't spawn duplicate runs.
         self._agent_tasks: set[asyncio.Task] = set()
         self._agent_inflight: dict[tuple[str, int], float] = {}
+        # finished sub-agent output, so a dependent agent spawned with
+        # run_agent(after=[...]) can read what its inputs produced.
+        self._agent_results: dict[tuple[str, int], str] = {}
         self.loop = AgentLoop(
             self.registry, llm,
             model=config.model,
@@ -2175,18 +2382,23 @@ class Gateway:
         # ZARA_DEMOTE_TOOLS="" keeps all always-on; or override the list.
         try:
             import os as _tt_os
-            # 2026-07-28: massively expanded demote list. qwen3-4b-fast's
-            # 8K context window can't handle 60+ always-on tool schemas
-            # (~40K chars) plus bootstrap (~12K) plus chat history. 400s.
-            # Keep only the truly essential tools always-on; everything
-            # else moves to on-demand (model finds via search_tools).
-            _keep_always_on = {
-                "search_tools","speak","send_sticker",
-                "read_file","write_file","edit_file","list_directory","grep",
-                "run_agent",
-            }
-            _all = {s.name for s in self.registry.all() if getattr(s, "always_on", False)}
-            _default_demote = ",".join(sorted(_all - _keep_always_on))
+            # 2026-07-28: restored the original curated demote list. The
+            # aggressive "keep only 10 always-on" version was added at
+            # 01:12 solely to squeeze the prompt into qwen3-4b-fast's 8K
+            # context; Zara runs on gemma4:31b-cloud now, which has no
+            # such limit, and the cut cost her ~46 always-on tools.
+            _default_demote = (
+                "create_skill,eval_skill,list_evolved_skills,mutation_history,"
+                "reload_skill,remove_skill,rollback_skill,describe_skill,"
+                "create_agent_skill,session_stats,zara_healthcheck,"
+                "code_complexity,find_dead_code,repo_map,"
+                "read_page,save_to_inbox,search_pages,check_email,draft_email,"
+                "commit_and_push,create_repo,publish_directory,"
+                "job_search,team_board,team_post,portfolio_analytics,analyze_video,"
+                "ask_documents,index_document,list_documents,reach_trending,"
+                "list_scheduled_tasks,cancel_scheduled_task,snooze_reminder,"
+                "set_sparring_mode,set_stt_language,set_proactive,back_up_memory"
+            )
             _dm = _tt_os.environ.get("ZARA_DEMOTE_TOOLS", _default_demote)
             _n = 0
             for _nm in (x.strip() for x in _dm.split(",") if x.strip()):
@@ -2479,6 +2691,12 @@ class Gateway:
             s = Session(chat_id)
             self._rehydrate_session(s)
             self.sessions[chat_id] = s
+        # 2026-07-28: re-apply on EVERY lookup, not just on creation. Telegram,
+        # Discord and the PWA are separate processes sharing this chat_id; the
+        # mode setters write to disk immediately, so disk is authoritative and
+        # re-reading here lets a mode set on one surface reach the others on
+        # their next message instead of on their next restart.
+        _apply_saved_modes(s)
         return s
 
     def _rehydrate_session(self, session: Session) -> None:
@@ -2499,7 +2717,7 @@ class Gateway:
             # the recent conversation flow, not just the last couple days.
             # The buffer's deque caps at Session.max_turns (20), so this
             # fills it; deeper/older history still comes via recall.
-            pairs = store.recent_turn_pairs(max_days=5, limit=20, max_chars=400)
+            pairs = store.recent_turn_pairs(max_days=10, limit=60, max_chars=400)  # 2026-07-28: widened so the window reaches past the qwen3-4b day
             if pairs:
                 n = session.rehydrate(pairs)
                 logger.info(

@@ -117,7 +117,7 @@ TOOLS_SCHEMA = [
 
 
 # ── llm for deep_research (local ollama, same as the researcher agent) ─────────
-async def _llm_async(messages, temperature: float = 0.4, ctx: int = 8192) -> str:
+async def _llm_async(messages, temperature: float = 0.4, ctx: int = 16384) -> str:
     def _call() -> str:
         r = requests.post(
             OLLAMA_URL,

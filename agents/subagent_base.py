@@ -17,7 +17,13 @@ FABLE_PRINCIPLES = (
     "5. Own mistakes instantly - plainly, without defensiveness, and fix course.\n"
     "6. Say \'I could not verify this\' or \'I don\'t know\' when true - an honest limit beats a confident guess.\n"
     "7. Zero filler - no hype, no cheerleading, no \'I\'m on it!\'; calm, specific, complete.\n"
-    "8. Finish the task - do not stop at a plan or a promise; do the work, then report what actually happened.")
+    "8. Finish the task - do not stop at a plan or a promise; do the work, then report what actually happened.\n"
+    "9. NEVER invent a specific. Numbers, percentages, metrics, tech/tool/library names, versions, dates, "
+    "company names, file paths, URLs: if it was not given to you in this task, said in the conversation, or "
+    "returned by a tool, you do not have it and you may not write it. Do not add plausible detail to make "
+    "output look more complete or more impressive. State what you actually have, then name the gap - "
+    "'I need the real figure for X'. An invented specific is the WORST thing you can produce, because it "
+    "is indistinguishable from a verified one and Owner will act on it.")
 
 TEAMWORK_RULES = (
     "\n\nTEAMWORK (delegate tool): you work in a specialist team - coder/Rhea "
@@ -33,6 +39,7 @@ TEAMWORK_RULES = (
 
 # Agent-to-agent delegation guards. contextvars propagate through the async
 # call chain, so a nested SubAgentRunner.run sees the caller\'s depth.
+import re as _re_brief
 import contextvars as _contextvars
 _DELEGATION_DEPTH = _contextvars.ContextVar("zara_delegation_depth", default=0)
 _ACTIVE_AGENT = _contextvars.ContextVar("zara_active_agent", default="")
@@ -70,7 +77,7 @@ class BaseSubAgent:
     ) -> SubAgentResult:
         raise NotImplementedError("Sub-agents must implement run_task")
 
-    async def _llm_async(self, prompt_or_messages, temperature: float = 0.7, ctx: int = 4096) -> str:
+    async def _llm_async(self, prompt_or_messages, temperature: float = 0.7, ctx: int = 16384) -> str:
         """
         Queries the LLM using configuration variables.  Uses this agent's
         ``model`` override when set, otherwise the central MODEL.
@@ -291,14 +298,19 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
 _FALLBACK_MODELS: Dict[str, List[str]] = {
     # glm-4.6 / minimax-m2 were RETIRED by ollama.com on 2026-06-16 (HTTP
     # 410) — ladders refreshed to models verified live on 2026-07-03.
-    "coder": ["kimi-k2.5:cloud"],  # qwen3-coder:480b-cloud retired 2026-07-24 (HTTP 410 nightly)
-    "reasoner": ["kimi-k2.6:cloud", "kimi-k2.5:cloud"],
+    # 2026-07-29: kimi-k2.5 retires 2026-07-31 — dropped from every ladder.
+    # qwen3-coder:480b-cloud retired 2026-07-24 (HTTP 410 nightly).
+    "coder": ["glm-5.2:cloud", "gpt-oss:120b-cloud"],
+    "reasoner": ["kimi-k2.6:cloud", "gpt-oss:120b-cloud"],
     # 2026-07-24: kimi-k2.6:cloud returns a refusal ("I don't have real-time
     # access to news...") on ml_intern's news-brief payload — not a hard
     # empty, but useless. Put kimi-k2.5 first so a single failure retries
     # the working model before falling through to the refusaler.
-    "ml_intern": ["kimi-k2.5:cloud", "kimi-k2.6:cloud"],
+    "ml_intern": ["gpt-oss:120b-cloud", "kimi-k2.6:cloud"],
     "recruiter": ["kimi-k2.6:cloud"],
+    # 2026-07-30: researcher had NO ladder, so a single empty synthesis was
+    # terminal and got archived as a successful (empty) report.
+    "researcher": ["gpt-oss:120b-cloud", "kimi-k2.6:cloud"],
 }
 
 
@@ -317,6 +329,10 @@ def _looks_empty(result) -> bool:
         "returned nothing and made no edits",
         "having trouble thinking",
         "produced no text",
+        # deep_research's empty-synthesis marker. Without this the researcher
+        # burned its one attempt and the empty run was recorded as a success.
+        "research synthesis failed",
+        "synthesis failed",
     ))
 
 
@@ -332,7 +348,8 @@ def save_result_to_memory(store, canonical, task, result):
         if len(body) < 3:
             return
         import datetime as _dt
-        ts_iso = _dt.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S")
+        # local, not utcnow() — see write_gate._now_iso (2026-07-29)
+        ts_iso = _dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         day = ts_iso[:10]
         pet = pet_name(canonical)
         content = (f"[{pet} ({canonical}) finished a delegated task]\n"
@@ -341,6 +358,183 @@ def save_result_to_memory(store, canonical, task, result):
         logger.info(f"saved {canonical} result to memory ({len(body)} chars)")
     except Exception as e:
         logger.warning(f"could not save {canonical} result to memory: {e}")
+
+
+
+# ---------------------------------------------------------------------------
+# Delegation briefing (2026-07-29)
+# ---------------------------------------------------------------------------
+# Sub-agents used to receive only the task string Zara composed, so they had
+# no idea why they were called or what Owner actually asked for -- hence the
+# "I don't have context" / "I'll do this" replies. These helpers assemble the
+# real recent conversation and hand it over with the task.
+
+_REPLY_WRAPPER = _re_brief.compile(
+    r"The user is replying to this earlier message:\s*(?:>\s*)?(?P<quoted>.*?)"
+    r"Their new message is:\s*(?:>\s*)?(?P<msg>.*?)"
+    r"(?:The earlier message shows only|\Z)",
+    _re_brief.DOTALL | _re_brief.IGNORECASE,
+)
+_STICKER_WRAPPER = _re_brief.compile(
+    r"\[\s*Owner sent a sticker\s*\(emoji:\s*(?P<emoji>[^)]*)\).*",
+    _re_brief.DOTALL | _re_brief.IGNORECASE,
+)
+_OLD_REPLY_TAG = _re_brief.compile(r"^\s*\[Replying to:[^\]]*\]\s*", _re_brief.IGNORECASE)
+
+
+def _clean_turn_text(text: str, limit: int = 220) -> str:
+    """Recover what Owner actually said from a scaffolded stored turn.
+
+    The gateway wraps user messages in instructions addressed to Zara before
+    they reach the model, and the store records the wrapped form. Handing that
+    to a sub-agent shows it Zara's directives as if Owner had typed them, so
+    unwrap to the real message. Unknown shapes pass through untouched.
+    """
+    if not text:
+        return ""
+    text = _OLD_REPLY_TAG.sub("", text)
+
+    m = _REPLY_WRAPPER.search(text)
+    if m:
+        msg = " ".join((m.group("msg") or "").split()).strip(" >")
+        if msg:
+            text = "(replying to an earlier message) " + msg
+
+    m = _STICKER_WRAPPER.search(text)
+    if m:
+        text = "[sent a sticker %s]" % (m.group("emoji") or "").strip()
+
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "…"
+    return text
+
+
+def _delegation_context_enabled() -> bool:
+    return os.environ.get("ZARA_SUBAGENT_CONTEXT", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _recent_conversation(gateway, limit: int) -> str:
+    """Last few real Owner<->Zara turns, oldest first, as plain text.
+
+    Uses the same Store helper the gateway uses to rehydrate a Session after a
+    restart, so the agent sees exactly the thread Zara is replying in. Returns
+    "" on any failure -- this is enrichment, never a hard dependency.
+    """
+    store = getattr(gateway, "memory_store", None)
+    if store is None:
+        return ""
+    try:
+        # Fetch generously: the scaffolding wrappers are hundreds of chars
+        # long, so a tight max_chars here truncates away the real message
+        # before _clean_turn_text can recover it. Trim AFTER cleaning.
+        pairs = store.recent_turn_pairs(max_days=3, limit=limit, max_chars=900)
+    except Exception as e:
+        logger.warning("delegation brief: could not read recent turns: %s", e)
+        return ""
+    lines = []
+    for role, content in pairs[-limit:]:
+        content = _clean_turn_text(content)
+        if not content:
+            continue
+        who = "Owner" if role == "user" else "Zara"
+        lines.append(f"{who}: {content}")
+    return "\n".join(lines)
+
+
+
+def _current_message(context) -> str:
+    """The message Owner just sent — read from the LIVE session buffer.
+
+    The store cannot supply this: the user turn is appended at the END of the
+    turn, well after a delegation has been spawned, so a store-only brief is
+    always missing the very message that caused the delegation. The session
+    already holds it in memory.
+    """
+    try:
+        sess = context.get("session") if isinstance(context, dict) else None
+        if sess is None:
+            return ""
+        turn = None
+        if hasattr(sess, "last_turn"):
+            turn = sess.last_turn()
+        if turn is None:
+            turns = getattr(sess, "_turns", None)
+            turn = turns[-1] if turns else None
+        if turn is None:
+            return ""
+        return _clean_turn_text(getattr(turn, "user_text", "") or "",
+                                limit=1500)
+    except Exception as e:
+        logger.warning("delegation brief: no live session message (%s)", e)
+        return ""
+
+
+def build_delegation_brief(canonical: str, task: str, context, chat_id) -> str:
+    """Wrap ``task`` in a briefing so the agent knows why it was called.
+
+    Falls back to the untouched task whenever context is unavailable.
+    """
+    if not _delegation_context_enabled():
+        return task
+    try:
+        ctx = context or {}
+        gateway = ctx.get("gateway") if isinstance(ctx, dict) else None
+        try:
+            limit = int(os.environ.get("ZARA_SUBAGENT_CONTEXT_TURNS", "14"))
+        except ValueError:
+            limit = 14
+        convo = _recent_conversation(gateway, limit) if gateway is not None else ""
+        pet = pet_name(canonical)
+
+        parts = [
+            f"## Why you are reading this",
+            f"Zara -- Owner's main assistant -- handed this task to you, {pet} "
+            f"({canonical}), because it needs your specialty. You are working "
+            f"for Owner. You are NOT starting cold: everything you need is in "
+            f"this message.",
+        ]
+        if convo:
+            parts += [
+                "",
+                "## What Owner and Zara have actually been saying",
+                "(most recent last -- this is the real transcript, not a summary)",
+                convo,
+            ]
+        # The message that actually triggered this delegation. It is NOT in
+        # `convo` -- the store gets it only after the turn ends -- and it is
+        # the single most important thing the agent needs.
+        current = _current_message(ctx)
+        if current and current not in convo:
+            parts += [
+                "",
+                "## What Owner just asked (this is what set you off)",
+                f"Owner: {current}",
+            ]
+        parts += [
+            "",
+            "## The task Zara wrote for you",
+            task,
+            "",
+            "## How to treat that task",
+            "- Zara wrote that task, not Owner. She may have compressed it, "
+            "guessed at a detail, or missed the point. Check it against the "
+            "conversation above.",
+            "- If it does not match what Owner actually needs, do what he "
+            "actually needs and state plainly, in one line, what you changed "
+            "and why.",
+            "- If something essential is genuinely missing, say exactly which "
+            "detail is missing -- do not say \"I don't have context\", because "
+            "the conversation above is your context.",
+            "- Do the work now and return the finished result. Do not reply "
+            "with a plan, an intention, or \"I'll do this\" -- that reaches "
+            "Owner as a non-answer.",
+        ]
+        return "\n".join(parts)
+    except Exception as e:
+        logger.warning("delegation brief failed, sending bare task: %s", e)
+        return task
 
 
 class SubAgentRunner:
@@ -365,6 +559,20 @@ class SubAgentRunner:
         _d_tok = _DELEGATION_DEPTH.set(depth + 1)
         _a_tok = _ACTIVE_AGENT.set(name)
 
+        # 2026-07-29: hand the agent the WHY, not just the WHAT. Only at
+        # depth 0 -- at depth >= 1 the caller is another sub-agent whose task
+        # already carries a brief, and nesting them wastes context.
+        # `task` itself is left untouched so log lines stay readable.
+        agent_task = task
+        if depth == 0:
+            agent_task = build_delegation_brief(name, task, context, chat_id)
+        # Agents that treat `task` as a PROMPT are fine with the brief
+        # prepended. Ones that treat it as a scalar (researcher_agent does
+        # `topic = task.strip()` and searches for it) need the clean original,
+        # or the whole brief becomes their search query.
+        context = dict(context or {})
+        context["task_raw"] = task
+
         agent = _AGENT_REGISTRY[name]
         # Retry ladder: cloud models intermittently return empty / [error] on
         # real agentic payloads (see core/config.py). Try the agent's own model
@@ -382,7 +590,7 @@ class SubAgentRunner:
                     logger.info(
                         f"Running sub-agent '{name}' model={mdl} "
                         f"attempt {i+1}/{len(attempts)} task: '{task[:60]}...'")
-                    result = await agent.run_task(task, context, chat_id)
+                    result = await agent.run_task(agent_task, context, chat_id)
                 except Exception as e:
                     logger.error(
                         f"Sub-agent '{name}' crashed (model={mdl}): {e}", exc_info=True)

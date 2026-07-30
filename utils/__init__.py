@@ -363,7 +363,49 @@ class VoiceHandler:
         return False
 
 
+def _extract_pdf_via_opendataloader(pdf_path: str, max_chars: int) -> str:
+    """Structured Markdown via opendataloader-pdf. Returns "" if unavailable.
+
+    2026-07-28. Needs the portable JRE at /mnt/java (the root SD card is 87%
+    full, so Java lives on the 1TB drive). Any failure returns "" so the
+    caller falls back to pypdf.
+    """
+    import glob as _glob
+    import os as _os
+    import shutil as _shutil
+    import tempfile as _tempfile
+    try:
+        import opendataloader_pdf
+    except Exception:
+        return ""
+    if not _os.environ.get("JAVA_HOME") and not _shutil.which("java"):
+        return ""
+    out_dir = _tempfile.mkdtemp(prefix="odlpdf_")
+    try:
+        opendataloader_pdf.convert(
+            input_path=pdf_path, output_dir=out_dir,
+            format="markdown", quiet=True)
+        parts = []
+        for f in sorted(_glob.glob(_os.path.join(out_dir, "**", "*.md"),
+                                   recursive=True)):
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                parts.append(fh.read())
+        text = "\n".join(parts).strip()
+        if len(text) > max_chars:
+            text = text[:max_chars] + "\n\n[PDF Content Truncated due to size limit]"
+        return text
+    except Exception as e:
+        logger.warning(f"opendataloader-pdf failed, falling back to pypdf: {e}")
+        return ""
+    finally:
+        _shutil.rmtree(out_dir, ignore_errors=True)
+
+
 def extract_pdf_text(pdf_path: str, max_chars: int = 50000) -> str:
+    # Prefer structured Markdown (headings/tables); fall back to flat pypdf.
+    structured = _extract_pdf_via_opendataloader(pdf_path, max_chars)
+    if structured:
+        return structured
     try:
         import pypdf
         reader = pypdf.PdfReader(pdf_path)

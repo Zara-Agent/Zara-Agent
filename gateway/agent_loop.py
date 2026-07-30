@@ -52,81 +52,6 @@ from . import skill_health
 logger = logging.getLogger(__name__)
 
 
-
-# ---------------------------------------------------------------------------
-# Time-sensitivity helpers (2026-07-27)
-# ---------------------------------------------------------------------------
-# When the session deque is older than a few minutes, Zara should be able
-# to tell what time it is, when the user last spoke, and how long ago a
-# given thing was said. The system prompt gets an absolute "Now" line
-# and each prior turn in the chat log gets a relative "[<age> ago]" tag.
-#
-# Times are always rendered in IST (the user's local time).
-
-def _humanize_age(seconds: float) -> str:
-    """Render seconds-ago as a SHORT form (no trailing 'ago').
-
-    Returns 'just now', '5 min', '3 hours', '2 days', etc. The caller
-    composes this as '[<X> ago]' for chat-log tags. Negative values
-    fall through to 'just now' (defensive: clock skew should not
-    produce nonsense).
-    """
-    if seconds < 60:
-        return "just now"
-    if seconds < 3600:
-        return f"{int(seconds/60)} min"
-    if seconds < 86400:
-        h = int(seconds/3600)
-        return f"{h} hour{'s' if h != 1 else ''}"
-    if seconds < 86400 * 2:
-        return "yesterday"
-    if seconds < 86400 * 7:
-        d = int(seconds/86400)
-        return f"{d} days"
-    if seconds < 86400 * 30:
-        w = int(seconds/86400/7)
-        return f"{w} week{'s' if w != 1 else ''}"
-    mo = int(seconds/86400/30)
-    return f"{mo} month{'s' if mo != 1 else ''}"
-
-
-def _format_now() -> str:
-    """Current IST time as '07:45 PM IST, Mon Jul 27'.
-
-    Uses zoneinfo when available (Py 3.9+); falls back to a fixed
-    +05:30 offset (India does not observe DST).
-    """
-    try:
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo("Asia/Kolkata")).strftime(
-            "%I:%M %p IST, %a %b %d"
-        )
-    except Exception:
-        # Fallback: add +05:30 offset to UTC
-        from datetime import datetime, timedelta, timezone
-        ist = timezone(timedelta(hours=5, minutes=30))
-        return datetime.now(ist).strftime("%I:%M %p IST, %a %b %d")
-
-
-def _age_tag_for_turn(user_ts: float, now_ts: float) -> str:
-    """Format the elapsed-age tag for one prior turn.
-
-    user_ts <= 0 marks rehydrated turns whose real timestamp is not in
-    the markdown memory store. Render them as '[time unknown]' so the
-    LLM knows the value is missing rather than just-now.
-    """
-    if user_ts <= 0:
-        return "[time unknown]"
-    age = now_ts - user_ts
-    if age < 0:
-        age = 0  # defensive against clock skew
-    h = _humanize_age(age)
-    if h == "just now":
-        return "[just now]"
-    return f"[{h} ago]"
-
-
 # ---------------------------------------------------------------------------
 # LLM client interface
 # ---------------------------------------------------------------------------
@@ -180,9 +105,8 @@ class AgentLoop:
         *,
         model: str = "zara-local",
         temperature: float = 0.7,
-        num_ctx: int = 32768,  # 2026-07-27: bumped from 8192 for system prompt bloat
+        num_ctx: int = 32768,  # 2026-07-28: full uncapped prompt needs headroom
         max_tool_rounds: int = 8,
-        chat_history_turns: int = 6,  # 2026-07-27: cap prior turns sent to LLM (was unbounded)
         owner: str = "Owner",
         persona: str | Callable[[int], str] = "",
         bootstrap_store: Any = None,
@@ -194,7 +118,6 @@ class AgentLoop:
         self.temperature = temperature
         self.num_ctx = num_ctx
         self.max_tool_rounds = max_tool_rounds
-        self.chat_history_turns = chat_history_turns
         self.owner = owner
         self.persona = persona
         self.bootstrap_store = bootstrap_store
@@ -227,53 +150,13 @@ class AgentLoop:
         # Build initial messages
         messages: list = []
         messages.append(self._build_system_message(session))
-        # Prior turns (user + assistant) as chat history. Each turn is
-        # tagged with its elapsed-age so the LLM can place it in time.
-        # Rehydrated turns (user_ts == 0.0) render as '[time unknown]'.
-        import time as _t
-        _now_ts = _t.time()
-        prior_turns = list(session.recent_turns()[:-1])[-self.chat_history_turns:]  # 2026-07-27: cap to last N turns (default 6)
-        for prev in prior_turns:
-            # user_ts is the user-side timestamp; assistant_ts is
-            # for Zara's reply. Either works for the age tag (they're
-            # within a few seconds of each other); pick user_ts.
-            age_tag = _age_tag_for_turn(prev.user_ts, _now_ts)
+        # Prior turns (user + assistant) as chat history
+        for prev in session.recent_turns()[:-1]:  # exclude the one we just started
             if prev.user_text:
-                messages.append(UserMessage(content=f"{age_tag} {prev.user_text}"))
+                messages.append(UserMessage(content=prev.user_text))
             if prev.assistant_text:
-                messages.append(AssistantMessage(content=f"{age_tag} {prev.assistant_text}"))
-
-        # Recent-conversation preamble: explicit recap so small models
-        # (qwen3-4b-fast) can't miss short follow-ups like 'install it'
-        # or 'no, the other one'. Even when prior turns are in the chat
-        # log, 4B-class models often fail to USE them when the new turn
-        # is terse. Forcing a structured recap in the system prompt
-        # makes -1 context unmissable.
-        prev_user = ''
-        prev_assistant = ''
-        for prev in reversed(prior_turns):
-            if not prev_user and prev.user_text:
-                prev_user = prev.user_text
-            if not prev_assistant and prev.assistant_text:
-                prev_assistant = prev.assistant_text
-            if prev_user and prev_assistant:
-                break
-        if prev_user or prev_assistant:
-            sys_msg = messages[0]
-            if hasattr(sys_msg, 'content'):
-                recap_lines = [
-                    '# Recent conversation (most recent first)',
-                    f'- Now: {_format_now()}',
-                ]
-                if prev_user:
-                    recap_lines.append(f'- Last user said: {prev_user!r}')
-                if prev_assistant:
-                    recap_lines.append(f'- You replied: {prev_assistant!r}')
-                sys_msg.content = sys_msg.content + '\n\n' + '\n'.join(recap_lines)
-
-        # 2026-07-28: force /no_think token first so qwen3 chatml thinking
-        # mode stays off (ollama --no-jinja ignores the payload flag).
-        messages.append(UserMessage(content="/no_think " + user_text))
+                messages.append(AssistantMessage(content=prev.assistant_text))
+        messages.append(UserMessage(content=user_text))
 
         rounds = 0
         all_tool_calls: list[dict[str, Any]] = []
@@ -565,19 +448,6 @@ class AgentLoop:
                 bootstrap_text = self.bootstrap_store.build_snapshot()
             except Exception as e:
                 logger.warning("bootstrap snapshot failed: %s", e)
-            # Quiet facts: known to Zara in live chat, but never placed
-            # in build_snapshot() so proactive/briefing/consolidation do
-            # not surface them unprompted. Injected on this path only.
-            try:
-                _q = self.bootstrap_store.read_file("explicit_quiet.md").strip()
-                if _q:
-                    bootstrap_text += (
-                        "\n\n# Quiet context (you KNOW these; never bring "
-                        "them up proactively or unprompted — only if Owner "
-                        "raises it first)\n\n" + _q
-                    )
-            except Exception as _qe:
-                logger.warning("quiet bootstrap read failed: %s", _qe)
         girl_block = ""
         extras = "\n\n".join(filter(None, [
             persona_text.strip(),
@@ -588,39 +458,22 @@ class AgentLoop:
             session.system_extras_text(),
             self._registry_summary_extras(),
         ]))
-        rendered = build_hermes_system_prompt(
+        return SystemMessage(content=build_hermes_system_prompt(
             tools_block=tools_block,
             extra=extras,
             owner=self.owner,
             identity=self.identity,
-        )
-        return SystemMessage(content=rendered)
+        ))
 
     def _registry_summary_extras(self) -> str:
         """Include a one-line-per-skill index of the long-tail tools so
-        the model knows search_tools() is worth using.
-
-        2026-07-28: capped at 30 entries. With 141 long-tail tools the
-        full list was 23K chars — bigger than the tools block itself.
-        Keep the most-used tools visible; everything else is reachable
-        via search_tools() (which is always-on).
-        """
+        the model knows search_tools() is worth using."""
         long_tail = self.registry.long_tail()
         if not long_tail:
             return ""
-        # Sort by usage counter if available, else alphabetical. Usage
-        # stats come from SkillRegistry; falls back to name.
-        def _sort_key(s):
-            uses = getattr(s, "use_count", 0) or 0
-            return (-uses, s.name)
-        sorted_lt = sorted(long_tail, key=_sort_key)
-        head = sorted_lt[:30]
-        rest = len(sorted_lt) - len(head)
         lines = ["# Tools available on demand (call search_tools to use)"]
-        for s in head:
+        for s in sorted(long_tail, key=lambda x: x.name):
             lines.append(f"- {s.name}: {s.description}")
-        if rest > 0:
-            lines.append(f"... and {rest} more. Use search_tools(query) to find them.")
         return "\n".join(lines)
 
     def _resolve_paths_against_history(
@@ -732,6 +585,11 @@ class AgentLoop:
 # Convenience builders
 # ---------------------------------------------------------------------------
 
+# Prefixes a tool uses to say "this did not work". Kept next to
+# _looks_like_error so adding a convention here fixes every tool at once.
+_ERROR_PREFIXES = ("[error]", "❌", "⚠️", "⚠")
+
+
 def _looks_like_error(result: Any) -> bool:
     """Heuristic: did the tool return an error?
 
@@ -745,10 +603,18 @@ def _looks_like_error(result: Any) -> bool:
     Recognized shapes:
       - dict with ``status == "error"``
       - dict with ``error`` key
-      - string starting with ``[error]``
+      - string starting with ``[error]``, ``❌`` or ``⚠️``
+
+    2026-07-29: the ❌/⚠️ prefixes were missing here, while 126 tool error
+    paths use "❌" and only 93 use "[error]" -- so most failures reached the
+    model dressed as successes (no ok="false", no "[error]" banner) and she
+    answered around them. legacy/agent.py:600 already had this check; the v2
+    loop dropped it. Only the FIRST non-space character is tested, so a
+    health report that begins "🩺 Zara health:" and lists "  ❌ Notion ..."
+    on an indented later line is still correctly treated as a success.
     """
     if isinstance(result, str):
-        return result.lstrip().startswith("[error]")
+        return result.lstrip().startswith(_ERROR_PREFIXES)
     if isinstance(result, dict):
         if result.get("status") == "error":
             return True

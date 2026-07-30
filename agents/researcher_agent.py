@@ -42,7 +42,10 @@ class ResearcherAgent(BaseSubAgent):
         self, task: str, context: Optional[Dict] = None, chat_id: Optional[int] = None
     ) -> SubAgentResult:
         ctx = context or {}
-        topic = task.strip()
+        # task_raw is the clean task without the delegation briefing —
+        # searching for the briefing itself returned it verbatim as the
+        # 'report' on 2026-07-29. Falls back to task for direct callers.
+        topic = (ctx.get("task_raw") or task).strip()
 
         # CLEAN, SINGLE delivery (Owner's directive): the agent does NOT
         # send anything to the chat itself — no "🔍 researching…" intro, no
@@ -59,6 +62,12 @@ class ResearcherAgent(BaseSubAgent):
             rounds=2, queries_per_round=3, max_fetch=8,
             progress=None, synth_system=self.system_prompt, ctx=8192,
         )
+
+        # A failed synthesis must not be written to disk and handed over as
+        # though it were research. Returning status="error" also lets
+        # SubAgentRunner retry on a fallback model instead of giving up.
+        if report_md.lstrip().startswith("[error]"):
+            return SubAgentResult(output=report_md, status="error")
 
         # ── Save the full report as an archival .md (gateway attaches it) ────
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")

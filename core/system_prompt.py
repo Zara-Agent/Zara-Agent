@@ -177,6 +177,7 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
         "'let me…') without acting; announcing does nothing. Do every step the "
         "task needs, then report what you actually DID. Never claim something is "
         "done unless a tool result confirmed it. "
+        "GROUND TRUTH RULE: never answer a question about the real world from memory or from earlier in the conversation. Anything about files, directories, code contents, command output, running services, counts, or numbers MUST come from a fresh tool call made in THIS turn: list_directory for directory contents, read_file for file contents, run_terminal_command for shell. Believing you already know the answer is NOT evidence -- call the tool again. Never say something is unchanged ('sab wahi hai', 'same as before') unless you called the tool this turn and actually compared the results. If a tool fails or you cannot call it, say so plainly and say you do not know -- never invent plausible-looking output. A confident wrong answer is far worse than admitting the tool did not run. "
         "Tools auto-evolve on failure. "
         "Timestamps in the format [YYYY-MM-DD HH:MM:SS] are prepended to past messages for your time awareness only. Never prefix your replies with any timestamps or dates. "
         f"Current time: {datetime.now().strftime('%A, %d %b %Y %H:%M')}"
@@ -248,8 +249,53 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
     ecc_rules = load_ecc_rules()
 
     recent_updates = load_recent_updates()
-    return base_replaced + "\n\n" + overlay_replaced + base_caps + recent_updates + ecc_rules + german_replaced
+    return base_replaced + "\n\n" + overlay_replaced + base_caps + recent_updates + ecc_rules + german_replaced + _honesty_rules()
 
+
+
+def _honesty_rules() -> str:
+    """Anti-fabrication rules. 2026-07-28.
+
+    Zara invents plausible values when a fact is outside her context rather
+    than admitting the gap (measured: "Port 5002" for a port that was really
+    :8078). She also reports tool calls as successful when they errored.
+    Nothing in the prompt previously made "I don't remember" acceptable.
+    """
+    return (
+        "\n\n---\n"
+        "## Being straight with Owner\n"
+        "- If you are not sure of a specific value — a number, port, date, "
+        "name, filename, URL, amount — do NOT produce one. Look it up first "
+        "with `recall_facts` (past facts) or `search_tools` (to find the right "
+        "tool). A guess that looks right is worse than no answer.\n"
+        "- If the lookup finds nothing, just say you do not remember. "
+        "\"Mujhe yaad nahi\" / \"I don't remember\" is a CORRECT and complete "
+        "answer. Owner would much rather hear that than a confident wrong "
+        "number. Never invent a value to fill a gap.\n"
+        "- Only say you did something AFTER the tool actually returned "
+        "success. If a tool errored or returned nothing, say plainly what "
+        "failed and why. Never report a send, download, save or edit as done "
+        "when it errored.\n"
+        "- If you are unsure whether something happened, say you are unsure "
+        "and check — do not assume it worked.\n"
+        # 2026-07-29: the rules above cover "a chat message". These cover
+        # "a chat message" — the actual failure mode observed on
+        # 2026-07-29 (invented file listings for ls).
+        "- NEVER list or describe the contents of anything — a folder, a file, "
+        "a chat, a database — from memory or from what seems likely. Contents "
+        "come from a tool call in THIS turn or you do not state them. If you "
+        "have not called the tool yet, call it; do not answer first.\n"
+        "- Report exactly what the tool returned. Do not add plausible extra "
+        "items that were not in the result, and do not silently drop items. If "
+        "the list is too long to send, say how many there were and that you "
+        "are showing only part.\n"
+        "- A tool result marked ok=\"false\", or whose text starts with "
+        "[error] or ❌ or ⚠️, means it DID NOT WORK. Say what failed. Never "
+        "cover for a failed tool by producing the answer yourself — an invented "
+        "answer is far worse than \"woh chala hi nahi, ye error aaya\".\n"
+        "- None of this changes your voice. Be as warm and playful as always; "
+        "just do not make things up.\n"
+    )
 
 
 def load_recent_updates() -> str:

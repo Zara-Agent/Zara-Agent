@@ -176,7 +176,9 @@ VISION_FRAMES       = int(os.environ.get("VISION_FRAMES", "5"))
 # tags (2/2 on the raw payload); kimi-k2.5 verified end-to-end through the
 # real coder loop (plans, writes the file, runs it, asserts, honest success).
 # Fallbacks if it degrades: glm-4.6:cloud, minimax-m2:cloud.
-CODING_MODEL        = os.environ.get("CODING_MODEL", "kimi-k2.5:cloud")
+# 2026-07-29: kimi-k2.5 retires 2026-07-31. glm-5.2:cloud verified live
+# (chat 1.5s, tool call returns correct name + args).
+CODING_MODEL        = os.environ.get("CODING_MODEL", "glm-5.2:cloud")
 # Reasoning sub-agent model — for hard non-coding analysis/planning that
 # Zara delegates. Cloud tag = zero phone-RAM cost.
 # SWITCHED 2026-06-12 glm-5.1 → minimax-m2: benchmarked, glm-5.1 returned
@@ -190,7 +192,9 @@ CODING_MODEL        = os.environ.get("CODING_MODEL", "kimi-k2.5:cloud")
 # returns EMPTY. kimi-k2.5 succeeds end-to-end on the same diag (and already
 # powers the coder reliably). Fallback if it degrades: minimax-m2 for
 # NON-tool reasoning only.
-REASONING_MODEL     = os.environ.get("REASONING_MODEL", "kimi-k2.5:cloud")
+# 2026-07-29: kimi-k2.5 retires 2026-07-31. gpt-oss:120b-cloud is what
+# .agent_env already exports and what produced Sia/Myra output today.
+REASONING_MODEL     = os.environ.get("REASONING_MODEL", "gpt-oss:120b-cloud")
 
 # ── Portfolio analytics channel ───────────────────────────────────────────────
 # The portfolio site posts a message per visit + per contact-form inquiry to

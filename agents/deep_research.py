@@ -61,7 +61,7 @@ async def deep_research(
     max_fetch: int = 8,
     progress: Optional[Callable[[str], Awaitable[None]]] = None,
     synth_system: Optional[str] = None,
-    ctx: int = 8192,
+    ctx: int = 16384,
 ) -> tuple[str, list[str]]:
     """Run iterative deep research on ``topic``; return (report_md, sources).
 
@@ -177,8 +177,12 @@ async def deep_research(
         blocks.append("\n\n".join(pages))
     sources_block = "\n\n".join(blocks)
     if not sources_block.strip():
-        return (f"# {topic}\n\n_Deep research found no usable web sources "
-                f"(search/fetch returned nothing)._", [])
+        # Also an [error], for the same reason as the empty synthesis below:
+        # a report with no sources in it is a failed run, and callers must be
+        # able to tell. Returning markdown here made it look like research.
+        logger.warning("deep_research: no usable sources for %r", topic)
+        return (f"[error] deep research found no usable web sources for "
+                f"{topic!r} (search and fetch both returned nothing).", [])
 
     await say("✍️ synthesising the report")
     synth_sys = (synth_system or (
@@ -205,4 +209,12 @@ async def deep_research(
              "## Trends & Outlook\n## Sources (numbered list of the URLs)\n\n"
              "Be specific and factual. Output ONLY the markdown report.")}],
         temperature=0.4, ctx=ctx)
-    return (report or f"# {topic}\n\n_(synthesis failed)_"), seen_urls[:max_fetch]
+    if not report:
+        # An empty synthesis is a FAILURE, not a report with a sad note in it.
+        # The old placeholder read as a successful result to every caller, so
+        # a dead run was archived and delivered as though it had worked.
+        logger.warning("deep_research: synthesis returned empty for %r", topic)
+        return (f"[error] research synthesis failed for {topic!r} — the model "
+                f"returned nothing. {len(seen_urls)} source(s) were collected."),\
+               seen_urls[:max_fetch]
+    return report, seen_urls[:max_fetch]

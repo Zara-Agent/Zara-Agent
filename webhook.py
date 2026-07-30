@@ -23,7 +23,7 @@ from utils import send_email, strip_actions
 logger = logging.getLogger(__name__)
 
 # Shared mutable reference — set by main.py
-_state = {"telethon_client": None, "ubuntu_ip": None}
+_state = {"telethon_client": None, "ubuntu_ip": None, "gateway": None}
 
 
 # ── Morning summary generator ─────────────────────────────────────────────────
@@ -91,7 +91,7 @@ async def generate_morning_summary(data: dict) -> str:
                 "model": MODEL,
                 "messages": prompt_messages,
                 "stream": False,
-                "options": {"temperature": 0.7, "num_ctx": 2048},
+                "options": {"temperature": 0.7, "num_ctx": 16384},
             },
             timeout=120,
         )
@@ -182,7 +182,7 @@ def _make_router() -> web.RouteTableDef:
                     "model": MODEL,
                     "messages": rephrase_msgs,
                     "stream": False,
-                    "options": {"temperature": 0.8, "num_ctx": 2048},
+                    "options": {"temperature": 0.8, "num_ctx": 16384},
                 },
                 timeout=120,
             )
@@ -349,7 +349,7 @@ def _make_router() -> web.RouteTableDef:
                         {"role": "user", "content": f"Owner just turned on sleep mode at {datetime.now().strftime('%H:%M')}. Say goodnight."},
                     ],
                     "stream": False,
-                    "options": {"temperature": 0.9, "num_ctx": 512},
+                    "options": {"temperature": 0.9, "num_ctx": 16384},
                 },
                 timeout=30,
             )
@@ -402,7 +402,7 @@ def _make_router() -> web.RouteTableDef:
                         {"role": "user", "content": f"Owner just woke up at {datetime.now().strftime('%H:%M')}. Say good morning."},
                     ],
                     "stream": False,
-                    "options": {"temperature": 0.9, "num_ctx": 512},
+                    "options": {"temperature": 0.9, "num_ctx": 16384},
                 },
                 timeout=30,
             )
@@ -536,6 +536,58 @@ def _make_router() -> web.RouteTableDef:
             return web.json_response({"error": str(e)}, status=500)
         logger.info(f"Webhook: delivered file to Telegram — {os.path.basename(path)}")
         return web.json_response({"ok": True, "delivered": os.path.basename(path)})
+
+    @router.post("/agent/run")
+    async def agent_run(request: web.Request):
+        """Run one sub-agent inside the live process and return its output.
+
+        Body: {"agent": "recruiter", "task": "...", "deliver": false}
+        `deliver` also sends the result to Owner on Telegram.
+
+        Sub-agents need `context["gateway"]` for their tool registry, and that
+        object only exists here — this is the only way to run one without
+        standing up a second Gateway alongside the live one.
+        """
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+
+        agent = (data.get("agent") or "").strip().lower()
+        task = (data.get("task") or "").strip()
+        if not agent or not task:
+            return web.json_response(
+                {"error": "agent and task are required"}, status=400)
+
+        gw = _state.get("gateway")
+        if gw is None:
+            return web.json_response({"error": "gateway unavailable"}, status=503)
+
+        owner_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else None
+        try:
+            from agents.subagent_base import SubAgentRunner
+            res = await SubAgentRunner.run(
+                agent, task,
+                context={"gateway": gw, "session": None},
+                chat_id=owner_id)
+        except Exception as e:
+            logger.exception("agent/run failed")
+            return web.json_response({"error": str(e)}, status=500)
+
+        out = getattr(res, "output", "") or ""
+        status = getattr(res, "status", "unknown")
+        if data.get("deliver") and owner_id and _state.get("telethon_client"):
+            try:
+                await _state["telethon_client"].send_message(
+                    owner_id, f"**{agent}**\n\n{out}"[:4000])
+            except Exception:
+                logger.warning("agent/run: could not deliver to telegram")
+        logger.info("Webhook: agent/run %s -> %s (%d chars)",
+                    agent, status, len(out))
+        return web.json_response({"ok": status != "error", "agent": agent,
+                                  "status": status, "output": out})
 
     @router.post("/resume/tailor")
     async def resume_tailor(request: web.Request):

@@ -9,13 +9,15 @@ Registered as: download_media
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 # Directories (match youtube_tools.py pattern)
-SAVE_DIR = Path("/data/data/com.termux/files/home/zara_downloads")
+SAVE_DIR = Path(os.environ.get("ZARA_DOWNLOAD_DIR",
+                    os.path.expanduser("~/zara_downloads")))  # 2026-07-28: was a hardcoded Termux path; /data is unwritable on the Pi
 
 # Fast yt-dlp options (android/tv clients to avoid throttling)
 _YT_FAST = ["--extractor-args", "youtube:player_client=android,tv,web",

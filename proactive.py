@@ -161,7 +161,7 @@ class ProactiveMessenger:
                         {"role": "user", "content": prompt},
                     ],
                     "stream": False,
-                    "options": {"temperature": 0.85, "num_ctx": 4096},
+                    "options": {"temperature": 0.85, "num_ctx": 16384},
                 },
                 timeout=120,
             )
@@ -309,7 +309,7 @@ class ChannelMonitor:
                     "model": MODEL,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
-                    "options": {"temperature": 0.5, "num_ctx": 2048},
+                    "options": {"temperature": 0.5, "num_ctx": 16384},
                 },
                 timeout=60,
             )
@@ -353,7 +353,7 @@ class ChannelMonitor:
                     "model": MODEL,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
-                    "options": {"temperature": 0.4, "num_ctx": 4096},
+                    "options": {"temperature": 0.4, "num_ctx": 16384},
                 },
                 timeout=60,
             )
@@ -983,7 +983,7 @@ class DreamingLoop:
                             {"role": "user", "content": prompt}
                         ],
                         "stream": False,
-                        "options": {"temperature": 0.7, "num_ctx": 4096}
+                        "options": {"temperature": 0.7, "num_ctx": 16384}
                     },
                     timeout=300  # 2026-07-24: was 180, was timing out nightly
                 )

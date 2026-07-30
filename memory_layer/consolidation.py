@@ -133,7 +133,8 @@ def _consolidate_unsafe(
         }
 
     # 3. ask the small model to extract facts
-    facts = _extract_facts(transcript, ollama_url=ollama_url, model=model, timeout=timeout_seconds)
+    facts = _extract_facts(transcript, bootstrap, ollama_url=ollama_url,
+                           model=model, timeout=timeout_seconds)
 
     # 4. apply facts to bootstrap files
     applied = 0
@@ -147,6 +148,10 @@ def _consolidate_unsafe(
             continue
         operation = fact.get("operation", "add")
         old_text = fact.get("old_text", "")
+        # Date what the dream cycle writes. "Owner was busy this week" sat undated in user.md reading as present tense forever.
+        if operation == "add" and "as of " not in text.lower():
+            import datetime as _d
+            text = f"{text} (as of {_d.date.today().isoformat()})"
         ok = bootstrap.update_file(target, operation, old_text, text)
         if ok:
             applied += 1
@@ -164,6 +169,7 @@ def _consolidate_unsafe(
 
 def _extract_facts(
     transcript: str,
+    bootstrap,
     *,
     ollama_url: str,
     model: str,
@@ -181,6 +187,21 @@ def _extract_facts(
     The model is instructed to be conservative — only extract facts that
     are durable and unlikely to change quickly.
     """
+    # 2026-07-29: the extractor used to run BLIND — it never saw the files it
+    # was writing into, so it could not skip what was already recorded or
+    # supersede what had changed. Every run could only append. Showing it the
+    # current contents is what makes `replace` and "skip, already known"
+    # possible at all.
+    existing_blocks = []
+    for _name in ("user.md", "explicit.md", "projects.md", "history.md"):
+        try:
+            _body = (bootstrap.read_file(_name) or "").strip()
+        except Exception:
+            continue
+        if _body:
+            existing_blocks.append(f"----- {_name} -----\n{_body[:2500]}")
+    existing = "\n\n".join(existing_blocks)
+
     prompt = (
         "Below are recent conversation transcripts between Owner and Zara. "
         "Extract durable facts, observations, and project updates. "
@@ -191,6 +212,18 @@ def _extract_facts(
         "  old_text: (only for replace) the substring to find\n\n"
         "Be conservative. Only extract things that are true and unlikely to change. "
         "Do not include greetings, small talk, or ephemeral details.\n\n"
+        "\n\nWHAT IS ALREADY RECORDED (do not repeat any of this):\n"
+        f"{existing[:6000]}\n\n"
+        "RULES, in order:\n"
+        "1. If a fact is ALREADY in the file above, in any wording, do NOT "
+        "emit it again. Say nothing rather than restate.\n"
+        "2. If the transcript shows an existing line is now WRONG or out of "
+        "date, emit operation='replace' with old_text set to the exact "
+        "existing line and text set to the corrected one. Do NOT add a "
+        "contradicting line and leave the old one in place.\n"
+        "3. Only use operation='add' for something genuinely new.\n"
+        "4. Never record a question, an instruction Owner gave, or something "
+        "you are unsure of. Facts only.\n\n"
         f"TRANSCRIPTS:\n{transcript[:9000]}\n\n"
         "JSON array:"
     )

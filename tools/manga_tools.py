@@ -1,0 +1,849 @@
+"""
+manga_tools — manga search, chapters, discovery and a reading list.
+
+Backed by MangaDex's public API (https://api.mangadex.org): no key, no
+account, and measured at 0.31-0.41s per call from this Pi across every
+endpoint used here — noticeably steadier than AniList, whose slow tail ran
+to 21s (see anime_tools). Chapters link to MangaDex's own reader, which is
+where the licensed/scanlated copy actually lives; nothing here scrapes or
+mirrors pages.
+
+Written 2026-07-30 because Owner asked Zara for a specific manga and got
+"I found a few sites ... you can just search for it on MangaDex" — she had
+no manga tool at all, so the sites were invented. The title he wanted is a
+single API call away.
+
+Skills exposed:
+    manga_search    — look up a title, full details
+    manga_chapters  — list a manga's chapters with direct read links
+    manga_popular   — most-followed / top-rated / recently updated
+    manga_discover  — browse by tag(s), demographic, status, year
+    manga_random    — a random pick, optionally tag-filtered
+    manga_readlist  — add / remove / list Owner's reading list (local JSON)
+
+Adult ratings are excluded from the *discovery* tools and allowed in direct
+search, on the same reasoning anime_tools uses: naming a title is asking for
+that title, "show me popular manga" is not.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import random
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import requests
+
+logger = logging.getLogger(__name__)
+
+_API = "https://api.mangadex.org"
+# A healthy call is <0.5s. 25s matches anime_tools: generous enough that a
+# slow response is waited out rather than discarded, short enough that a
+# dead endpoint doesn't hold a Telegram turn open.
+_TIMEOUT = 25
+_RETRIES = 3
+
+# MangaDex documents ~5 req/s per IP. Nothing here fans out, but a floor
+# keeps a chatty turn (search -> chapters -> readlist) well under it.
+_MIN_GAP = 0.25
+_last_call = 0.0
+
+# MangaDex asks for an identifying User-Agent and rate-limits unnamed clients
+# harder. Send one.
+_HEADERS = {"User-Agent": "zara-agent/1.0 (personal assistant)",
+            "Accept": "application/json"}
+
+_SAFE_RATINGS = ["safe", "suggestive"]
+_ALL_RATINGS = ["safe", "suggestive", "erotica", "pornographic"]
+
+_HOST = "api.mangadex.org"
+# The Pi's resolver (Tailscale MagicDNS) does not answer for this host --
+# measured 0/12 successes while graphql.anilist.co went 6/6 in the same
+# minute. Public resolvers answer it every time, so every call warms a
+# pinned A record first. See utils/dns_fallback for the full measurement.
+_dns_ready = False
+
+_READER = "https://mangadex.org/title/"
+_CHAPTER_READER = "https://mangadex.org/chapter/"
+
+
+def _readlist_path() -> Path:
+    base = os.environ.get("AGENT_DATA_DIR") or "/tmp"
+    return Path(base) / "manga_readlist.json"
+
+
+def _get(path: str, params: dict) -> dict:
+    """GET a MangaDex endpoint, retrying transport failures and 5xx.
+
+    4xx is NOT retried — a bad UUID or an unknown tag fails identically every
+    time, and retrying only delays the error message the model needs to see.
+    """
+    global _last_call, _dns_ready
+    if not _dns_ready:
+        try:
+            from utils.dns_fallback import ensure_resolvable
+            _dns_ready = ensure_resolvable(_HOST)
+            if not _dns_ready:
+                logger.warning("mangadex: %s is not resolvable by any resolver", _HOST)
+        except Exception as e:
+            # Never let the workaround be the thing that breaks the tool --
+            # if the system resolver is fine, the request works regardless.
+            logger.warning("mangadex: dns fallback unavailable (%s)", e)
+            _dns_ready = True
+    last_err: Optional[Exception] = None
+    for attempt in range(_RETRIES):
+        gap = time.time() - _last_call
+        if gap < _MIN_GAP:
+            time.sleep(_MIN_GAP - gap)
+        try:
+            r = requests.get(_API + path, params=params,
+                             headers=_HEADERS, timeout=_TIMEOUT)
+            _last_call = time.time()
+            if r.status_code == 200:
+                return r.json()
+            if r.status_code == 429:
+                # Rate limited: honour Retry-After when present.
+                wait = float(r.headers.get("Retry-After") or 2)
+                logger.warning("mangadex 429, waiting %ss", wait)
+                time.sleep(min(wait, 10))
+                last_err = RuntimeError("rate limited")
+                continue
+            if 500 <= r.status_code < 600:
+                last_err = RuntimeError(f"HTTP {r.status_code}")
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+        except requests.RequestException as e:
+            _last_call = time.time()
+            last_err = e
+            # A name-resolution failure mid-run means the pin expired or the
+            # resolver flipped; re-pin once rather than burning the retries.
+            if "NameResolution" in repr(e) or "Name or service" in repr(e):
+                try:
+                    from utils.dns_fallback import ensure_resolvable
+                    ensure_resolvable(_HOST, force=True)
+                except Exception:
+                    pass
+            if attempt < _RETRIES - 1:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+    raise RuntimeError(f"mangadex unreachable after {_RETRIES} tries: {last_err}")
+
+
+# ---------------------------------------------------------------------------
+# field plucking — MangaDex nests everything in localised dicts
+# ---------------------------------------------------------------------------
+def _pick_lang(d: Any, prefer=("en", "ja-ro", "ja")) -> str:
+    """Pull a string out of MangaDex's {lang: text} maps, preferring English."""
+    if isinstance(d, str):
+        return d
+    if not isinstance(d, dict) or not d:
+        return ""
+    for k in prefer:
+        if d.get(k):
+            return str(d[k])
+    return str(next(iter(d.values())))
+
+
+def _title_of(m: dict) -> str:
+    a = m.get("attributes", {}) or {}
+    t = _pick_lang(a.get("title"))
+    if t:
+        return t
+    for alt in a.get("altTitles") or []:
+        t = _pick_lang(alt)
+        if t:
+            return t
+    return "(untitled)"
+
+
+def _tags_of(m: dict, limit: int = 6) -> list[str]:
+    out = []
+    for t in (m.get("attributes", {}) or {}).get("tags") or []:
+        name = _pick_lang((t.get("attributes", {}) or {}).get("name"))
+        if name:
+            out.append(name)
+    return out[:limit]
+
+
+def _clean(text: str, limit: int = 300) -> str:
+    """Flatten a MangaDex description to one readable paragraph."""
+    if not text:
+        return ""
+    # Descriptions carry markdown links and bracketed source credits.
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:limit].rsplit(" ", 1)[0] + "…"
+    return text
+
+
+def _render_one(m: dict, stats: Optional[dict] = None) -> str:
+    a = m.get("attributes", {}) or {}
+    bits = [f"**{_title_of(m)}**"]
+    meta = []
+    if a.get("year"):
+        meta.append(str(a["year"]))
+    if a.get("status"):
+        meta.append(str(a["status"]).capitalize())
+    if a.get("publicationDemographic"):
+        meta.append(str(a["publicationDemographic"]).capitalize())
+    if a.get("contentRating") and a["contentRating"] != "safe":
+        meta.append(str(a["contentRating"]))
+    if stats:
+        rating = (stats.get("rating") or {}).get("average")
+        follows = stats.get("follows")
+        if rating:
+            meta.append(f"★{round(float(rating), 1)}")
+        if follows:
+            meta.append(f"{int(follows):,} readers")
+    if meta:
+        bits.append("  " + " · ".join(meta))
+    tags = _tags_of(m)
+    if tags:
+        bits.append("  " + ", ".join(tags))
+    desc = _clean(_pick_lang(a.get("description")))
+    if desc:
+        bits.append("  " + desc)
+    bits.append("  " + _READER + m.get("id", ""))
+    return "\n".join(bits)
+
+
+def _render(items: list[dict], header: str, stats: Optional[dict] = None) -> str:
+    stats = stats or {}
+    body = "\n\n".join(_render_one(m, stats.get(m.get("id"))) for m in items)
+    return f"{header}\n\n{body}"
+
+
+def _stats_for(ids: list[str]) -> dict:
+    """Ratings/follow counts for up to 100 manga in one call. {} on failure --
+    stats are decoration, they must never fail a lookup."""
+    if not ids:
+        return {}
+    try:
+        d = _get("/statistics/manga", {"manga[]": ids[:100]})
+        return d.get("statistics", {}) or {}
+    except Exception as e:
+        logger.warning("mangadex stats failed: %s", e)
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# search
+# ---------------------------------------------------------------------------
+def _search(query: str, limit: int, ratings: Optional[list[str]] = None) -> list[dict]:
+    d = _get("/manga", {
+        "title": query,
+        "limit": max(1, min(limit, 20)),
+        "contentRating[]": ratings if ratings is not None else _ALL_RATINGS,
+        "order[relevance]": "desc",
+    })
+    return d.get("data", []) or []
+
+
+async def manga_search_fn(args, *, ctx=None):
+    q = (args.get("query") or "").strip()
+    if not q:
+        return "❌ query is required (the manga's name)"
+    limit = int(args.get("limit") or 5)
+    try:
+        items = await asyncio.to_thread(_search, q, limit)
+    except Exception as e:
+        return f"❌ manga search failed: {e}"
+    if not items:
+        return f"❌ no manga found matching {q!r}"
+    stats = await asyncio.to_thread(_stats_for, [m["id"] for m in items])
+    return _render(items, f"📚 Results for “{q}”:", stats)
+
+
+# ---------------------------------------------------------------------------
+# chapters — "get me the manga" ends here
+# ---------------------------------------------------------------------------
+def _resolve(title: str) -> Optional[dict]:
+    """Best-match manga for a free-text title, or None."""
+    items = _search(title, 1)
+    return items[0] if items else None
+
+
+def _chapters(manga_id: str, lang: str, limit: int, newest: bool) -> tuple[list[dict], int]:
+    d = _get(f"/manga/{manga_id}/feed", {
+        "translatedLanguage[]": [lang] if lang else None,
+        "order[chapter]": "desc" if newest else "asc",
+        "limit": max(1, min(limit, 100)),
+        "contentRating[]": _ALL_RATINGS,
+        "includeExternalUrl": 0,
+    })
+    return d.get("data", []) or [], int(d.get("total") or 0)
+
+
+async def manga_chapters_fn(args, *, ctx=None):
+    title = (args.get("title") or "").strip()
+    if not title:
+        return "❌ title is required"
+    lang = (args.get("language") or "en").strip()
+    limit = int(args.get("limit") or 15)
+    newest = bool(args.get("newest"))
+    try:
+        m = await asyncio.to_thread(_resolve, title)
+        if not m:
+            return f"❌ no manga found matching {title!r}"
+        chs, total = await asyncio.to_thread(
+            _chapters, m["id"], lang, limit, newest)
+        if not chs and lang:
+            # No translation in the requested language is a real answer, but
+            # only after checking whether ANY language has it.
+            chs, total = await asyncio.to_thread(
+                _chapters, m["id"], "", limit, newest)
+            if chs:
+                lang = "any"
+    except Exception as e:
+        return f"❌ chapter lookup failed: {e}"
+
+    name = _title_of(m)
+    if not chs:
+        return (f"📚 **{name}** — found it, but MangaDex has no readable "
+                f"chapters uploaded.\n{_READER}{m['id']}")
+
+    lines = [f"📚 **{name}** — {total} chapter(s)"
+             f"{' in ' + lang if lang and lang != 'any' else ''}",
+             f"{_READER}{m['id']}", ""]
+    for c in chs:
+        a = c.get("attributes", {}) or {}
+        num = a.get("chapter")
+        vol = a.get("volume")
+        # A oneshot has no chapter number at all (Oyasumi Nini-chan is one).
+        label = f"Ch. {num}" if num else "Oneshot"
+        if vol:
+            label = f"Vol. {vol} {label}"
+        ct = a.get("title")
+        if ct:
+            label += f" — {ct}"
+        pages = a.get("pages")
+        if pages:
+            label += f" ({pages}p)"
+        lines.append(f"  {label}\n    {_CHAPTER_READER}{c.get('id','')}")
+    if total > len(chs):
+        lines.append(f"\n  …{total - len(chs)} more, see the title page above.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# popular
+# ---------------------------------------------------------------------------
+_POPULAR_ORDERS = {
+    "popular": ("order[followedCount]", "desc"),
+    "top": ("order[rating]", "desc"),
+    "latest": ("order[latestUploadedChapter]", "desc"),
+    "newest": ("order[createdAt]", "desc"),
+}
+
+
+async def manga_popular_fn(args, *, ctx=None):
+    kind = (args.get("kind") or "popular").strip().lower()
+    if kind not in _POPULAR_ORDERS:
+        kind = "popular"
+    limit = int(args.get("limit") or 10)
+    key, direction = _POPULAR_ORDERS[kind]
+    try:
+        d = await asyncio.to_thread(_get, "/manga", {
+            key: direction,
+            "limit": max(1, min(limit, 30)),
+            "contentRating[]": _SAFE_RATINGS,
+            "hasAvailableChapters": "true",
+        })
+    except Exception as e:
+        return f"❌ manga lookup failed: {e}"
+    items = d.get("data", []) or []
+    if not items:
+        return "❌ mangadex returned nothing for that"
+    stats = await asyncio.to_thread(_stats_for, [m["id"] for m in items])
+    header = {"popular": "📚 Most followed manga:",
+              "top": "📚 Top-rated manga:",
+              "latest": "📚 Recently updated manga:",
+              "newest": "📚 Newest manga:"}[kind]
+    return _render(items, header, stats)
+
+
+# ---------------------------------------------------------------------------
+# tags + discover
+# ---------------------------------------------------------------------------
+_tag_cache: dict[str, str] = {}
+
+
+def _tag_map() -> dict[str, str]:
+    """{lowercased tag name: uuid}. Cached — the list changes about never."""
+    global _tag_cache
+    if _tag_cache:
+        return _tag_cache
+    d = _get("/manga/tag", {})
+    out = {}
+    for t in d.get("data", []) or []:
+        name = _pick_lang((t.get("attributes", {}) or {}).get("name"))
+        if name:
+            out[name.lower()] = t["id"]
+    _tag_cache = out
+    return out
+
+
+async def manga_discover_fn(args, *, ctx=None):
+    tags = args.get("tags") or []
+    if isinstance(tags, str):
+        tags = [tags]
+    demo = (args.get("demographic") or "").strip().lower()
+    status = (args.get("status") or "").strip().lower()
+    year = args.get("year")
+    sort = (args.get("sort") or "top").strip().lower()
+    limit = int(args.get("limit") or 10)
+
+    params: dict = {
+        "limit": max(1, min(limit, 30)),
+        "contentRating[]": _SAFE_RATINGS,
+        "hasAvailableChapters": "true",
+    }
+    key, direction = _POPULAR_ORDERS.get(sort, _POPULAR_ORDERS["top"])
+    params[key] = direction
+
+    try:
+        if tags:
+            tmap = await asyncio.to_thread(_tag_map)
+            ids, unknown = [], []
+            for t in tags:
+                tid = tmap.get(str(t).strip().lower())
+                (ids.append(tid) if tid else unknown.append(str(t)))
+            if unknown and not ids:
+                near = ", ".join(sorted(tmap)[:12])
+                return (f"❌ unknown tag(s): {', '.join(unknown)}. "
+                        f"MangaDex uses a fixed set of {len(tmap)}, e.g. {near}")
+            if ids:
+                params["includedTags[]"] = ids
+        if demo:
+            params["publicationDemographic[]"] = [demo]
+        if status:
+            params["status[]"] = [status]
+        if year:
+            params["year"] = int(year)
+        d = await asyncio.to_thread(_get, "/manga", params)
+    except Exception as e:
+        return f"❌ manga discover failed: {e}"
+
+    items = d.get("data", []) or []
+    if not items:
+        return "❌ nothing matched those filters — try fewer of them"
+    stats = await asyncio.to_thread(_stats_for, [m["id"] for m in items])
+    desc = ", ".join(filter(None, [
+        "/".join(str(t) for t in tags) if tags else "",
+        demo, status, str(year) if year else ""]))
+    return _render(items, f"📚 Manga{' — ' + desc if desc else ''}:", stats)
+
+
+# ---------------------------------------------------------------------------
+# random
+# ---------------------------------------------------------------------------
+async def manga_random_fn(args, *, ctx=None):
+    tag = (args.get("tag") or "").strip()
+    try:
+        if tag:
+            # /manga/random takes tag filters, but a bad tag silently widens
+            # the pick to everything — resolve it first so a typo is an error
+            # rather than a random unrelated manga.
+            tmap = await asyncio.to_thread(_tag_map)
+            tid = tmap.get(tag.lower())
+            if not tid:
+                return (f"❌ unknown tag {tag!r}. MangaDex uses a fixed set of "
+                        f"{len(tmap)}, e.g. {', '.join(sorted(tmap)[:12])}")
+            d = await asyncio.to_thread(_get, "/manga/random", {
+                "contentRating[]": _SAFE_RATINGS, "includedTags[]": [tid]})
+        else:
+            d = await asyncio.to_thread(_get, "/manga/random",
+                                        {"contentRating[]": _SAFE_RATINGS})
+    except Exception as e:
+        return f"❌ random manga failed: {e}"
+    m = d.get("data")
+    if not m:
+        return "❌ mangadex returned no pick"
+    stats = await asyncio.to_thread(_stats_for, [m["id"]])
+    return _render([m], "🎲 Random pick:", stats)
+
+
+# ---------------------------------------------------------------------------
+# reading list
+# ---------------------------------------------------------------------------
+def _load_readlist() -> list[dict]:
+    p = _readlist_path()
+    if not p.exists():
+        return []
+    try:
+        return json.loads(p.read_text(encoding="utf-8")) or []
+    except Exception as e:
+        logger.warning("readlist unreadable: %s", e)
+        return []
+
+
+def _save_readlist(items: list[dict]) -> None:
+    p = _readlist_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(items, ensure_ascii=False, indent=2),
+                 encoding="utf-8")
+
+
+async def manga_readlist_fn(args, *, ctx=None):
+    action = (args.get("action") or "list").strip().lower()
+    title = (args.get("title") or "").strip()
+    note = (args.get("note") or "").strip()
+    items = await asyncio.to_thread(_load_readlist)
+
+    if action == "list":
+        if not items:
+            return "📚 Reading list is empty."
+        lines = ["📚 Reading list:"]
+        for i, it in enumerate(items, 1):
+            line = f"  {i}. {it.get('title', '?')}"
+            if it.get("note"):
+                line += f" — {it['note']}"
+            if it.get("url"):
+                line += f"\n     {it['url']}"
+            lines.append(line)
+        return "\n".join(lines)
+
+    if not title:
+        return f"❌ title is required to {action}"
+
+    if action == "add":
+        # Normalise against MangaDex so "nini chan" is stored under its real
+        # title and with a link -- same rule anime_watchlist uses.
+        url, resolved = "", title
+        try:
+            m = await asyncio.to_thread(_resolve, title)
+            if m:
+                resolved, url = _title_of(m), _READER + m["id"]
+        except Exception as e:
+            logger.warning("readlist add: could not resolve %r: %s", title, e)
+        if any(it.get("title", "").lower() == resolved.lower() for it in items):
+            return f"📚 “{resolved}” is already on the list."
+        items.append({"title": resolved, "note": note, "url": url,
+                      "added": time.strftime("%Y-%m-%d")})
+        await asyncio.to_thread(_save_readlist, items)
+        return f"📚 Added “{resolved}” to the reading list ({len(items)} total)."
+
+    if action == "remove":
+        low = title.lower()
+        keep = [it for it in items if low not in it.get("title", "").lower()]
+        if len(keep) == len(items):
+            return f"❌ nothing on the list matches {title!r}"
+        await asyncio.to_thread(_save_readlist, keep)
+        removed = len(items) - len(keep)
+        return f"📚 Removed {removed} entr{'y' if removed == 1 else 'ies'} ({len(keep)} left)."
+
+    return f"❌ unknown action {action!r} — use list, add or remove"
+
+
+# ---------------------------------------------------------------------------
+# download — fetch a chapter's pages and package them as a readable file
+# ---------------------------------------------------------------------------
+# MangaDex's official "at-home" endpoint hands out a CDN base URL plus the page
+# filenames for a chapter. This is the documented read path their own reader
+# uses, not scraping. Measured on an 87-page oneshot: ~107KB/page in data-saver,
+# ~11s for the whole chapter at 4 workers, ~9MB total.
+_PAGE_WORKERS = 4
+_PAGE_TIMEOUT = 30
+# Telegram would accept far more (this account is a user session, not a bot),
+# but a manga chapter that lands above this is almost always a mis-picked
+# multi-volume entry, and Owner's phone has to open it.
+_MAX_FILE_MB = 45
+
+
+def _download_dir() -> Path:
+    base = os.environ.get("AGENT_DATA_DIR") or "/tmp"
+    d = Path(base) / "manga_downloads"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _safe_name(text: str) -> str:
+    keep = "".join(c if (c.isalnum() or c in " -_.") else "_" for c in text)
+    return " ".join(keep.split())[:80].strip() or "manga"
+
+
+def _at_home(chapter_id: str, saver: bool) -> tuple[str, list[str]]:
+    """(base url for the pages, ordered page URLs) for one chapter."""
+    d = _get(f"/at-home/server/{chapter_id}", {})
+    base = d.get("baseUrl") or ""
+    ch = d.get("chapter") or {}
+    h = ch.get("hash") or ""
+    names = ch.get("dataSaver" if saver else "data") or []
+    if not (base and h and names):
+        raise RuntimeError("mangadex returned no pages for that chapter")
+    seg = "data-saver" if saver else "data"
+    return base, [f"{base}/{seg}/{h}/{n}" for n in names]
+
+
+def _fetch_pages(urls: list[str]) -> list[bytes]:
+    """Download every page, in order. Raises if any page is missing -- a
+    manga file with holes in it is worse than an honest failure."""
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        from utils.dns_fallback import ensure_resolvable
+        ensure_resolvable(urls[0].split("/")[2])
+    except Exception:
+        pass
+
+    def one(u: str) -> bytes:
+        last = None
+        for attempt in range(3):
+            try:
+                r = requests.get(u, headers=_HEADERS, timeout=_PAGE_TIMEOUT)
+                if r.status_code == 200 and r.content:
+                    return r.content
+                last = RuntimeError(f"HTTP {r.status_code}")
+            except Exception as e:
+                last = e
+            time.sleep(1.0 * (attempt + 1))
+        raise RuntimeError(f"page failed after 3 tries: {last}")
+
+    with ThreadPoolExecutor(_PAGE_WORKERS) as ex:
+        return list(ex.map(one, urls))
+
+
+def _write_cbz(pages: list[bytes], out: Path) -> Path:
+    import zipfile
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+        for i, blob in enumerate(pages, 1):
+            z.writestr(f"{i:03d}.jpg", blob)
+    return out
+
+
+def _write_pdf(pages: list[bytes], out: Path) -> Path:
+    """One page per image. Pillow only writes RGB/L to PDF, and it keeps the
+    JPEG data for L/RGB inputs, so an already-compressed manga page does not
+    balloon."""
+    import io
+    from PIL import Image
+    ims = []
+    for blob in pages:
+        im = Image.open(io.BytesIO(blob))
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        ims.append(im)
+    if not ims:
+        raise RuntimeError("no pages to write")
+    ims[0].save(out, "PDF", save_all=True, append_images=ims[1:], resolution=100)
+    for im in ims:
+        im.close()
+    return out
+
+
+def _pick_chapter(chapters: list[dict], wanted: Optional[str]) -> Optional[dict]:
+    if not chapters:
+        return None
+    if wanted is None or str(wanted).strip() == "":
+        return chapters[0]
+    w = str(wanted).strip().lstrip("cC").lstrip("hH").strip(". ")
+    for c in chapters:
+        num = (c.get("attributes", {}) or {}).get("chapter")
+        if num and str(num).strip() == w:
+            return c
+    # A float-ish match ("7" vs "7.0") is still the chapter he meant.
+    try:
+        wf = float(w)
+        for c in chapters:
+            num = (c.get("attributes", {}) or {}).get("chapter")
+            if num is not None:
+                try:
+                    if float(num) == wf:
+                        return c
+                except ValueError:
+                    continue
+    except ValueError:
+        pass
+    return None
+
+
+async def manga_download_fn(args, *, ctx=None):
+    """Download a chapter and SEND it to the chat directly.
+
+    Sends rather than returning a path, matching portfolio_analytics: a
+    'now call send_file' second step is exactly where these flows break.
+    """
+    title = (args.get("title") or "").strip()
+    if not title:
+        return "❌ title is required"
+    wanted = args.get("chapter")
+    fmt = (args.get("format") or "pdf").strip().lower()
+    if fmt not in ("pdf", "cbz"):
+        fmt = "pdf"
+    hq = bool(args.get("hq"))
+    lang = (args.get("language") or "en").strip()
+
+    try:
+        m = await asyncio.to_thread(_resolve, title)
+        if not m:
+            return f"❌ no manga found matching {title!r}"
+        chs, total = await asyncio.to_thread(_chapters, m["id"], lang, 100, False)
+        if not chs and lang:
+            chs, total = await asyncio.to_thread(_chapters, m["id"], "", 100, False)
+        if not chs:
+            return (f"❌ found “{_title_of(m)}” but MangaDex has no readable "
+                    f"chapters for it.\n{_READER}{m['id']}")
+        ch = _pick_chapter(chs, wanted)
+        if ch is None:
+            have = [str((c.get("attributes", {}) or {}).get("chapter"))
+                    for c in chs[:12] if (c.get("attributes", {}) or {}).get("chapter")]
+            return (f"❌ “{_title_of(m)}” has no chapter {wanted!r}. "
+                    f"Available: {', '.join(have) or 'oneshot only'}")
+        base, urls = await asyncio.to_thread(_at_home, ch["id"], not hq)
+        pages = await asyncio.to_thread(_fetch_pages, urls)
+    except Exception as e:
+        return f"❌ manga download failed: {e}"
+
+    name = _title_of(m)
+    num = (ch.get("attributes", {}) or {}).get("chapter")
+    label = f"Ch{num}" if num else "Oneshot"
+    out = _download_dir() / f"{_safe_name(name)} - {label}.{fmt}"
+
+    try:
+        if fmt == "cbz":
+            await asyncio.to_thread(_write_cbz, pages, out)
+        else:
+            await asyncio.to_thread(_write_pdf, pages, out)
+    except Exception as e:
+        return f"❌ could not build the {fmt.upper()}: {e}"
+
+    size_mb = out.stat().st_size / (1024 * 1024)
+    link = f"{_READER}{m['id']}"
+    if size_mb > _MAX_FILE_MB:
+        out.unlink(missing_ok=True)
+        return (f"❌ that chapter came to {size_mb:.0f}MB, too big to send. "
+                f"Read it here instead: {link}")
+
+    # No MangaDex URL here on purpose: he asked for the file, and a link
+    # next to the thing itself is just noise. `link` is still used above for
+    # the too-big-to-send case, where there is no file to hand him.
+    caption = f"📚 {name} — {label} ({len(pages)} pages)"
+
+    # Send it. Falling back to the path keeps the work visible if the send
+    # fails, rather than reporting success for a file that never arrived.
+    if ctx is None or getattr(ctx, "chat_id", None) is None:
+        return f"📚 Built {out.name} ({size_mb:.1f}MB, {len(pages)} pages) → {out}"
+    try:
+        import importlib
+        client = getattr(importlib.import_module("legacy.agent"),
+                         "telethon_client", None)
+        if client is None:
+            return f"📚 Built {out.name} ({size_mb:.1f}MB) but no Telegram client → {out}"
+        await client.send_file(ctx.chat_id, str(out), caption=caption,
+                               force_document=True)
+        return (f"sent “{name}” {label} as {fmt.upper()} "
+                f"({len(pages)} pages, {size_mb:.1f}MB) ✅")
+    except Exception as e:
+        return (f"📚 Built {out.name} ({size_mb:.1f}MB) but the send failed: "
+                f"{type(e).__name__}: {e} — file is at {out}")
+
+
+# ---------------------------------------------------------------------------
+# anime -> manga bridge
+# ---------------------------------------------------------------------------
+_RELATIONS_Q = """
+query ($search: String) {
+  Media(search: $search, type: ANIME) {
+    id
+    title { romaji english }
+    episodes
+    status
+    siteUrl
+    relations {
+      edges {
+        relationType
+        node { id type format chapters volumes status
+               title { romaji english } siteUrl }
+      }
+    }
+  }
+}
+"""
+
+# A manga the anime was adapted FROM is what he wants to keep reading. ALTERNATIVE
+# (a spin-off, a different serialisation) is a weaker but usable fallback.
+_SOURCE_RELATIONS = ("SOURCE", "ADAPTATION", "PARENT", "ALTERNATIVE")
+
+
+def _anime_source_manga(anime_title: str) -> tuple[Optional[dict], Optional[dict]]:
+    """(anime node, best source-manga node) from AniList. Either may be None."""
+    from tools.anime_tools import _gql
+    # _gql already unwraps the GraphQL envelope and returns payload["data"],
+    # so Media hangs off the top level -- unwrapping twice found nothing.
+    data = _gql(_RELATIONS_Q, {"search": anime_title})
+    media = data.get("Media")
+    if not media:
+        return None, None
+    best, best_rank = None, len(_SOURCE_RELATIONS)
+    for edge in ((media.get("relations") or {}).get("edges") or []):
+        node = edge.get("node") or {}
+        if node.get("type") != "MANGA":
+            continue
+        rel = edge.get("relationType") or ""
+        rank = _SOURCE_RELATIONS.index(rel) if rel in _SOURCE_RELATIONS else len(_SOURCE_RELATIONS)
+        if rank < best_rank:
+            best, best_rank = node, rank
+    return media, best
+
+
+def _node_title(node: dict) -> str:
+    t = node.get("title") or {}
+    return t.get("english") or t.get("romaji") or ""
+
+
+async def manga_for_anime_fn(args, *, ctx=None):
+    anime = (args.get("anime") or args.get("title") or "").strip()
+    if not anime:
+        return "❌ anime title is required"
+    try:
+        media, src = await asyncio.to_thread(_anime_source_manga, anime)
+    except Exception as e:
+        # AniList answers an unmatched single-Media search with HTTP 404, which
+        # _gql raises -- that is "not found", not a broken tool.
+        if "404" in str(e):
+            return f"❌ no anime found matching {anime!r}"
+        return f"❌ could not look that anime up: {e}"
+    if not media:
+        return f"❌ no anime found matching {anime!r}"
+
+    aname = _node_title(media) or anime
+    eps = media.get("episodes")
+    if not src:
+        return (f"📺 **{aname}** — AniList lists no manga it was adapted from "
+                f"(it may be an original anime).\n{media.get('siteUrl', '')}")
+
+    mname = _node_title(src)
+    chapters = src.get("chapters")
+    lines = [f"📺 **{aname}**"
+             f"{f' — {eps} episodes' if eps else ''}",
+             f"📚 Manga: **{mname}**"
+             f"{f' — {chapters} chapters' if chapters else ''}"
+             f"{' (still running)' if src.get('status') == 'RELEASING' else ''}"]
+
+    # Now find it somewhere he can actually read it.
+    try:
+        m = await asyncio.to_thread(_resolve, mname)
+    except Exception as e:
+        m = None
+        logger.warning("manga_for_anime: mangadex lookup failed: %s", e)
+    if m:
+        try:
+            _chs, total = await asyncio.to_thread(_chapters, m["id"], "en", 1, False)
+        except Exception:
+            total = 0
+        lines.append(f"   {total} chapter(s) readable on MangaDex: {_READER}{m['id']}")
+        lines.append(f"   → ask me to send any chapter and I'll get you the file.")
+    else:
+        lines.append(f"   (not on MangaDex under that name — {src.get('siteUrl', '')})")
+
+    if eps and chapters:
+        lines.append("")
+        lines.append(f"   The anime covers {eps} episodes of a {chapters}-chapter "
+                     f"manga, but neither API says which chapter it stopped at — "
+                     f"I'd have to check per-episode notes to tell you exactly "
+                     f"where to pick up.")
+    return "\n".join(lines)

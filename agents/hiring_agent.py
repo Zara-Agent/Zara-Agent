@@ -110,7 +110,93 @@ credit it as proven.
 - This is decision-support, not a verdict: present scores + reasoning \
 so a human decides. Never fabricate a recommendation as fact."""
 
-_RECRUITER_SYSTEM_PROMPT = _RECRUITER_SYSTEM_PROMPT + FABLE_PRINCIPLES + TEAMWORK_RULES
+_RESUME_TRUTH_RULE = """
+
+WRITING BULLETS (non-negotiable — this is what Owner hands to employers):
+Every technology, number, percentage and metric you put in a bullet must come from what Owner actually told you, what is in the conversation, or a tool result. You may rephrase his facts into strong ATS language; you may NOT add facts.
+
+Specifically forbidden: padding a bullet with plausible stack items he never mentioned (Docker, Kubernetes, CI/CD, Prometheus, Grafana, MQTT, Redis, AWS...), or inventing figures (uptime %, throughput, cost savings, user counts, "3x faster") to make it sound stronger. He will be asked about every line of this in an interview. A bullet he cannot defend is worse than no bullet.
+
+If you have solid material for only one bullet, write ONE, say so, and list exactly what you need from him for the others — the concrete numbers or technologies. Asking is correct and useful. Inventing is not."""
+
+_RECRUITER_SYSTEM_PROMPT = (_RECRUITER_SYSTEM_PROMPT + _RESUME_TRUTH_RULE
+                            + FABLE_PRINCIPLES + TEAMWORK_RULES)
+
+
+# ── reviewer pass (drafter/reviewer split) ──────────────────────────────────
+_REVIEWER_PROMPT = """You are a skeptical hiring manager reviewing a draft another
+recruiter wrote for a candidate. You did NOT write it and have no stake in it.
+
+Your ONE job: every concrete claim in the draft must be supported by the source
+material below. Anything that is not supported comes out.
+
+What to catch:
+- technologies named that are not in the source (Docker, Kubernetes, CI/CD, AWS,
+  Redis, Prometheus, Kafka, MQTT...)
+- numbers, percentages, team sizes, user counts or timeframes not in the source
+- soft embellishments that imply capability: "containerized", "production-grade",
+  "at scale", "enterprise", "highly available", "without external dependencies"
+- seniority, ownership or scope the source does not state
+
+Output rules:
+- Return the CORRECTED draft and NOTHING else. No preamble, no commentary, no
+  changelog.
+- Remove or weaken unsupported claims. Keep the wording and structure of
+  everything that IS supported.
+- You may NOT add new facts, technologies or numbers. If a bullet gets thin,
+  leave it thin.
+- If every claim is already supported, return the draft unchanged."""
+
+# Only writing tasks carry claims worth policing; analysis or a question does not.
+_WRITING_HINTS = ("resume", "cv", "bullet", "cover letter", "summary",
+                  "linkedin", "profile", "headline", "pitch", "write", "draft")
+
+
+def _needs_review(task: str, draft: str) -> bool:
+    if not draft or draft.lstrip().startswith("[error]"):
+        return False
+    if len(draft.strip()) < 40:
+        return False
+    return any(h in (task or "").lower() for h in _WRITING_HINTS)
+
+
+def _reviewer_model(drafter_model: str) -> str:
+    """A model that is NOT the drafter's -- an independent read is the whole
+    point, and the same model tends to bless its own phrasing."""
+    for m in ("gpt-oss:120b-cloud", "kimi-k2.6:cloud", "glm-5.2:cloud"):
+        if m != drafter_model:
+            return m
+    return drafter_model
+
+
+async def _review_draft(llm, task: str, draft: str, model: str):
+    """(possibly corrected draft, changed?). Never raises: a failed reviewer
+    must not cost us the draft."""
+    from gateway.agent_loop import LLMRequest
+    try:
+        # LLMRequest is (model, messages, options, stream) -- sampling knobs
+        # live in `options`, and the reply field is `.content`. Getting either
+        # wrong raises/returns empty and is then hidden by the fallback below,
+        # so this must match gateway/agent_loop.py exactly.
+        resp = await llm(LLMRequest(
+            model=model,
+            messages=[
+                {"role": "system", "content": _REVIEWER_PROMPT},
+                {"role": "user", "content": (
+                    f"SOURCE MATERIAL the draft must stay inside (the brief the "
+                    f"drafter was given):\n\n{task}\n\n---\n\n"
+                    f"DRAFT TO REVIEW:\n\n{draft}")},
+            ],
+            options={"temperature": 0.0, "num_ctx": 16384},
+        ))
+        out = (getattr(resp, "content", None) or "").strip()
+    except Exception as e:
+        logger.warning("recruiter reviewer failed (%s) — keeping draft", e)
+        return draft, False
+    if len(out) < 30:
+        logger.warning("recruiter reviewer returned nothing usable — keeping draft")
+        return draft, False
+    return out, out.strip() != draft.strip()
 
 
 class HiringAgent(BaseSubAgent):
@@ -190,6 +276,16 @@ class HiringAgent(BaseSubAgent):
             f"recruiter done: rounds={result.rounds} tools={len(result.tool_calls)} "
             f"errors={len(result.errors)}"
         )
+
+        # Second pair of eyes before this reaches Owner. Only for writing
+        # tasks, and only ever subtractive.
+        if _needs_review(task, out):
+            rmodel = _reviewer_model(REASONING_MODEL)
+            reviewed, changed = await _review_draft(llm, task, out, rmodel)
+            logger.info("recruiter review (%s): %s", rmodel,
+                        "revised" if changed else "no change")
+            out = reviewed
+
         return SubAgentResult(output=out, status=status)
 
 

@@ -1144,7 +1144,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             # Start it
             subprocess.Popen(
                 "source ~/.agent_env && nohup python zara_server.py > bot_data/zara_server_nohup.log 2>&1 &",
-                shell=True, executable="/data/data/com.termux/files/usr/bin/bash"
+                shell=True, executable="/bin/bash"
             )
             await event.reply("🚀 **Zara Dashboard** starting up in background...\nRun `/checkup` in 3 seconds to verify!")
             
@@ -1707,6 +1707,18 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
 
     @client.on(events.NewMessage(func=_is_photo_msg))
     async def handle_photo(event):
+        # The v2 gateway owns photos (main_v2.gateway_photo_path), the same
+        # arrangement voice and video use. Without this both handlers fire on
+        # one image and Owner gets two replies.
+        #
+        # 2026-07-30: was DM-only while the v2 path was new. It now covers
+        # groups too (mention/reply gated, matching _should_handle), so this
+        # stands down for every photo Zara would actually answer. A group
+        # photo that does NOT mention her reaches neither handler, which is
+        # the intent -- she should not react to every image in a group.
+        import os as _os
+        if _os.environ.get("ZARA_GATEWAY_PRIMARY", "1") == "1":
+            return
         should_reply, reply_ctx = await _should_reply_in_chat(event, client)
         if not should_reply:
             return

@@ -212,4 +212,7 @@ def _now_iso() -> str:
     ``YYYY-MM-DDTHH:MM:SS`` (no tz, no microseconds).  We use time.gmtime
     to stay consistent with audit.now_iso() minus the trailing 'Z'."""
     import datetime as _dt
-    return _dt.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S")
+    # 2026-07-29: local, NOT utcnow(). legacy/agent.py:276 stamps turns
+    # with local time; mixing the two made v2-written turns sort 5.5h in
+    # the past, so recent_turn_pairs() buried them behind older ones.
+    return _dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")

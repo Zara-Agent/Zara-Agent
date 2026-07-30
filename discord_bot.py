@@ -70,7 +70,7 @@ async def _build_gateway():
     from core.system_prompt import build_system_prompt
 
     cfg = GatewayConfig(
-        model=MODEL, temperature=0.7, num_ctx=8192, max_tool_rounds=6,
+        model=MODEL, temperature=0.7, num_ctx=16384, max_tool_rounds=6,
         owner="Owner",
         # Discord surface: tells her she has channel/file/voice/reminder tools
         # and <@id> mentions — NOT the telethon cross-chat tools / tg:// syntax.

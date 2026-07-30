@@ -15,6 +15,7 @@ Registered as gateway skills (instagram_download, tiktok_download, social_downlo
 
 from __future__ import annotations
 
+import os
 import asyncio
 import logging
 import re
@@ -27,7 +28,8 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
-SAVE_DIR = Path("/data/data/com.termux/files/home/zara_downloads")
+SAVE_DIR = Path(os.environ.get("ZARA_DOWNLOAD_DIR",
+                    os.path.expanduser("~/zara_downloads")))  # 2026-07-28: was a hardcoded Termux path; /data is unwritable on the Pi
 
 # Platforms supported by yt-dlp that we want to handle
 SUPPORTED_DOMAINS = {

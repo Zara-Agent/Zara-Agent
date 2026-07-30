@@ -310,7 +310,7 @@ class ConversationMemory:
                     "model": MODEL,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
-                    "options": {"temperature": 0.05, "num_ctx": 2048},
+                    "options": {"temperature": 0.05, "num_ctx": 16384},
                 },
                 timeout=45,
             )
@@ -362,7 +362,7 @@ class ConversationMemory:
                     "model": MODEL,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
-                    "options": {"temperature": 0.2, "num_ctx": 3000},
+                    "options": {"temperature": 0.2, "num_ctx": 16384},
                 },
                 timeout=120,
             )

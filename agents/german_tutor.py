@@ -114,7 +114,7 @@ class GermanTutor:
                     ],
                     "stream": False,
                     "think": False,
-                    "options": {"temperature": 0.8, "num_ctx": 1024},
+                    "options": {"temperature": 0.8, "num_ctx": 16384},
                 },
                 timeout=60,
             )

@@ -134,6 +134,76 @@ def _default_content(name: str) -> str:
 # BootstrapStore
 # ---------------------------------------------------------------------------
 
+
+def _norm_fact(text: str) -> str:
+    """Normalise a fact line for duplicate comparison."""
+    import re as _re
+    t = (text or "").strip().lstrip("-*• ").lower()
+    t = _re.sub(r"[^\w\s]", " ", t)          # drop punctuation
+    t = _re.sub(r"\s+", " ", t).strip()
+    # strip a trailing dating suffix so re-stating a fact isn't a new line
+    t = _re.sub(r"\bas of \d{4} \d{2} \d{2}\b", "", t).strip()
+    return t
+
+
+_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "his", "her",
+    "he", "she", "it", "its", "of", "in", "on", "at", "to", "for", "as", "and",
+    "or", "with", "that", "this", "has", "have", "had", "s", "uses", "use",
+    "using", "also", "some", "which", "who", "by", "from", "into", "own",
+}
+
+
+def _content_words(text: str) -> set:
+    return {w for w in _norm_fact(text).split()
+            if w not in _STOPWORDS and len(w) > 1}
+
+
+def _already_present(current: str, new_text: str, threshold: float = 0.88) -> bool:
+    """True if `new_text` duplicates a line already in `current`.
+
+    Catches verbatim repeats and re-orderings — user.md carried the iPhone fact
+    twice as "a chat message" and "a chat message", which share every content word but score only ~0.65
+    on a sequence ratio. Overlap on content words handles that; sequence ratio
+    is kept as a second signal for near-verbatim edits.
+
+    DIVISION OF LABOUR: this is the cheap, safe, mechanical guard. It will NOT
+    catch a fully-reworded restatement that shares few words (the two
+    vocabulary lines overlap only 0.63). That case is the extractor's job now
+    that it can see the current file contents and is told to skip what is
+    already recorded — see consolidation._extract_facts. Tightening the
+    threshold here to catch it would start eating genuinely new facts, which
+    is the one failure mode this must never have.
+    """
+    from difflib import SequenceMatcher
+    cand = _norm_fact(new_text)
+    if not cand:
+        return True                      # nothing to add
+    cand_words = _content_words(new_text)
+    for line in (current or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        existing = _norm_fact(line)
+        if not existing:
+            continue
+        if cand == existing:
+            return True
+        if len(cand) > 25 and (cand in existing or existing in cand):
+            return True
+        if SequenceMatcher(None, cand, existing).ratio() >= threshold:
+            return True
+        # overlap coefficient on content words: |A∩B| / min(|A|,|B|).
+        # Guarded by a 3-word floor so two short facts sharing only "owner"
+        # can never collide.
+        other = _content_words(line)
+        if len(cand_words) >= 3 and len(other) >= 3:
+            shared = cand_words & other
+            if len(shared) >= 3 and                     len(shared) / min(len(cand_words), len(other)) >= 0.8:
+                return True
+    return False
+
+
 class BootstrapStore:
     """Manages the ``~/.memory/bootstrap/`` files.
 
@@ -225,6 +295,14 @@ class BootstrapStore:
             return False
 
         if operation == "add":
+            # 2026-07-29: was a blind append. Every nightly consolidation
+            # stapled its facts to the bottom regardless of what was
+            # already there, which is why user.md ended up with the same
+            # fact twice in two phrasings and a contradiction above it.
+            if _already_present(current, new_text):
+                logger.info("bootstrap: skipped duplicate in %s: %.60s",
+                            name, new_text.strip())
+                return True          # no-op, not a failure
             updated = current
             if updated and not updated.endswith("\n"):
                 updated += "\n"

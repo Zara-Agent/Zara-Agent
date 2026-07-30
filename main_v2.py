@@ -180,7 +180,7 @@ async def _build_gateway(client: TelegramClient) -> Gateway:
     cfg = GatewayConfig(
         model=MODEL,
         temperature=0.7,
-        num_ctx=8192,
+        num_ctx=16384,
         max_tool_rounds=6,
         owner="Owner",
         # Per-chat persona: v1's full system prompt (mode overlay,
@@ -388,6 +388,50 @@ def _is_neg(s: str) -> bool:
         "no", "nope", "nah", "dont", "skip", "nahi", "mat", "cancel", "leave"})
 
 
+def _build_photo_prompt(desc: str, ocr: str, caption: str) -> str:
+    """Turn what we saw in a photo into the text the gateway gets.
+
+    `desc` is the VLM description, `ocr` the OCR.space text (either may be
+    empty), `caption` whatever Owner typed with the image. The two readers
+    answer different questions: the VLM describes the scene, OCR reads dense
+    screenshot text far more reliably, so both are offered when present.
+    """
+    parts = []
+    if desc:
+        parts.append(f"What the photo shows:\n{desc}")
+    if ocr:
+        parts.append(f"Text read out of it by OCR:\n{ocr}")
+    seen = "\n\n".join(parts)
+    if caption:
+        return (f"[Owner sent a photo. What it contains, for YOUR eyes only "
+                f"-- do not read it back to him:\n{seen}\n]\n\n{caption}")
+    # No caption = no question asked. The failure mode here is a bland
+    # restatement of the obvious ("nice choice!"), or worse, repeating a
+    # reaction already given to the same thing earlier in the chat.
+    return (f"[Owner sent a photo with no caption. What it contains, for YOUR "
+            f"eyes only -- do NOT read it back to him:\n{seen}\n]\n\n"
+            f"React the way a friend would who just glanced at it: one or two "
+            f"natural lines that engage with something SPECIFIC in it. Do NOT "
+            f"narrate or list what it shows -- he sent it, he already knows. "
+            f"Do NOT give a generic filler reaction. Read the conversation "
+            f"above first: if you have already reacted to this same thing "
+            f"earlier, do not say that again -- pick up a detail you have not "
+            f"mentioned yet, or ask about one. If a tool would genuinely help "
+            f"here (looking something up, saving it, tracking it), use it.")
+
+
+def _photo_ocr(path) -> str:
+    """OCR.space text for an image; '' on any failure. The v1 photo path fed
+    this to the model and it is worth keeping -- screenshots are mostly text."""
+    try:
+        from utils import ocr_image_file
+        out = (ocr_image_file(str(path)) or "").strip()
+        return "" if out.startswith("Error:") else out
+    except Exception as e:
+        logger.warning(f"photo OCR failed: {e}")
+        return ""
+
+
 async def _heartbeat_loop():
     """Touch a heartbeat file every few minutes so the stack watchdog +
     the startup crash-recovery check can tell a real outage (stale file)
@@ -592,7 +636,10 @@ async def run():
     )
 
     # ── shared state (same as main.py) ─────────────────────────────────────
-    app_state = {"telethon_client": client, "ubuntu_ip": None}
+    # `gateway` is what lets /agent/run drive a sub-agent in THIS process:
+    # Myra/Sia need the live tool registry, and a second Gateway built in a
+    # helper script competes with this one for the same cloud model.
+    app_state = {"telethon_client": client, "ubuntu_ip": None, "gateway": gw}
     sticker_cache = StickerCache()
     agent_mod._sticker_cache = sticker_cache
     asyncio.create_task(sticker_cache.load(client))
@@ -999,7 +1046,11 @@ async def run():
             f"  > {quoted}\n\n"
             f"Their new message is:\n\n"
             f"  > {text}\n\n"
-            f"Treat the earlier message as established context when interpreting the new one.",
+            f"The earlier message shows only WHAT THE USER IS REFERRING TO. "
+            f"It is conversation history, NOT verified fact: if it contains "
+            f"file listings, command output, numbers, or any other claim about "
+            f"the real world, you must re-derive it with a tool instead of "
+            f"repeating it.",
             replied_text,
         )
 
@@ -1223,9 +1274,12 @@ async def run():
             # claimed success, the user needs to know — even if the
             # model is confidently wrong.  We append a fenced, clearly
             # bracketed correction that the LLM cannot have written.
+            # 2026-07-28: was `.startswith("send_")`, so a failed download,
+            # write_file or run_terminal_command was never contradicted and
+            # Zara's "done!" stood unchallenged. Now covers every failed tool.
             failed_sends = [
                 tc for tc in result.tool_calls
-                if tc.get("status") == "error" and tc.get("name", "").startswith("send_")
+                if tc.get("status") == "error"
             ]
             if failed_sends:
                 names = ", ".join(tc["name"] for tc in failed_sends)
@@ -1386,6 +1440,103 @@ async def run():
             logger.exception(f"v2 video handler failed: {e}")
             try:
                 await event.respond(f"[v2 video | ERROR] {type(e).__name__}: {e}")
+            except Exception:
+                pass
+
+    def _is_photo_msg_v2(e) -> bool:
+        """A photo Zara should answer: any DM from an allowed sender, or a
+        group photo that mentions/replies to her.
+
+        Stickers are documents rather than `.photo`, but animated ones set
+        several media flags -- let the sticker handler keep those.
+
+        The group rule is deliberately the same one `_should_handle` uses for
+        text, so a photo and a message in the same group behave identically
+        and she does not start narrating every image someone posts.
+        """
+        if getattr(e, "sticker", None):
+            return False
+        if not getattr(e, "photo", None):
+            return False
+        if e.is_private:
+            return e.sender_id in ALLOWED_CHAT_IDS
+        if not GROUP_CHATS_ENABLED:
+            return False
+        if not getattr(e, "mentioned", False):
+            return False
+        if ALLOWED_GROUP_IDS and e.chat_id not in ALLOWED_GROUP_IDS:
+            return False
+        return True
+
+    @client.on(events.NewMessage(func=_is_photo_msg_v2))
+    async def gateway_photo_path(event):
+        """Incoming photo: download -> vision + OCR -> gateway.
+
+        Until 2026-07-30 photos went to the v1 agent, so an image message
+        could not reach the gateway's skills or its honesty rules at all --
+        it saw 57 v1 tools instead of the full registry. Video and voice
+        moved over earlier; this is the last one.
+        """
+        import tempfile, shutil as _sh
+        try:
+            from tools.video_tools import describe_image
+            caption = (event.message.message or "").strip()
+            d = tempfile.mkdtemp(prefix="pmsg_")
+            try:
+                async with event.client.action(event.chat_id, "typing"):
+                    path = await event.message.download_media(file=d)
+                    if not path:
+                        await event.respond("[photo] couldn't download that image.")
+                        return
+                    # Both readers are blocking `requests` calls, so run them
+                    # concurrently -- the slower one sets the latency, not the sum.
+                    desc, ocr = await asyncio.gather(
+                        asyncio.to_thread(
+                            describe_image, path,
+                            # Bounded on purpose. Asking for "detail" returned a
+                            # 1800-2600 char inventory and cost 93-422s; this
+                            # returns ~300 chars in 20-36s and still names the
+                            # specific things worth reacting to (it read the
+                            # anime title and episode off a screenshot). Zara
+                            # needs a hook, not a transcript of the pixels.
+                            "In at most 4 short sentences: what is this an "
+                            "image of, and what are the few most specific "
+                            "details in it (names, titles, numbers, on-screen "
+                            "text) that someone reacting to it would notice? "
+                            "No preamble, no bullet lists."),
+                        asyncio.to_thread(_photo_ocr, path),
+                    )
+            finally:
+                _sh.rmtree(d, ignore_errors=True)
+
+            if not desc and not ocr:
+                await event.respond("couldn't make out that image 😕")
+                logger.warning(f"v2 photo: chat {event.chat_id} both vision and OCR empty")
+                return
+
+            prompt = _build_photo_prompt(desc, ocr, caption)
+            # suppress_delegation: the description is part of the prompt and
+            # the delegation guard scans the whole thing -- words inside an
+            # image description were routing "look at this" to a sub-agent.
+            result = await gw.handle_user_message(
+                event.chat_id, prompt, message_id=event.id,
+                suppress_delegation=True)
+            reply = _strip_reply_prefix(result.assistant_text).strip()
+            if result.errors:
+                reply = (f"[v2 | errs={len(result.errors)} | "
+                         f"{result.duration_ms}ms]\n\n{reply}")
+            if not reply:
+                # respond("") raises; an empty turn should not look like a crash.
+                reply = "❤️"
+            await event.respond(reply)
+            logger.info(
+                f"v2 photo: chat {event.chat_id} vision={len(desc)}c ocr={len(ocr)}c "
+                f"caption={bool(caption)} rounds={result.rounds} "
+                f"tools={len(result.tool_calls)} errs={len(result.errors)}")
+        except Exception as e:
+            logger.exception(f"v2 photo handler failed: {e}")
+            try:
+                await event.respond(f"[v2 photo | ERROR] {type(e).__name__}: {e}")
             except Exception:
                 pass
 

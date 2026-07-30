@@ -142,7 +142,7 @@ def _rephrase_blocking(raw: str) -> str:
                 {"role": "user", "content": raw},
             ],
             "stream": False,
-            "options": {"temperature": 0.7, "num_ctx": 4096},
+            "options": {"temperature": 0.7, "num_ctx": 16384},
         }).encode("utf-8")
         req = Request(OLLAMA_URL, data=payload,
                       headers={"Content-Type": "application/json"})

@@ -14,6 +14,7 @@ Registered as long-tail gateway skills (youtube_download, youtube_transcript).
 
 from __future__ import annotations
 
+import os
 import asyncio
 import logging
 import re
@@ -24,7 +25,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-SAVE_DIR = Path("/data/data/com.termux/files/home/zara_downloads")
+SAVE_DIR = Path(os.environ.get("ZARA_DOWNLOAD_DIR",
+                    os.path.expanduser("~/zara_downloads")))  # 2026-07-28: was a hardcoded Termux path; /data is unwritable on the Pi
 
 # YouTube heavily throttles the default web client (100s+ just to fetch the
 # page). The android/tv clients usually dodge it and are much faster.

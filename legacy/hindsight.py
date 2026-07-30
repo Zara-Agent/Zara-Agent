@@ -93,7 +93,7 @@ class HindsightMemory:
                         "messages": [{"role": "user", "content": prompt}],
                         "stream": False,
                         "think": False,
-                        "options": {"temperature": 0.2, "num_ctx": 1024},
+                        "options": {"temperature": 0.2, "num_ctx": 16384},
                     },
                     timeout=20,
                 )
@@ -168,7 +168,7 @@ class HindsightMemory:
                     "model": self.REFLECT_MODEL,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
-                    "options": {"temperature": 0.7, "num_ctx": 2048},
+                    "options": {"temperature": 0.7, "num_ctx": 16384},
                 },
                 timeout=120,
             )
@@ -198,7 +198,7 @@ class HindsightMemory:
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
                     "think": False,
-                    "options": {"temperature": 0.5, "num_ctx": 1024},
+                    "options": {"temperature": 0.5, "num_ctx": 16384},
                 },
                 timeout=30,
             )

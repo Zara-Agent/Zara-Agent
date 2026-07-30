@@ -42,7 +42,7 @@ class BufferedTurn:
 class Session:
     """Per-chat working memory.  One per chat_id."""
 
-    def __init__(self, chat_id: int, *, max_turns: int = 40):
+    def __init__(self, chat_id: int, *, max_turns: int = 20):
         self.chat_id = chat_id
         self.max_turns = max_turns
         self._turns: deque[BufferedTurn] = deque(maxlen=max_turns)

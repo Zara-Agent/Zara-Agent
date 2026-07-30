@@ -76,7 +76,7 @@ def _summarize_with_ollama(content: str, url: str, query: str = "") -> str:
                     ],
                     "stream": False,
                     "think": False,
-                    "options": {"temperature": 0.3, "num_ctx": 2048},
+                    "options": {"temperature": 0.3, "num_ctx": 16384},
                 },
                 timeout=60,
             )

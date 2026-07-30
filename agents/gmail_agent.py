@@ -344,7 +344,7 @@ class GmailAgent(BaseSubAgent):
             },
         ]
 
-        summary = await self._llm_async(summary_prompt, temperature=0.4, ctx=8192)
+        summary = await self._llm_async(summary_prompt, temperature=0.4, ctx=16384)
 
         if not summary:
             # Fallback: manual formatting
@@ -462,7 +462,7 @@ def summarize_inbox(unread_only: bool = True, since_days: int = 3,
                     "📋 Other. Skip newsletters/promotions (just note how many). "
                     "1-2 lines per bullet, include the sender.")},
                 {"role": "user", "content": f"{len(emails)} emails:\n\n{listing}"}],
-                "stream": False, "options": {"temperature": 0.3, "num_ctx": 8192}},
+                "stream": False, "options": {"temperature": 0.3, "num_ctx": 16384}},
             timeout=90)
         resp.raise_for_status()
         out = resp.json().get("message", {}).get("content", "").strip()

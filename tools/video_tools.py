@@ -39,6 +39,55 @@ _N_FRAMES = VISION_FRAMES   # frames sampled per clip (configurable; the
                             # vs latency — bumped from 3)
 _FRAME_TIMEOUT = 90         # download cap (fail fast rather than hang)
 _VISION_TIMEOUT = 120       # the big VLM is cloud-latency slow (~30s/frame)
+_VISION_ATTEMPTS = 4        # per model; see _VISION_BACKOFF for why
+_VISION_BACKOFF = (2, 4, 8)  # seconds between 5xx retries.
+# Measured 2026-07-30, gemma4:31b-cloud, same screenshot each time:
+#   back-to-back  -> 200(31s), 200(42s), 200(35s)
+#   45s apart     -> 500(2.4s), 500(2.3s)
+#   3 in a row    -> 500(1.0s), 500(0.9s), 200(26.4s)
+# So the 500s are NOT a rate limit and NOT cadence-dependent -- spacing
+# calls out did not help and sometimes coincided with failure. It is plain
+# intermittency, roughly a coin flip per attempt, and a retry one second
+# later can succeed. What raises the odds is MORE attempts, not longer
+# waits: at ~50% each, 4 attempts is ~94%. Failures return in ~1-2s, so the
+# extra attempts are nearly free; a total washout costs ~14s of sleeping.
+# gemma4 is the only vision model available -- qwen3-vl:235b returns HTTP
+# 410 (retired 2026-06-16), so the model chain cannot provide a real
+# fallback and the retries are the entire safety net.
+
+
+_VISION_MAX_DIM = 1568      # long edge sent to the VLM; see _downscale_for_vision
+
+
+def _downscale_for_vision(raw: bytes) -> bytes:
+    """Shrink an image to _VISION_MAX_DIM on its long edge, JPEG q85.
+
+    A modern phone screenshot is ~900KB of base64. Measured on one:
+    664KB -> 189KB, and 33.6s vs 14.3s end to end, with no loss of readable
+    detail -- the model still read the episode number off the resized copy.
+    (Call latency here is noisy, so treat the timing as indicative and the
+    size reduction as the reliable part.) Returns the input unchanged if
+    Pillow is missing or the image is already small enough, so this can
+    never be the thing that breaks vision.
+    """
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw))
+        if max(im.size) <= _VISION_MAX_DIM:
+            return raw
+        im = im.convert("RGB")
+        w, h = im.size
+        s = _VISION_MAX_DIM / max(w, h)
+        im = im.resize((max(1, int(w * s)), max(1, int(h * s))))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=85)
+        out = buf.getvalue()
+        logger.debug("vision: downscaled %dKB -> %dKB", len(raw) // 1024, len(out) // 1024)
+        return out
+    except Exception as e:
+        logger.warning("vision: downscale skipped (%s)", e)
+        return raw
 
 
 def _have(bin_: str) -> bool:
@@ -154,41 +203,68 @@ def describe_image(path: Path, prompt: str) -> str:
     VISION_MODEL (a strong VLM) and falls back to MODEL (gemma) if it errors
     or returns empty — quality first, but never a hard fail. '' on failure."""
     try:
-        b64 = base64.b64encode(Path(path).read_bytes()).decode()
+        b64 = base64.b64encode(
+            _downscale_for_vision(Path(path).read_bytes())).decode()
     except Exception as e:
         logger.warning("vision: couldn't read image: %s", e)
         return ""
     # try the vision model, then gemma; dedup if they're the same tag
     chain = [m for i, m in enumerate((VISION_MODEL, MODEL))
              if m and m not in (VISION_MODEL, MODEL)[:i]]
+    # 2026-07-28: retry each model on 5xx. gemma4:31b-cloud's vision endpoint
+    # is intermittently flaky (measured 4/6 HTTP 500 at one point); without a
+    # retry a single blip silently drops the frame from the summary. When
+    # VISION_MODEL == MODEL the chain collapses to one entry, so the retry is
+    # the ONLY thing standing between a hiccup and a lost frame.
+    import time as _time
     for model in chain:
-        try:
-            r = requests.post(
-                OLLAMA_URL,
-                json={"model": model, "stream": False,
-                      "messages": [{"role": "user",
-                                    "content": prompt, "images": [b64]}]},
-                timeout=_VISION_TIMEOUT,
-            )
-            if r.status_code == 200:
-                out = r.json().get("message", {}).get("content", "").strip()
-                if out:
-                    return out
-            else:
+        for attempt in range(_VISION_ATTEMPTS):
+            try:
+                r = requests.post(
+                    OLLAMA_URL,
+                    json={"model": model, "stream": False,
+                          "messages": [{"role": "user",
+                                        "content": prompt, "images": [b64]}]},
+                    timeout=_VISION_TIMEOUT,
+                )
+                if r.status_code == 200:
+                    out = r.json().get("message", {}).get("content", "").strip()
+                    if out:
+                        return out
+                    break  # 200 but empty -> try the next model, not a retry
+                if 500 <= r.status_code < 600 and attempt < _VISION_ATTEMPTS - 1:
+                    _back = _VISION_BACKOFF[min(attempt, len(_VISION_BACKOFF) - 1)]
+                    logger.warning("vision: %s -> HTTP %s, retry %d/%d in %ss",
+                                   model, r.status_code, attempt + 1,
+                                   _VISION_ATTEMPTS - 1, _back)
+                    _time.sleep(_back)
+                    continue
                 logger.warning("vision: %s -> HTTP %s", model, r.status_code)
-        except Exception as e:
-            logger.warning("vision: %s failed: %s", model, e)
+                break
+            except Exception as e:
+                if attempt < _VISION_ATTEMPTS - 1:
+                    _time.sleep(_VISION_BACKOFF[min(attempt, len(_VISION_BACKOFF) - 1)])
+                    continue
+                logger.warning("vision: %s failed: %s", model, e)
     return ""
 
 
 def _describe_frame(path: Path) -> str:
-    """Ask the multimodal model what's in one frame — richer than a single
-    sentence so the synthesis has detail to work with."""
+    """Ask the multimodal model what's in one frame.
+
+    Hard-bounded at 3 sentences. Measured on the photo path, an open-ended
+    "describe in detail" returned 1800-2600 chars and cost 93-422s, while a
+    bounded ask returned ~300 chars in 20-36s and still named the specific
+    things that mattered. This runs VISION_FRAMES (5) times per clip, so the
+    difference is the whole latency of watching a video. The output feeds a
+    synthesis step that wants salient facts, not prose.
+    """
     return describe_image(
         path,
-        "Describe this video frame concisely but specifically: the people "
-        "and what they're doing, the setting, any on-screen text or captions, "
-        "and notable objects or branding.")
+        "In at most 3 short sentences, state only what is specifically in "
+        "this video frame: who is present and what they are doing, the "
+        "setting, and any on-screen text, captions or branding. No preamble, "
+        "no interpretation, no bullet lists.")
 
 
 def _analyze(url: str) -> str:
@@ -215,8 +291,18 @@ def _analyze(url: str) -> str:
                 descs.append(f"Frame {i + 1}: {d}")
         if not descs:
             return "[error] couldn't read the video's frames"
+        # 2026-07-28: also transcribe the audio. _transcribe_audio()
+        # existed but was never called, so reels came back picture-only.
+        _speech = ""
+        try:
+            _speech = _transcribe_audio(path)
+        except Exception as _e:
+            logger.warning("video: audio step failed: %s", _e)
+        _audio_part = ("\n\nWhat is said in the video (transcribed audio):\n"
+                       + _speech) if _speech else ""
         return ("This video has no captions. Here is what's on screen, from "
-                f"{len(descs)} frames sampled across it:\n" + "\n".join(descs))
+                f"{len(descs)} frames sampled across it:\n" + "\n".join(descs)
+                + _audio_part)
     finally:
         shutil.rmtree(path.parent, ignore_errors=True)
 

@@ -666,7 +666,7 @@ class AndroidAgent:
         import os
         logger.info(f"Downloading Instagram Reel from URL: {url}")
         
-        save_dir = "/data/data/com.termux/files/home/zara_downloads"
+        save_dir = os.path.expanduser("~/zara_downloads")
         os.makedirs(save_dir, exist_ok=True)
         
         output_tmpl = os.path.join(save_dir, "%(title)s.%(ext)s")
@@ -705,7 +705,7 @@ class AndroidAgent:
         import glob
         logger.info(f"Downloading YouTube media from URL: {url} format: {fmt}")
         
-        save_dir = "/data/data/com.termux/files/home/zara_downloads"
+        save_dir = os.path.expanduser("~/zara_downloads")
         os.makedirs(save_dir, exist_ok=True)
         
         # Determine format options and file template
@@ -751,7 +751,7 @@ class AndroidAgent:
         import re
         logger.info(f"Retrieving YouTube transcript for: {url}")
         
-        save_dir = "/data/data/com.termux/files/home/zara_downloads"
+        save_dir = os.path.expanduser("~/zara_downloads")
         os.makedirs(save_dir, exist_ok=True)
         
         # Clean up any existing temp subtitle files first
@@ -1016,7 +1016,7 @@ class AndroidAgent:
         import time
         logger.info(f"Generating image for prompt: {prompt}")
         
-        save_dir = "/data/data/com.termux/files/home/zara_downloads"
+        save_dir = os.path.expanduser("~/zara_downloads")
         os.makedirs(save_dir, exist_ok=True)
         
         encoded_prompt = urllib.parse.quote(prompt)
@@ -1203,8 +1203,9 @@ class AndroidAgent:
             if not url:
                 return "❌ No URL"
             try:
-                ca_bundle = "/data/data/com.termux/files/usr/etc/tls/cert.pem"
-                verify    = ca_bundle if os.path.exists(ca_bundle) else True
+                # certifi's bundle via requests' default. The old Termux
+                # CA path never exists on the Pi, so this was always True.
+                verify    = True
                 headers   = {"User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36"}
                 response  = requests.get(url, headers=headers, timeout=10, verify=verify)
                 if response.status_code == 403:
@@ -1521,7 +1522,7 @@ class AndroidAgent:
                     import base64
                     import tempfile
                     scr_b64 = data.get("screenshot")
-                    temp_dir = "/data/data/com.termux/files/home/zara_downloads"
+                    temp_dir = os.path.expanduser("~/zara_downloads")
                     os.makedirs(temp_dir, exist_ok=True)
                     temp_file = os.path.join(temp_dir, f"browser_frame_{int(time.time())}.jpg")
                     with open(temp_file, "wb") as f:
@@ -1910,23 +1911,47 @@ register(_agent_instance)
             "model": MODEL,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": 0.7, "num_ctx": 32768},
+            "options": {"temperature": 0.7, "num_ctx": 16384},
         }
         if tools:
             payload["tools"] = self.tools
-        try:
-            resp = await asyncio.to_thread(self.session.post, OLLAMA_URL, json=payload, timeout=120)
-            resp.raise_for_status()
-            return resp.json()
-        except Exception as e:
-            # Self-healing: if vision fails (e.g. 400/403 subscription required error), fallback to text-only
-            has_images = any("images" in m for m in messages)
+        has_images = any("images" in m for m in messages)
+        # 2026-07-28: gemma4:31b-cloud's VISION endpoint is flaky -- measured
+        # 4/6 HTTP 500 on images while text was 0/6. It is not incapable, just
+        # unreliable, so retry before giving up. Without this a single 500
+        # surfaced to Owner as "Quota Exceeded".
+        _attempts = 4 if has_images else 1
+        _last_exc = None
+        for _try in range(_attempts):
+            try:
+                resp = await asyncio.to_thread(self.session.post, OLLAMA_URL, json=payload, timeout=120)
+                resp.raise_for_status()
+                return resp.json()
+            except Exception as e:
+                _last_exc = e
+                _status = None
+                if isinstance(e, requests.exceptions.HTTPError) and e.response is not None:
+                    _status = e.response.status_code
+                _retryable = (_status is not None and 500 <= _status < 600) or \
+                             any(s in str(e) for s in ("500", "502", "503", "504"))
+                if has_images and _retryable and _try < _attempts - 1:
+                    logger.warning(
+                        "vision request failed (%s) — retry %d/%d",
+                        _status or "5xx", _try + 1, _attempts - 1)
+                    await asyncio.sleep(1.5 * (_try + 1))
+                    continue
+                break
+        e = _last_exc
+        if True:
+            # Self-healing: if vision keeps failing, fall back to text-only so
+            # she still answers instead of erroring out.
             if has_images:
                 is_client_error = False
                 if isinstance(e, requests.exceptions.HTTPError) and e.response is not None:
-                    if e.response.status_code in (400, 403, 415):
+                    if e.response.status_code in (400, 403, 415) or 500 <= e.response.status_code < 600:
                         is_client_error = True
-                elif any(err in str(e) for err in ("400", "403", "415", "Bad Request", "Forbidden")):
+                elif any(err in str(e) for err in ("400", "403", "415", "500", "502", "503", "504",
+                                                    "Bad Request", "Forbidden", "Server Error")):
                     is_client_error = True
                 
                 if is_client_error:
@@ -1951,7 +1976,12 @@ register(_agent_instance)
         err_lower = err_str.lower()
         if "connection refused" in err_lower or "failed to establish a new connection" in err_lower:
             return False
-        triggers = ["500", "502", "503", "504", "server error", "bad gateway", "quota", "unauthorized", "token expired"]
+        # 2026-07-28: 5xx removed. Upstream Internal Server Errors are NOT a
+        # quota or auth problem -- reporting them as "Quota Exceeded" sent
+        # Owner chasing a billing issue that did not exist. Only real
+        # auth/quota signals belong here.
+        triggers = ["401", "403", "quota", "unauthorized", "token expired",
+                    "subscription", "payment required", "429"]
         return any(t in err_lower for t in triggers)
 
     async def handle_ollama_quota_error(self, event, status_msg=None) -> str:
@@ -1967,10 +1997,10 @@ register(_agent_instance)
                     pass
             
             # Execute signout using absolute path
-            subprocess.run("/data/data/com.termux/files/usr/bin/ollama signout", shell=True, capture_output=True, text=True)
+            subprocess.run("/usr/local/bin/ollama signout", shell=True, capture_output=True, text=True)
             
             # Execute signin using absolute path
-            res = subprocess.run("/data/data/com.termux/files/usr/bin/ollama signin", shell=True, capture_output=True, text=True)
+            res = subprocess.run("/usr/local/bin/ollama signin", shell=True, capture_output=True, text=True)
             output = res.stdout + "\n" + res.stderr
             
             # Extract connect URL
@@ -1986,7 +2016,7 @@ register(_agent_instance)
             else:
                 msg = (
                     "⚠️ **Ollama Model Quota Exceeded!**\n\n"
-                    "Failed to generate a sign-in URL automatically. Please run `/data/data/com.termux/files/usr/bin/ollama signin` manually."
+                    "Failed to generate a sign-in URL automatically. Please run `/usr/local/bin/ollama signin` manually."
                 )
             
             if status_msg:
@@ -2021,7 +2051,7 @@ register(_agent_instance)
             return
         # Scan for absolute and relative paths
         patterns = [
-            r"(?:/data/data/com.termux/files/home|/sdcard|/storage/emulated/0|~)/[a-zA-Z0-9_\-\./]+",
+            r"(?:/home/[a-zA-Z0-9_\-]+|/opt/zara-data|/sdcard|/storage/emulated/0|~)/[a-zA-Z0-9_\-\./]+",
             r"\b[a-zA-Z0-9_\-\./]+\.(?:mp3|wav|mp4|pdf|jpg|jpeg|png|txt|zip|json|bin|tar|gz|aar)\b"
         ]
         found_paths = []
@@ -2038,7 +2068,6 @@ register(_agent_instance)
                 os.path.abspath(os.path.expanduser(p)),
                 os.path.abspath(os.path.join(os.path.expanduser("~"), p)),
                 os.path.abspath(os.path.join(os.path.expanduser("~"), "zara_uploads", p)),
-                os.path.abspath(os.path.join("/data/data/com.termux/files/home/zara_uploads", os.path.basename(p))),
             ]
             for candidate in candidates:
                 if os.path.exists(candidate) and os.path.isfile(candidate):
