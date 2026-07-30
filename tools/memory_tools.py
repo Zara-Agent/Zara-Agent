@@ -21,6 +21,7 @@ import asyncio
 import logging
 import os
 import subprocess
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -62,3 +63,66 @@ async def memory_backup_fn(args, *, ctx=None):
     if "nothing to commit" in last.lower() or "no changes" in last.lower():
         return f"✅ memory already backed up — nothing new since the last sync\n{last}"
     return f"✅ memory backed up\n{last}"
+
+
+# ---------------------------------------------------------------------------
+# redaction: topics that never become permanent facts
+# ---------------------------------------------------------------------------
+def _redact_file():
+    from memory_layer.paths import memory_dir
+    return Path(memory_dir()) / "redact.txt"
+
+
+async def memory_never_remember_fn(args, *, ctx=None):
+    """action: add (default) | remove | list.
+
+    Editing .memory/redact.txt by hand works too; this exists so he can say
+    "ye yaad mat rakhna" mid-conversation instead of opening a file.
+    """
+    action = (args.get("action") or "add").strip().lower()
+    topic = (args.get("topic") or "").strip()
+    p = _redact_file()
+
+    try:
+        raw = p.read_text(encoding="utf-8") if p.exists() else ""
+    except Exception as e:  # noqa: BLE001
+        return f"❌ redact list padh nahi payi: {e}"
+    lines = raw.splitlines()
+    active = [l.strip() for l in lines
+              if l.strip() and not l.strip().startswith("#")]
+
+    if action == "list":
+        if not active:
+            return ("abhi kuch bhi block nahi hai — sab kuch permanent memory "
+                    "mein ja sakta hai")
+        return "🚫 in topics ko main permanent memory mein nahi likhti:\n" + \
+               "\n".join(f"• {t}" for t in active)
+
+    if not topic:
+        return "❌ kaunsa topic? naam bata"
+
+    if action in ("remove", "delete", "unblock"):
+        if topic.lower() not in [t.lower() for t in active]:
+            return f"❌ {topic!r} list mein hai hi nahi"
+        keep = [l for l in lines
+                if l.strip().lower() != topic.lower()]
+        try:
+            p.write_text("\n".join(keep) + "\n", encoding="utf-8")
+        except Exception as e:  # noqa: BLE001
+            return f"❌ save nahi hua: {e}"
+        return f"✅ {topic} ab phir se yaad rakh sakti hoon"
+
+    if topic.lower() in [t.lower() for t in active]:
+        return f"already blocked hai — {topic} kabhi permanent memory mein nahi jata"
+    try:
+        if raw and not raw.endswith("\n"):
+            raw += "\n"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(raw + topic + "\n", encoding="utf-8")
+    except Exception as e:  # noqa: BLE001
+        return f"❌ save nahi hua: {e}"
+    # Say plainly what it does and does not do — he should not think this
+    # erases anything.
+    return (f"✅ {topic} ab kabhi permanent memory mein nahi jayega.\n"
+            f"(purani chat logs mein jo hai wo waise ka waise hai — ye sirf "
+            f"rokta hai ki wo 'fact' ban ke bootstrap mein likha jaye)")

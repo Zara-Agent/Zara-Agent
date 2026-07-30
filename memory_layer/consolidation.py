@@ -113,6 +113,19 @@ def _consolidate_unsafe(
             "updates_blocked": 0,
         }
 
+    # Topics he has told us never to turn into permanent facts. Applied at the
+    # line level so the extractor never sees them — you cannot un-extract a
+    # fact, and widening the reading window (2026-07-30) made everything he
+    # ever mentioned in passing fair game.
+    try:
+        from memory_layer.redact import (
+            load_patterns, filter_lines, is_redacted)
+        _redact = load_patterns(store.base_dir)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("consolidation: redact unavailable: %s", e)
+        _redact, filter_lines, is_redacted = [], None, None
+    _dropped = 0
+
     # 2. build a condensed transcript (only user + assistant lines, truncated)
     transcript_parts = []
     for day in days:
@@ -120,6 +133,9 @@ def _consolidate_unsafe(
         lines = text.splitlines()
         # keep only the blockquoted content lines (skip headings)
         content_lines = [ln for ln in lines if ln.startswith(">")]
+        if _redact and filter_lines is not None:
+            content_lines, _d = filter_lines(content_lines, _redact)
+            _dropped += _d
         if len(content_lines) > max_lines_per_day:
             # Keep the TAIL, not the head. The head of a day log is morning
             # small talk; the substance — what he decided, built, or told her —
@@ -142,6 +158,19 @@ def _consolidate_unsafe(
     # 3. ask the small model to extract facts
     facts = _extract_facts(transcript, bootstrap, ollama_url=ollama_url,
                            model=model, timeout=timeout_seconds)
+
+    # Backstop: a fact the model paraphrased out of nearby context can still
+    # name a redacted topic even though the source line was withheld. Weaker
+    # than the line filter (a paraphrase may share no keyword), which is why
+    # the line filter is the primary defence and this only catches leakage.
+    if _redact and is_redacted is not None:
+        before = len(facts)
+        facts = [f for f in facts
+                 if not is_redacted(f"{f.get('text', '')} {f.get('old_text', '')}",
+                                    _redact)]
+        if len(facts) != before:
+            logger.info("redact: blocked %d extracted fact(s)",
+                        before - len(facts))
 
     # 4. apply facts to bootstrap files
     applied = 0
@@ -171,6 +200,9 @@ def _consolidate_unsafe(
         "facts_extracted": len(facts),
         "updates_applied": applied,
         "updates_blocked": blocked,
+        # Visible on purpose: a silently-active filter is how you end up
+        # wondering why she never remembers something.
+        "lines_redacted": _dropped,
     }
 
 

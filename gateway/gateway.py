@@ -1710,7 +1710,9 @@ def _builtin_skills() -> list[Skill]:
         interview_prep_fn as interview_brief_fn,
     )
     from tools.anime_alerts import anime_alert_fn
-    from tools.memory_tools import memory_backup_fn
+    from tools.memory_tools import (
+        memory_backup_fn, memory_never_remember_fn,
+    )
     from tools.team_tools import team_post_fn, team_board_fn
     from tools.git_tools import (
         github_create_repo_fn, github_publish_dir_fn, github_commit_push_fn,
@@ -1878,6 +1880,9 @@ def _builtin_skills() -> list[Skill]:
         Skill("anime_alert", "Track an anime and ping Owner when a new episode drops. action: add (default), remove, list. Use for 'iske episodes ka batana', 'notify me when <show> ep comes', 'alert lagao'. Checks every 20 min on its own — he does not need to ask again.",
               {"properties": {"action": {"type": "string", "enum": ["add", "remove", "list"], "default": "add"}, "title": {"type": "string", "description": "anime title"}}, "required": []},
               anime_alert_fn, category="anime", always_on=False, tags=["anime", "alert", "notify", "episode", "track", "airing", "reminder"]),
+        Skill("memory_never_remember", "Mark a topic so it NEVER gets written into your permanent memory (bootstrap facts). action: add (default), remove, list. Use when Owner says 'ye yaad mat rakhna', 'don't remember this', 'is topic ko save mat karna'. It does not delete old chat logs — it stops the topic from becoming a durable fact about him.",
+              {"properties": {"action": {"type": "string", "enum": ["add", "remove", "list"], "default": "add"}, "topic": {"type": "string", "description": "word/phrase, or /regex/"}}, "required": []},
+              memory_never_remember_fn, category="meta", always_on=True, tags=["memory", "forget", "privacy", "dont remember", "redact", "yaad mat rakhna"]),
         Skill("memory_backup", "Back up your own memory to the private GitHub repo right now — transcripts, the search index, and the curated bootstrap facts. Use when Owner says 'back up your memory', 'push your memory', or before anything risky on the Pi. It also runs nightly on its own at 03:32, so say if there was nothing new to save.",
               {"properties": {}, "required": []},
               memory_backup_fn, category="meta", always_on=True, tags=["memory", "backup", "push", "sync", "github", "save"]),
