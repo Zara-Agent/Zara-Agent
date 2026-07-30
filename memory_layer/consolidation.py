@@ -22,6 +22,19 @@ from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 
 from .bootstrap import BootstrapStore, BOOTSTRAP_FILES
+
+# The ONLY files the nightly dream cycle may write, and — not coincidentally —
+# the exact set it is shown the current contents of. These must stay the same
+# tuple: showing the extractor a file is what lets it skip what is already
+# recorded and emit `replace` instead of a contradicting `add`. A target it
+# cannot see can only be blind-appended to.
+#
+# BOOTSTRAP_FILES is wider (it also has tools.md, chats.md, identity.md,
+# cronjobs.md) and is right for the store; it was wrong here. tools.md is
+# operational documentation and the largest single chunk of her prompt,
+# cronjobs.md is now generated, and identity.md is not the dream cycle's to
+# rewrite.
+_CONSOLIDATION_TARGETS = ("user.md", "explicit.md", "projects.md", "history.md")
 from .store import Store
 
 
@@ -177,7 +190,14 @@ def _consolidate_unsafe(
     blocked = 0
     for fact in facts:
         target = fact.get("file", "explicit.md")
-        if target not in BOOTSTRAP_FILES:
+        # _CONSOLIDATION_TARGETS, not BOOTSTRAP_FILES. The wider set let the
+        # nightly job write tools.md and chats.md — files the extractor is
+        # never shown, so those writes were blind appends with no dedup and no
+        # supersede: exactly the bug fixed for the other four on 2026-07-29,
+        # still live here because nothing had exercised those targets.
+        # tools.md is operational documentation and the biggest single chunk
+        # of her prompt; the dream cycle has no business editing it.
+        if target not in _CONSOLIDATION_TARGETS:
             target = "explicit.md"
         text = fact.get("text", "").strip()
         if not text:
@@ -232,7 +252,7 @@ def _extract_facts(
     # current contents is what makes `replace` and "skip, already known"
     # possible at all.
     existing_blocks = []
-    for _name in ("user.md", "explicit.md", "projects.md", "history.md"):
+    for _name in _CONSOLIDATION_TARGETS:
         try:
             _body = (bootstrap.read_file(_name) or "").strip()
         except Exception:
@@ -245,7 +265,7 @@ def _extract_facts(
         "Below are recent conversation transcripts between Owner and Zara. "
         "Extract durable facts, observations, and project updates. "
         "Return ONLY a JSON array. Each item must have:\n"
-        "  file: one of [explicit.md, user.md, projects.md, tools.md, history.md, chats.md]\n"
+        f"  file: one of [{', '.join(_CONSOLIDATION_TARGETS)}]\n"
         "  operation: 'add' or 'replace'\n"
         "  text: the text to add or replace with\n"
         "  old_text: (only for replace) the substring to find\n\n"
