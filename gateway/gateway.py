@@ -2428,7 +2428,9 @@ class Gateway:
                 from .middleware.repair import RepairMiddleware
                 from .middleware.trim import TrimMiddleware
                 from .middleware.offload import OffloadMiddleware
+                from .middleware.norepeat import NoRepeatMiddleware
                 _mw = [RepairMiddleware(),
+                       NoRepeatMiddleware(),
                        TrimMiddleware(),
                        OffloadMiddleware()]
                 logger.info("gateway: middleware enabled (%s)",
