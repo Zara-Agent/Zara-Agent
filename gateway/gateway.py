@@ -26,6 +26,7 @@ import asyncio
 import importlib
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -446,10 +447,30 @@ def _builtin_skills() -> list[Skill]:
             text = p.read_text(encoding="utf-8", errors="replace")
         except Exception as e:
             return f"[error] {e}"
-        limit = args.get("limit", 5000)
-        if len(text) > limit:
-            return text[:limit] + f"\n\n... [truncated {len(text) - limit} chars, total {len(text):,}]"
-        return text
+        # `offset` exists so a large file can actually be PAGED, not just
+        # head-read. Without it the offload stub's "read the rest with
+        # offset" instruction would be a lie: every follow-up call would
+        # return the same first chunk and the model would loop. Byte offset
+        # into the decoded text, clamped so an over-large offset returns a
+        # clear message rather than silent emptiness.
+        limit = int(args.get("limit", 5000) or 5000)
+        offset = int(args.get("offset", 0) or 0)
+        if offset < 0:
+            offset = 0
+        total = len(text)
+        if offset >= total and total:
+            return (f"[error] offset {offset:,} is past end of file "
+                    f"({total:,} chars)")
+        chunk = text[offset:offset + limit]
+        if offset + limit < total:
+            remaining = total - (offset + limit)
+            return chunk + (
+                f"\n\n... [truncated {remaining:,} chars, total {total:,}. "
+                f"Read the next part with offset={offset + limit}, "
+                f"limit={limit}]")
+        if offset:
+            return chunk + f"\n\n... [end of file, total {total:,} chars]"
+        return chunk
 
     def read_pdf_fn(args, *, ctx):
         """Extract the text of a PDF (resumes, papers, docs) as plain
@@ -1908,8 +1929,8 @@ def _builtin_skills() -> list[Skill]:
         Skill("reload_skill", "Hot-reload a skill from its source file. Use after editing the source with edit_file.",
               {"properties": {"name": {"type": "string"}}, "required": ["name"]},
               reload_skill_fn, category="meta", tags=["skills", "self-modify"]),
-        Skill("read_file", "Read a file's content. Path is relative to cwd or absolute. Limit truncates long files.",
-              {"properties": {"path": {"type": "string"}, "limit": {"type": "integer", "default": 5000}}, "required": ["path"]},
+        Skill("read_file", "Read a file's content. Path is relative to cwd or absolute. `limit` caps how much is returned; `offset` skips that many characters, so a large file can be read in successive chunks.",
+              {"properties": {"path": {"type": "string"}, "limit": {"type": "integer", "default": 5000}, "offset": {"type": "integer", "default": 0}}, "required": ["path"]},
               read_file_fn, category="code", always_on=True, tags=["introspect", "read"]),
         Skill("read_pdf", "Extract the text of a PDF file (resume, paper, document) as plain text. Use this for .pdf paths instead of read_file.",
               {"properties": {"path": {"type": "string"}, "limit": {"type": "integer", "default": 50000}}, "required": ["path"]},
@@ -2390,6 +2411,33 @@ class Gateway:
         # finished sub-agent output, so a dependent agent spawned with
         # run_agent(after=[...]) can read what its inputs produced.
         self._agent_results: dict[tuple[str, int], str] = {}
+        # Cross-cutting turn concerns, in onion order. before_* hooks run
+        # top-to-bottom, after_* bottom-to-top.
+        #   repair  -- annotate interrupted tool calls in rehydrated history
+        #              so the model doesn't invent results for them
+        #   trim    -- keep the prompt inside num_ctx OURSELVES; otherwise
+        #              Ollama silently drops from the front, taking the
+        #              system prompt and her earliest memory with it
+        #   offload -- oversized tool results go to disk with a head/tail
+        #              stub, so one fat result can't evict the conversation
+        # Set ZARA_MIDDLEWARE=0 to run the loop bare (the pre-2026-07-30
+        # behaviour) if one of these is ever suspected in a live problem.
+        _mw = []
+        if os.environ.get("ZARA_MIDDLEWARE", "1") == "1":
+            try:
+                from .middleware.repair import RepairMiddleware
+                from .middleware.trim import TrimMiddleware
+                from .middleware.offload import OffloadMiddleware
+                _mw = [RepairMiddleware(),
+                       TrimMiddleware(),
+                       OffloadMiddleware()]
+                logger.info("gateway: middleware enabled (%s)",
+                            ", ".join(m.name for m in _mw))
+            except Exception:
+                logger.exception(
+                    "gateway: middleware failed to load — running bare")
+                _mw = []
+
         self.loop = AgentLoop(
             self.registry, llm,
             model=config.model,
@@ -2399,6 +2447,7 @@ class Gateway:
             owner=config.owner,
             persona=config.persona,
             bootstrap_store=bootstrap_store,
+            middleware=_mw,
         )
         # Register built-in skills
         for s in _builtin_skills():

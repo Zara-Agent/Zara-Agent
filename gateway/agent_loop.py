@@ -44,6 +44,7 @@ from protocol import (
     validate_call, ValidationResult,
     error_reprompt_message,
 )
+from .middleware import MiddlewareChain, TurnContext
 from .registry import SkillRegistry
 from .session import Session
 from .skill import CallContext
@@ -113,6 +114,7 @@ class AgentLoop:
         persona: str | Callable[[int], str] = "",
         bootstrap_store: Any = None,
         identity: str | None = None,
+        middleware: Optional[list] = None,
     ):
         self.registry = registry
         self.llm = llm
@@ -123,6 +125,10 @@ class AgentLoop:
         self.owner = owner
         self.persona = persona
         self.bootstrap_store = bootstrap_store
+        # Cross-cutting concerns live here rather than inline in
+        # run_turn. Empty by default: an AgentLoop with no middleware
+        # behaves exactly as it did before this layer existed.
+        self.middleware = MiddlewareChain(middleware or [])
         # Opening identity line of the system prompt. None → Zara (the
         # orchestrator). Sub-agents set their own ("You are Rhea …") so
         # they aren't told they're Zara and then contradicted by persona.
@@ -232,8 +238,17 @@ class AgentLoop:
         errors: list[str] = []
         final_text = ""
 
+        # `messages`, `errors` and `all_tool_calls` are passed by reference,
+        # so middleware mutations are seen by the loop directly.
+        mw_ctx = TurnContext(
+            session=session, messages=messages, model=self.model,
+            num_ctx=self.num_ctx, errors=errors, tool_calls=all_tool_calls)
+        await self.middleware.before_turn(mw_ctx)
+
         while rounds < self.max_tool_rounds:
             rounds += 1
+            mw_ctx.rounds = rounds
+            await self.middleware.before_model(mw_ctx)
             # Call the LLM
             req = LLMRequest(
                 model=self.model,
@@ -403,6 +418,10 @@ class AgentLoop:
                     # successful tool response and lie to the user
                     # about what happened.
                     ok = not _looks_like_error(result)
+                # Middleware may rewrite a result before the model sees it
+                # (offload replaces an oversized one with a disk stub).
+                content, ok = await self.middleware.after_tool(
+                    mw_ctx, call, content, ok)
                 # Update the tool_call record for this call with the
                 # actual outcome so the gateway layer (and tests) can
                 # see which tools in the turn failed.
@@ -513,6 +532,7 @@ class AgentLoop:
             stripped = ("on it — the result will land here in a moment ⏳"
                         if delegated else "done 👍")
         final_text = stripped
+        final_text = await self.middleware.after_turn(mw_ctx, final_text)
 
         return TurnResult(
             assistant_text=final_text,
