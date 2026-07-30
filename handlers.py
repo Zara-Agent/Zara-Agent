@@ -1576,6 +1576,15 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         text      = event.text.strip()
 
         if sender_id in ALLOWED_CHAT_IDS:
+            # The v2 gateway answers group text too (main_v2._should_handle,
+            # mention/reply gated). This handler was the one place that never
+            # got the standdown every other path has, so a single group
+            # message was answered twice -- once here, once by v2. Only the
+            # Bruno branch below stays on v1; it drives a v1-only state
+            # machine (_waiting_for_bruno) that the gateway knows nothing of.
+            import os as _os
+            if _os.environ.get("ZARA_GATEWAY_PRIMARY", "1") == "1":
+                return
             should_reply, reply_ctx = await _should_reply_in_chat(event, client)
             if should_reply:
                 import core.config as config
