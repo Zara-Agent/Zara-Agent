@@ -39,7 +39,10 @@ def consolidate(
     ollama_url: str,
     model: str | None = None,
     days_back: int = 3,
-    max_lines_per_day: int = 200,
+    # 2026-07-30: was 200, which covered roughly the first fifth of a busy day
+    # (the daily logs run 40KB+). Consolidation was extracting 0-1 facts a night
+    # because most of the day never reached the model.
+    max_lines_per_day: int = 800,
     timeout_seconds: float = 60.0,
 ) -> dict:
     """Run one consolidation pass.
@@ -118,7 +121,11 @@ def _consolidate_unsafe(
         # keep only the blockquoted content lines (skip headings)
         content_lines = [ln for ln in lines if ln.startswith(">")]
         if len(content_lines) > max_lines_per_day:
-            content_lines = content_lines[:max_lines_per_day]
+            # Keep the TAIL, not the head. The head of a day log is morning
+            # small talk; the substance — what he decided, built, or told her —
+            # lands later. Truncating from the front threw away the half worth
+            # remembering.
+            content_lines = content_lines[-max_lines_per_day:]
         if content_lines:
             transcript_parts.append(f"--- {day} ---\n" + "\n".join(content_lines))
     transcript = "\n\n".join(transcript_parts)
@@ -210,8 +217,13 @@ def _extract_facts(
         "  operation: 'add' or 'replace'\n"
         "  text: the text to add or replace with\n"
         "  old_text: (only for replace) the substring to find\n\n"
-        "Be conservative. Only extract things that are true and unlikely to change. "
+        "Only extract things that are true and unlikely to change. "
         "Do not include greetings, small talk, or ephemeral details.\n\n"
+        "A normal active day contains several worth recording: what he is "
+        "building and its status, decisions he made and why, tools or services "
+        "he set up, people he mentioned, preferences he stated, and things that "
+        "changed about an ongoing project. If you genuinely find none, return "
+        "[] — but returning [] for a busy day means you were not looking.\n\n"
         "\n\nWHAT IS ALREADY RECORDED (do not repeat any of this):\n"
         f"{existing[:6000]}\n\n"
         "RULES, in order:\n"
@@ -224,7 +236,7 @@ def _extract_facts(
         "3. Only use operation='add' for something genuinely new.\n"
         "4. Never record a question, an instruction Owner gave, or something "
         "you are unsure of. Facts only.\n\n"
-        f"TRANSCRIPTS:\n{transcript[:9000]}\n\n"
+        f"TRANSCRIPTS:\n{transcript[:40000]}\n\n"
         "JSON array:"
     )
 
@@ -238,7 +250,14 @@ def _extract_facts(
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
-            "options": {"num_predict": 512, "temperature": 0.0},
+            # num_ctx MUST be set. Without it Ollama applies its small default
+            # window, and a prompt of existing-facts + transcript overflows it —
+            # the transcript sits at the end, so it is what gets dropped. The
+            # model was being asked to extract facts from rules it could still
+            # see and a conversation it could not. That is the 0-facts-a-night
+            # bug. num_predict 512 also capped it at ~4 facts.
+            "options": {"num_predict": 1536, "temperature": 0.0,
+                        "num_ctx": 32768},
         }).encode("utf-8")
     else:
         url = urljoin(base + "/", "api/generate")
@@ -246,7 +265,14 @@ def _extract_facts(
             "model": model,
             "prompt": prompt,
             "stream": False,
-            "options": {"num_predict": 512, "temperature": 0.0},
+            # num_ctx MUST be set. Without it Ollama applies its small default
+            # window, and a prompt of existing-facts + transcript overflows it —
+            # the transcript sits at the end, so it is what gets dropped. The
+            # model was being asked to extract facts from rules it could still
+            # see and a conversation it could not. That is the 0-facts-a-night
+            # bug. num_predict 512 also capped it at ~4 facts.
+            "options": {"num_predict": 1536, "temperature": 0.0,
+                        "num_ctx": 32768},
         }).encode("utf-8")
     req = Request(url, data=payload, headers={"Content-Type": "application/json"})
 

@@ -178,22 +178,33 @@ async def _call_tool(name: str, args: dict) -> list[dict]:
         # STATUS (no memory content), and the push goes phone→GitHub over
         # HTTPS — NOT over this tunnel — so no memory content crosses the
         # cloudflared tunnel (hard rule 7 stays intact).
-        from memory_layer.store import Store
-        from memory_layer.paths import memory_dir
-        from memory_layer.archive import archive_to_github
-        prune = bool(args.get("prune", False))
+        # 2026-07-30: this used to call memory_layer.archive.archive_to_github,
+        # which resolves its target via load_repo() → GITHUB_MEMORY_REPO →
+        # youruser/zara-memory. That is NOT where backups go any more: the live
+        # backup is /usr/local/bin/zara-memory-sync.sh → Zara-Agent/Zara-Memories
+        # @ memory-auto-sync, run by a systemd timer daily at 03:32. Two backup
+        # paths pointing at two repos meant the one Zara could trigger herself
+        # wrote to a repo nobody reads — its last commit was 39 days old while
+        # the real backup ran nightly. One path now, the same one the timer uses.
+        # The script runs as `youruser`, same user as this process, so no sudo.
+        import shutil
+        import subprocess
+        script = "/usr/local/bin/zara-memory-sync.sh"
+        if not shutil.which(script) and not os.path.isfile(script):
+            return [{"type": "text", "text": f"archive failed: {script} not found"}]
 
         def _run():
-            store = Store(base_dir=memory_dir())
-            return archive_to_github(store, prune_after_push=prune)
+            return subprocess.run([script], capture_output=True, text=True,
+                                  timeout=300)
         try:
             res = await loop.run_in_executor(None, _run)
         except Exception as e:
             return [{"type": "text", "text": f"archive failed: {e}"}]
-        status = (f"committed={res.committed} pushed={res.pushed} "
-                  f"skipped={getattr(res, 'skipped', False)} "
-                  f"sha={res.commit_sha} error={res.error}")
-        return [{"type": "text", "text": status}]
+        # The script logs one status line; hand back its tail, not the whole log,
+        # and never any memory content.
+        tail = (res.stdout or res.stderr or "").strip().splitlines()
+        status = tail[-1] if tail else f"exit={res.returncode}"
+        return [{"type": "text", "text": f"rc={res.returncode} {status}"}]
 
     raise ValueError(f"unknown tool: {name}")
 

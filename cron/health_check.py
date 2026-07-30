@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,6 +39,17 @@ logger = logging.getLogger(__name__)
 _STAMP = Path.home() / ".agent_data" / "health_check_last"
 _INTERVAL_S = 24 * 3600
 _BACKUP_STALE_DAYS = 3
+# These must match /usr/local/bin/zara-memory-sync.sh, which is the LIVE backup
+# (systemd timer, daily 03:32). They are deliberately not load_repo() /
+# GITHUB_MEMORY_REPO: that points at youruser/zara-memory, which memory_layer/
+# archive.py used and nothing has pushed to since ~2026-06-21. Watching it made
+# the health check report a 39-day-stale backup while the real one ran nightly.
+_BACKUP_REPO = os.environ.get("ZARA_BACKUP_REPO", "Zara-Agent/Zara-Memories")
+_BACKUP_BRANCH = os.environ.get("ZARA_BACKUP_BRANCH", "memory-auto-sync")
+# The local clone the sync script commits in. Not files/zara_memory — that is
+# the runtime DB directory, a different thing with a confusingly similar name.
+_BACKUP_REPO_DIR = os.environ.get(
+    "ZARA_BACKUP_REPO_DIR", "/opt/zara-data/repos/zara_memory")
 _DISK_MIN_GB = 2.0
 
 # --- cloud-auth watchdog tuning -------------------------------------------
@@ -101,33 +113,50 @@ def _check_disk() -> str | None:
 
 
 def _check_backup_freshness() -> str | None:
-    """Last commit on the GitHub archive repo. None on success or when no
-    token is configured (can't check → don't false-alarm)."""
+    """Freshness of the nightly memory backup, read from the LOCAL clone.
+
+    Deliberately not the GitHub API. zara-memory-sync.sh pushes over SSH to
+    Zara-Agent/Zara-Memories, while load_pat() holds a token for the personal
+    `youruser` account — that token gets 404 on the org repo, so an API check
+    cannot distinguish "no access" from "never pushed" and will invent an
+    alert either way. The local repo needs no credentials and knows both the
+    commit date and whether it reached origin.
+
+    Returns None when the repo isn't present (backup not configured here →
+    not an alert).
+    """
     try:
-        import requests
-        from memory_layer.auth import load_pat, load_repo
-        try:
-            pat = load_pat()
-        except Exception:
-            return None  # no token → backup not configured; not an alert
-        repo = load_repo()
-        r = requests.get(
-            f"https://api.github.com/repos/{repo}/commits",
-            headers={"Authorization": f"token {pat}",
-                     "Accept": "application/vnd.github+json"},
-            params={"per_page": 1}, timeout=15)
-        if r.status_code == 409:  # empty repo — never pushed
-            return f"memory backup repo {repo} is EMPTY (no commits ever)"
-        if r.status_code != 200:
-            return f"can't read backup repo {repo} (HTTP {r.status_code})"
-        items = r.json()
-        if not items:
-            return f"memory backup repo {repo} has no commits"
-        date_s = items[0]["commit"]["committer"]["date"]  # ISO8601 Z
-        dt = datetime.fromisoformat(date_s.replace("Z", "+00:00"))
-        age_days = (datetime.now(timezone.utc) - dt).total_seconds() / 86400
-        if age_days > _BACKUP_STALE_DAYS:
-            return f"memory backup is STALE — last commit {age_days:.0f} days ago"
+        import subprocess
+        repo_dir = Path(_BACKUP_REPO_DIR)
+        if not (repo_dir / ".git").exists():
+            return None
+
+        def _git(*args: str) -> str:
+            return subprocess.run(
+                ("git", "-C", str(repo_dir)) + args,
+                capture_output=True, text=True, timeout=20).stdout.strip()
+
+        local = _git("rev-parse", "--verify", _BACKUP_BRANCH)
+        if not local:
+            return (f"memory backup branch {_BACKUP_BRANCH} missing in "
+                    f"{repo_dir} — the daily sync has never run")
+
+        ts = _git("log", "-1", "--format=%ct", _BACKUP_BRANCH)
+        if ts.isdigit():
+            age_days = (time.time() - int(ts)) / 86400
+            if age_days > _BACKUP_STALE_DAYS:
+                return (f"memory backup is STALE — last commit "
+                        f"{age_days:.0f} days ago")
+
+        # Committed but never pushed is its own failure: the SD card dying
+        # would still lose everything. Only report it when we can actually see
+        # the remote-tracking ref.
+        remote = _git("rev-parse", "--verify", f"origin/{_BACKUP_BRANCH}")
+        if remote and remote != local:
+            ahead = _git("rev-list", "--count", f"origin/{_BACKUP_BRANCH}..{_BACKUP_BRANCH}")
+            if ahead.isdigit() and int(ahead) > 0:
+                return (f"memory backup has {ahead} commit(s) not pushed to "
+                        f"origin/{_BACKUP_BRANCH}")
     except Exception as e:  # noqa: BLE001
         logger.debug("backup freshness check failed: %s", e)
     return None

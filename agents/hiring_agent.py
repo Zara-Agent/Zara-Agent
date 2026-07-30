@@ -252,7 +252,10 @@ class HiringAgent(BaseSubAgent):
 
         loop = AgentLoop(
             reg, llm,
-            model=REASONING_MODEL,
+            # self.model, not REASONING_MODEL — see ml_intern_agent: the retry
+            # ladder swaps self.model per attempt, so reading the config
+            # constant here silently pins every attempt to one model.
+            model=self.model or REASONING_MODEL,
             temperature=0.2,
             num_ctx=16384,
             max_tool_rounds=14,

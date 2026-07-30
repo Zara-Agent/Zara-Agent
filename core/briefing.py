@@ -364,7 +364,12 @@ async def _ai_news_bullets(gateway=None) -> str:
             "from the last day, each with a source link.", ctx, None)
         out = (getattr(res, "output", "") or "").strip()
         if getattr(res, "status", "") == "error" or out[:6].lower() in ("error:", "[error"):
-            return ""  # a failed news fetch omits the section, never dumps an error
+            # Omitting the section is deliberate — a briefing should never dump a
+            # stack trace at him. But omitting it *silently* is how this went
+            # unnoticed for weeks, so say why in the log.
+            logger.warning("briefing: news section omitted, ml_intern failed: %s",
+                           out[:200] or "empty result")
+            return ""
         return out
     except Exception as e:  # noqa: BLE001
         logger.warning("briefing: news failed: %s", e)

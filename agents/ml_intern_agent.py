@@ -150,7 +150,10 @@ class MLInternAgent(BaseSubAgent):
 
         loop = AgentLoop(
             reg, llm,
-            model=CODING_MODEL,
+            # self.model, not CODING_MODEL: SubAgentRunner's retry ladder swaps
+            # self.model per attempt. Reading the config constant here made all
+            # three "fallback" attempts run the identical model.
+            model=self.model or CODING_MODEL,
             temperature=0.3,
             num_ctx=16384,
             max_tool_rounds=18,
@@ -161,7 +164,7 @@ class MLInternAgent(BaseSubAgent):
         session = Session(chat_id or 0)
         ctx = CallContext(gateway=gateway, session=session, chat_id=chat_id)
 
-        logger.info(f"ml_intern ({CODING_MODEL}) task: {task[:80]!r}")
+        logger.info(f"ml_intern ({self.model or CODING_MODEL}) task: {task[:80]!r}")
         try:
             result = await loop.run_turn(session, task, ctx=ctx)
         except Exception as e:
@@ -256,8 +259,31 @@ class MLInternAgent(BaseSubAgent):
                 logger.exception("ml_intern summary rescue failed")
 
         if _is_empty(out):
-            out = "(ml_intern did work but produced no summary — check finetune/ and agent_workspaces/ml-intern/)"
-        status = "success" if not result.errors else "partial"
+            # This used to be a friendly placeholder returned with status
+            # "success", which meant an empty run reached the morning briefing
+            # *as* the news and never triggered the retry ladder. No summary is
+            # a failure — say so, so the ladder gets to try another model.
+            out = ("[error] ml_intern produced no summary — check finetune/ and "
+                   "agent_workspaces/ml-intern/")
+            status = "error"
+        else:
+            status = "success" if not result.errors else "partial"
+
+        # If nearly every tool call failed, the model had no real data to work
+        # from — and a research agent with no data writes plausible fiction.
+        # Observed 2026-07-30: 31/32 tool calls failed and it still emitted three
+        # confident news bullets with invented URLs and dates. Treat that as a
+        # failure so callers omit the section instead of publishing fabrication.
+        _ncalls = len(getattr(result, "tool_calls", None) or [])
+        _nerrs = len(getattr(result, "errors", None) or [])
+        if _ncalls >= 3 and _nerrs >= 0.7 * _ncalls:
+            logger.warning(
+                "ml_intern: %d/%d tool calls failed — discarding output as "
+                "unverifiable rather than returning likely fabrication",
+                _nerrs, _ncalls)
+            out = (f"[error] ml_intern could not use its tools ({_nerrs}/{_ncalls} "
+                   f"calls failed); refusing to report unverified findings")
+            status = "error"
         logger.info(
             f"ml_intern done: rounds={result.rounds} tools={len(result.tool_calls)} "
             f"errors={len(result.errors)}"

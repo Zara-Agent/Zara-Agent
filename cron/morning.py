@@ -170,6 +170,18 @@ def _get_client():
         return None
 
 
+def _get_gateway():
+    """The live Gateway, so briefing sections that delegate to sub-agents
+    (ml_intern needs a tool registry) actually work. webhook._state is
+    populated from main_v2's app_state at startup. Returns None off the
+    live process, which degrades to the old news-less briefing."""
+    try:
+        import webhook
+        return webhook._state.get("gateway")
+    except Exception:
+        return None
+
+
 def _split_msg(text: str, limit: int = 4000):
     """Split a long briefing into <=limit-char chunks on line boundaries
     (Telegram caps a single message at 4096)."""
@@ -219,7 +231,8 @@ async def maybe_send(memory) -> str:
             pass
 
         from core.briefing import compose_briefing
-        intro, sections = await compose_briefing(reflection=reflection, include_news=True)
+        intro, sections = await compose_briefing(
+            gateway=_get_gateway(), reflection=reflection, include_news=True)
         text = intro
         msg = f"\U0001F305 {intro}"
         for _title, _body in sections:

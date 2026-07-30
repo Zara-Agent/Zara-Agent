@@ -1701,6 +1701,15 @@ def _builtin_skills() -> list[Skill]:
         manga_discover_fn, manga_random_fn, manga_readlist_fn,
         manga_download_fn, manga_for_anime_fn,
     )
+    from core.job_apply import (
+        job_fit_fn, cover_letter_fn,
+        # aliased: tools.career_tools already exports interview_prep_fn above,
+        # and an unaliased import here silently rebinds it — which swaps the
+        # existing career "interview_prep" skill's implementation out from
+        # under it and drops one of the two same-named Skill entries.
+        interview_prep_fn as interview_brief_fn,
+    )
+    from tools.memory_tools import memory_backup_fn
     from tools.team_tools import team_post_fn, team_board_fn
     from tools.git_tools import (
         github_create_repo_fn, github_publish_dir_fn, github_commit_push_fn,
@@ -1841,18 +1850,30 @@ def _builtin_skills() -> list[Skill]:
         Skill("manga_for_anime", "Given an ANIME, find the manga it was adapted from and where to read it — episode count vs chapter count, plus a MangaDex link. Use for iska manga hai kya, is there a manga for this, where do I continue after the anime.",
               {"properties": {"anime": {"type": "string"}}, "required": ["anime"]},
               manga_for_anime_fn, category="manga", always_on=False, tags=["manga", "anime", "adaptation", "source", "continue", "where to read"]),
-        Skill("manga_popular", "Most-followed, top-rated, recently-updated or newest manga. kind: popular, top, latest, newest.",
+        Skill("manga_popular", "Most-followed, top-rated, recently-updated or newest manga. kind: popular, top, latest, newest. Returns a LIST only and sends no file — if he wanted something sent, follow up with manga_download.",
               {"properties": {"kind": {"type": "string", "enum": ["popular", "top", "latest", "newest"], "default": "popular"}, "limit": {"type": "integer", "default": 10}}, "required": []},
               manga_popular_fn, category="manga", always_on=False, tags=["manga", "popular", "top", "trending", "best"]),
-        Skill("manga_discover", "Browse manga by tag, demographic, status or year. `tags` is a list like [\"Romance\",\"Psychological\"]; demographic is shounen/shoujo/seinen/josei. Use for 'koi accha seinen manga', 'best romance manga'.",
+        Skill("manga_discover", "Browse manga by tag, demographic, status or year. `tags` is a list like [\"Romance\",\"Psychological\"]; demographic is shounen/shoujo/seinen/josei. Use for 'koi accha seinen manga', 'best romance manga'. Returns a LIST only and sends no file — if he wanted something sent, follow up with manga_download.",
               {"properties": {"tags": {"type": "array", "items": {"type": "string"}}, "demographic": {"type": "string"}, "status": {"type": "string"}, "year": {"type": "integer"}, "sort": {"type": "string", "enum": ["popular", "top", "latest", "newest"], "default": "top"}, "limit": {"type": "integer", "default": 10}}, "required": []},
               manga_discover_fn, category="manga", always_on=False, tags=["manga", "genre", "discover", "browse", "seinen", "shounen"]),
-        Skill("manga_random", "Pick one manga at random, optionally filtered by tag. Use when Owner can't decide what to read.",
+        Skill("manga_random", "Pick one manga at random, optionally filtered by tag. Use when Owner can't decide what to read. Returns a SUGGESTION only and sends NO file. If he asked you to SEND him something to read ('koi manga bhej', 'send me a manga'), follow this with manga_download for the title you picked, in the same turn — do not stop at the suggestion.",
               {"properties": {"tag": {"type": "string"}}, "required": []},
               manga_random_fn, category="manga", always_on=False, tags=["manga", "random", "surprise", "pick"]),
         Skill("manga_readlist", "Owner's manga reading list. action: list, add, remove. Titles are normalised against MangaDex on add, so a rough name becomes the real title plus a link.",
               {"properties": {"action": {"type": "string", "enum": ["list", "add", "remove"], "default": "list"}, "title": {"type": "string"}, "note": {"type": "string"}}, "required": []},
               manga_readlist_fn, category="manga", always_on=False, tags=["manga", "readlist", "reading list", "queue", "saved", "to read"]),
+        Skill("job_fit", "Score ONE job posting against Owner's real resume and say whether it's worth applying to — strengths, gaps, and a blunt verdict. Use for 'should I apply to this', 'is this worth it', 'check this job' with a link or pasted description. Pass the link as `url`, or the pasted posting text as `text`.",
+              {"properties": {"url": {"type": "string", "description": "job posting URL"}, "text": {"type": "string", "description": "pasted posting text, if there's no link"}}, "required": []},
+              job_fit_fn, category="jobs", always_on=True, tags=["job", "fit", "score", "should i apply", "evaluate", "posting", "vacancy"]),
+        Skill("cover_letter", "Write a tailored cover letter for ONE job posting, grounded strictly in Owner's real resume (it never invents experience). Use for 'write a cover letter for this'. Pass `url` or `text`; `tone` is optional.",
+              {"properties": {"url": {"type": "string"}, "text": {"type": "string"}, "tone": {"type": "string", "description": "e.g. 'direct and specific', 'warm', 'formal'"}}, "required": []},
+              cover_letter_fn, category="jobs", always_on=True, tags=["cover letter", "application", "job", "apply", "letter"]),
+        Skill("interview_brief", "Prep Owner for an interview against ONE SPECIFIC posting he has the link or text for: what they'll probe, STAR answers built from his real projects, where they'll push, and questions to ask back. Pass `url` or `text`. (For his current top job match without a link, use interview_prep instead.)",
+              {"properties": {"url": {"type": "string"}, "text": {"type": "string"}}, "required": []},
+              interview_brief_fn, category="jobs", always_on=False, tags=["interview", "prep", "star", "questions", "hr round", "technical round"]),
+        Skill("memory_backup", "Back up your own memory to the private GitHub repo right now — transcripts, the search index, and the curated bootstrap facts. Use when Owner says 'back up your memory', 'push your memory', or before anything risky on the Pi. It also runs nightly on its own at 03:32, so say if there was nothing new to save.",
+              {"properties": {}, "required": []},
+              memory_backup_fn, category="meta", always_on=True, tags=["memory", "backup", "push", "sync", "github", "save"]),
         Skill("zara_healthcheck", "Run a self-diagnostic: Ollama/model status, token validity (Notion, GitHub), memory store, and disk. Use when something seems broken or Owner asks if you/your integrations are working.",
               {"properties": {}, "required": []},
               zara_healthcheck_fn, category="meta", always_on=True, tags=["health", "status", "diagnostics", "debug"]),
