@@ -685,8 +685,12 @@ async def manga_download_fn(args, *, ctx=None):
         if not chs and lang:
             chs, total = await asyncio.to_thread(_chapters, m["id"], "", 100, False)
         if not chs:
+            # No link here. The rule is that a link is only worth sending when
+            # it gets him something the file couldn't — and this link opens a
+            # page with nothing readable on it, which is the one case where it
+            # is pure noise. (2026-07-30: he saw it and said so.)
             return (f"❌ found “{_title_of(m)}” but MangaDex has no readable "
-                    f"chapters for it.\n{_READER}{m['id']}")
+                    f"chapters for it — nothing to send.")
         ch = _pick_chapter(chs, wanted)
         if ch is None:
             have = [str((c.get("attributes", {}) or {}).get("chapter"))

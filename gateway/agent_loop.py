@@ -29,6 +29,7 @@ import asyncio
 import json
 import difflib
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
@@ -128,6 +129,73 @@ class AgentLoop:
 
     # ---- public ----
 
+    # Words that count as owning up, in the three registers he actually gets
+    # replies in. Deliberately broad: the cost of missing one is a rewritten
+    # honest message, the cost of a false pass is another "a chat message" for
+    # something that never sent.
+    _FAILURE_ACK = re.compile(
+        r"(❌|⚠️|nahi|nahin|nhi|naa mil|mila nahi|milta|fail|error|"
+        r"could ?n[o']?t|can ?not|can't|unable|no readable|not available|"
+        r"nikla nahi|ho nahi|hua nahi|problem|dikkat|gadbad|sorry|"
+        r"try again|dobara|phir se)", re.I)
+
+    @staticmethod
+    def _failure_digest(failed: list) -> str:
+        out = []
+        for m in failed:
+            name = getattr(m, "name", None) or "a tool"
+            body = (getattr(m, "content", "") or "").strip()
+            body = body.replace("[error] THE TOOL CALL FAILED — do not tell "
+                                "the user it succeeded.", "").strip()
+            out.append(f"- {name}: {body[:300] or 'failed with no detail'}")
+        return "\n".join(out)
+
+    async def _enforce_failure_honesty(self, final_text, failed, messages,
+                                       session) -> str:
+        """Never let a turn with a failed tool report success.
+
+        Two stages, because a template in her voice is still worse than her
+        own words: regenerate once with the failure stated last, and only if
+        that also comes back clean-looking, substitute a deterministic line.
+        """
+        digest = self._failure_digest(failed)
+        if self._FAILURE_ACK.search(final_text or ""):
+            return final_text  # she already owned it
+
+        logger.warning(
+            "tool failed but reply claims success — regenerating (chat=%s)",
+            session.chat_id)
+        try:
+            retry_msgs = list(messages) + [UserMessage(content=(
+                "STOP. That reply is false. These tool calls FAILED:\n"
+                f"{digest}\n\n"
+                "Nothing was sent or completed. Rewrite your reply to tell him "
+                "plainly that it did not work and why, in your normal voice — "
+                "short, lowercase, no apology spiral. Do NOT say you sent, "
+                "found, downloaded or finished anything. Reply with the message "
+                "only."))]
+            resp = await self.llm(LLMRequest(
+                model=self.model,
+                messages=messages_to_dicts(retry_msgs),
+                options={"temperature": 0.0, "num_ctx": self.num_ctx},
+            ))
+            fixed = ((getattr(resp, "content", None) or "")).strip()
+            if fixed and self._FAILURE_ACK.search(fixed):
+                logger.info("failure-honesty: regenerated reply is truthful")
+                return fixed
+            logger.warning(
+                "failure-honesty: regeneration STILL claimed success (%r) — "
+                "substituting deterministic text", fixed[:200])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("failure-honesty regeneration failed: %s", e)
+
+        # Backstop. Her voice, but the truth is not left to the model.
+        first = (getattr(failed[0], "content", "") or "").strip()
+        first = first.replace("[error] THE TOOL CALL FAILED — do not tell the "
+                              "user it succeeded.", "").strip()
+        first = first.lstrip("❌ ").strip() or "wo kaam nahi hua"
+        return f"nahi ho paya — {first[:300]}"
+
     async def run_turn(
         self,
         session: Session,
@@ -204,14 +272,24 @@ class AgentLoop:
                 # smoking-gun line for "a chat message":
                 # if the assistant claims success despite ok=False, the
                 # log records exactly what it said.
-                if any(
-                    isinstance(m, ToolMessage) and not m.ok
-                    for m in messages
-                ):
+                _failed = [m for m in messages
+                           if isinstance(m, ToolMessage) and not m.ok]
+                if _failed:
                     logger.warning(
                         f"FINAL ASSISTANT TEXT after tool failure (chat={session.chat_id}): "
                         f"{final_text[:500]!r}"
                     )
+                    # ...and then actually do something about it. This used to
+                    # only log. On 2026-07-30 manga_download returned
+                    # ok=False with "no readable chapters" and the reply was
+                    # "a chat message" — the tool_response
+                    # already carried `ok="false"` and the literal words "THE
+                    # TOOL CALL FAILED — do not tell the user it succeeded",
+                    # and the model sailed past both. Instructions buried in
+                    # tool-result *data* are weak; the last message before
+                    # generation is what actually gets obeyed.
+                    final_text = await self._enforce_failure_honesty(
+                        final_text, _failed, messages, session)
                 break
 
             # Record the assistant turn with tool_calls (raw text)
