@@ -259,9 +259,17 @@ class CodingAgent(BaseSubAgent):
             ran_ok = _ran_verification(result)
             had_errors = bool(result.errors) or result.rounds >= loop.max_tool_rounds
             # Green = the work was verified by a real run and nothing errored.
-            # If the coder made NO edits at all (e.g. a read-only/answer
-            # task), there's nothing to verify — accept and stop.
-            if (ran_ok and not had_errors) or not edited:
+            # If the coder made NO edits AND nothing went wrong (e.g. a
+            # read-only/answer task), there's nothing to verify — accept
+            # and stop.
+            #
+            # Important: when errors hit OR max-rounds was reached, do NOT
+            # short-circuit on `not edited`.  Those signals mean the coder
+            # tried-and-failed-to-edit, which is exactly what the verify
+            # nudge below is for.  Skipping the nudge in that case was the
+            # second half of the 2026-08-03 silent-success bug: 0 files +
+            # 1 error + max-rounds, verify_passes never incremented.
+            if (ran_ok and not had_errors) or (not edited and not had_errors):
                 break
             verify_passes += 1
             if ran_ok and had_errors:

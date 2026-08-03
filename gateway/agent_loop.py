@@ -522,15 +522,43 @@ class AgentLoop:
         if not stripped and final_text:
             # The whole final message was a tool-call block with no prose
             # (model hit the round cap mid-call).  Don't send an empty
-            # message — and don't falsely claim "done" when the turn was a
-            # DELEGATION: the sub-agent's real result lands later as a
-            # follow-up, so an honest "on it" is correct, not "done".
+            # message.
+            #
+            # Previously this unconditionally minted "done 👍" when no
+            # delegation happened -- but that was a silent-success bug:
+            # the model could have burned its round budget on failed `ls`
+            # reconnaissance, hit max-rounds, and still hand the user a
+            # happy "done 👍".  Today (2026-08-03) the coding agent did
+            # exactly that for a multi-paragraph Go-tool task: 14 ls
+            # calls, 1 error, 0 files written, and Discord got "done 👍".
+            # Don't.
             delegated = any(
                 (tc.get("name") if isinstance(tc, dict) else None) == "run_agent"
                 for tc in all_tool_calls
             )
-            stripped = ("on it — the result will land here in a moment ⏳"
-                        if delegated else "done 👍")
+            if delegated:
+                stripped = ("on it — the result will land here in a moment ⏳")
+            elif errors:
+                # Honest: round cap hit with errors on the board.  Tell
+                # the user what happened; they'll re-prompt or split.
+                _kinds = ", ".join(
+                    sorted({str(e).split(":")[0].strip()[:40] for e in errors})[:3]
+                )
+                stripped = (
+                    f"[error] I hit the tool-round cap ({rounds}/"
+                    f"{self.max_tool_rounds}) without finishing. "
+                    f"{len(errors)} tool error(s) ({_kinds}). Re-run, or "
+                    f"break the task into smaller steps."
+                )
+            else:
+                # Round cap hit with NO errors -- model genuinely ran out
+                # of budget but each call worked.  Still honest: this is
+                # budget exhaustion, not a clean finish.
+                stripped = (
+                    f"[error] I used my full {self.max_tool_rounds} tool "
+                    f"rounds without producing a final answer. Try again "
+                    f"or break it into smaller steps."
+                )
         final_text = stripped
         final_text = await self.middleware.after_turn(mw_ctx, final_text)
 
