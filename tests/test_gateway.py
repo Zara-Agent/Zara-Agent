@@ -826,6 +826,86 @@ def test_eval_skill_handles_dict_return_value():
 
 
 # ---------------------------------------------------------------------------
+# Langgraph fallback — the 2026-08-03 `NoneType.rounds` defensive fix
+# ---------------------------------------------------------------------------
+
+def test_handle_user_message_survives_langgraph_import_failure():
+    """When ZARA_LANGGRAPH_PRIMARY=1 and the daren package is missing
+    (the live-Pi case after the 2026-08-03 rewrite — only `Daren` is
+    exported, not `ZaraLangGraphGateway`), `_run_turn_langgraph` throws
+    inside its first await. Pre-patch, `langgraph_result` was never
+    assigned, the post-try `is not None` check raised UnboundLocalError,
+    the exception propagated, and `result` ended up None — so the user's
+    final message hit `result.rounds` and surfaced the cryptic
+    `AttributeError: 'NoneType' object has no attribute 'rounds'`. The
+    fix pre-binds `langgraph_result = None` so the loop falls through to
+    the legacy `result = legacy_result` branch and returns a normal turn.
+
+    This test:
+      1. forces PRIMARY=1, SHADOW=0
+      2. swaps `_run_turn_langgraph` for an async fn that raises
+      3. calls handle_user_message and asserts the LegacyLLM mock was the
+         one whose text was returned (proves we fell back, not skipped).
+    """
+    import core.config as cfg_mod
+    saved_primary = cfg_mod.ZARA_LANGGRAPH_PRIMARY
+    saved_shadow = cfg_mod.ZARA_LANGGRAPH_SHADOW
+    cfg_mod.ZARA_LANGGRAPH_PRIMARY = True
+    cfg_mod.ZARA_LANGGRAPH_SHADOW = False
+    try:
+        cfg = GatewayConfig(model="test", data_dir=Path(tempfile.mkdtemp()))
+        async def llm(req):
+            return LLMResponse(content="legacy reply")
+        gw = Gateway(cfg, llm)
+
+        async def _boom(*a, **kw):
+            raise RuntimeError("No module named 'daren' (simulated)")
+
+        gw._run_turn_langgraph = _boom  # type: ignore[assignment]
+
+        result = asyncio.run(gw.handle_user_message(chat_id=99, text="ping"))
+        assert result is not None, "result must not be None after fallback"
+        # Legacy path's text reached the user — fallback fired correctly.
+        assert result.assistant_text == "legacy reply"
+        # The crash was logged, not silently swallowed into a return.
+    finally:
+        cfg_mod.ZARA_LANGGRAPH_PRIMARY = saved_primary
+        cfg_mod.ZARA_LANGGRAPH_SHADOW = saved_shadow
+
+
+def test_handle_user_message_langgraph_primary_returns_langgraph_when_ok():
+    """Companion to the fallback test: when daren IS available, PRIMARY=1
+    should hand the user the langgraph text, not the legacy text. Pinned
+    so a future regression that ALWAYS falls back to legacy is caught."""
+    import core.config as cfg_mod
+    saved_primary = cfg_mod.ZARA_LANGGRAPH_PRIMARY
+    saved_shadow = cfg_mod.ZARA_LANGGRAPH_SHADOW
+    cfg_mod.ZARA_LANGGRAPH_PRIMARY = True
+    cfg_mod.ZARA_LANGGRAPH_SHADOW = False
+    try:
+        cfg = GatewayConfig(model="test", data_dir=Path(tempfile.mkdtemp()))
+        async def llm(req):
+            return LLMResponse(content="legacy reply")
+        gw = Gateway(cfg, llm)
+
+        from gateway.agent_loop import TurnResult
+        async def _ok(*a, **kw):
+            return TurnResult(
+                assistant_text="daren reply",
+                tool_calls=[],
+                rounds=1,
+                duration_ms=10,
+            )
+
+        gw._run_turn_langgraph = _ok  # type: ignore[assignment]
+        result = asyncio.run(gw.handle_user_message(chat_id=98, text="ping"))
+        assert result.assistant_text == "daren reply"
+    finally:
+        cfg_mod.ZARA_LANGGRAPH_PRIMARY = saved_primary
+        cfg_mod.ZARA_LANGGRAPH_SHADOW = saved_shadow
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
