@@ -61,19 +61,28 @@ _SAFE_RATINGS = ["safe", "suggestive"]
 _ALL_RATINGS = ["safe", "suggestive", "erotica", "pornographic"]
 
 # Manga-side / manhwa-side / webtoon-side type filter. Maps the user-facing
-# `type` arg on manga_*_fn to the right MangaDex tags so a single downloader
-# handles Korean / Chinese / webtoon comics without a parallel skill tree.
-# "long strip" is MangaDex's tag for scroll-format comics (most webtoons
-# upload under this one); "manhua" picks up Chinese-origin long-strip work.
-_MANHWA_TAGS_BY_TYPE = {
-    "manga":   [],                              # no tag filter (Japanese)
-    "manhwa":  ["manhwa"],                      # Korean origin
-    "webtoon": ["manhwa", "webtoon"],           # web-first Korean
-    "long":    ["long strip"],                  # scroll-format (any origin)
-    "manhua":  ["manhua"],                      # Chinese origin
-    "any":     [],                              # explicit no filter
+# `type` arg on manga_*_fn to real MangaDex query parameters so a single
+# downloader handles Korean / Chinese / webtoon comics without a parallel
+# skill tree.
+#
+# ORIGIN IS NOT A TAG. MangaDex publishes exactly 77 tags and none of them
+# are "manhwa", "webtoon" or "manhua" — origin lives on the `originalLanguage`
+# attribute instead. The previous version of this table mapped those three
+# types to tag *names* that do not exist, so `_tag_map()` returned nothing,
+# `includedTags[]` was never sent, and the search ran completely unfiltered
+# while the response header still said "(manhwa)". Verify before editing:
+#   curl -s https://api.mangadex.org/manga/tag | grep -i manhwa   # -> nothing
+# The only two format tags that do exist here are "Long Strip" and "Web Comic".
+_TYPE_FILTERS: dict[str, dict] = {
+    # type       original languages          format tag names (must exist)
+    "manga":   {"langs": ["ja"],             "tags": []},
+    "manhwa":  {"langs": ["ko"],             "tags": []},
+    "webtoon": {"langs": ["ko"],             "tags": ["long strip"]},
+    "manhua":  {"langs": ["zh", "zh-hk"],    "tags": []},
+    "long":    {"langs": [],                 "tags": ["long strip"]},
+    "any":     {"langs": [],                 "tags": []},
 }
-_VALID_TYPES = tuple(_MANHWA_TAGS_BY_TYPE.keys())
+_VALID_TYPES = tuple(_TYPE_FILTERS.keys())
 
 _HOST = "api.mangadex.org"
 # The Pi's resolver (Tailscale MagicDNS) does not answer for this host --
@@ -318,9 +327,10 @@ def _search(query: str, limit: int, ratings: Optional[list[str]] = None,
         "order[relevance]": "desc",
     }
     if type_filter and type_filter.lower() != "any":
-        ids = _type_to_tag_ids(type_filter, _tag_map())
-        if ids:
-            params["includedTags[]"] = ids
+        # Propagates TypeFilterUnavailable — the caller turns it into a
+        # visible "❌ can't filter by X" rather than an unfiltered list
+        # mislabelled with the type the user asked for.
+        params.update(_type_params(type_filter))
     d = _get("/manga", params)
     return d.get("data", []) or []
 
@@ -483,11 +493,11 @@ async def manga_popular_fn(args, *, ctx=None):
     }
     if type_filter != "any":
         try:
-            ids = await asyncio.to_thread(_type_to_tag_ids, type_filter, _tag_map())
-            if ids:
-                params["includedTags[]"] = ids
+            params.update(await asyncio.to_thread(_type_params, type_filter))
+        except TypeFilterUnavailable as e:
+            return f"❌ can't filter by type={type_filter!r}: {e}"
         except Exception as e:
-            logger.debug("manga_popular: tag resolve failed: %s", e)
+            return f"❌ manga type filter failed: {e}"
     try:
         d = await asyncio.to_thread(_get, "/manga", params)
     except Exception as e:
@@ -496,7 +506,7 @@ async def manga_popular_fn(args, *, ctx=None):
     if not items:
         return "❌ mangadex returned nothing for that"
     stats = await asyncio.to_thread(_stats_for, [m["id"] for m in items])
-    header = {"popular": f"📚 Most followed {'manhwa' if type_filter == 'manhwa' else 'manga'}:",
+    header = {"popular": f"📚 Most followed {type_filter if type_filter != 'any' else 'manga'}:",
               "top":     f"📚 Top-rated {type_filter if type_filter != 'any' else 'manga'}:",
               "latest":  f"📚 Recently updated {type_filter if type_filter != 'any' else 'manga'}:",
               "newest":  f"📚 Newest {type_filter if type_filter != 'any' else 'manga'}:"}[kind]
@@ -524,18 +534,56 @@ def _tag_map() -> dict[str, str]:
     return out
 
 
-def _type_to_tag_ids(type_arg: str, tmap: dict[str, str]) -> list[str]:
-    """Resolve a user-facing `type` arg (manga|manhwa|webtoon|long|manhua|any)
-    to MangaDex tag UUIDs via the cached _tag_map. Unknown types silently
-    degrade to [] (no filter) so a typo doesn't fail the whole call."""
+class TypeFilterUnavailable(RuntimeError):
+    """A non-'any' type was requested but could not be turned into a real
+    MangaDex constraint. Raised rather than swallowed so the caller reports
+    an honest failure instead of returning unfiltered results under a
+    "(manhwa)" header — the exact silent-success bug this replaced."""
+
+
+def _type_params(type_arg: str, tmap: dict[str, str] | None = None) -> dict:
+    """Resolve a user-facing `type` arg to MangaDex query params.
+
+    Returns a dict to merge into the request params, e.g.
+    ``{"originalLanguage[]": ["ko"]}`` for manhwa. ``any`` returns ``{}``.
+
+    Raises :class:`TypeFilterUnavailable` when a real filter was asked for
+    but no constraint could be built (unknown type, or a format tag that
+    MangaDex no longer publishes). Never returns an empty dict for a
+    non-'any' type — an empty dict means "no filter", and silently not
+    filtering is what made `type=manhwa` a no-op before.
+    """
     t = (type_arg or "any").strip().lower()
-    names = _MANHWA_TAGS_BY_TYPE.get(t, [])
-    ids: list[str] = []
-    for n in names:
-        tid = tmap.get(n.lower())
-        if tid:
-            ids.append(tid)
-    return ids
+    if t == "any":
+        return {}
+    spec = _TYPE_FILTERS.get(t)
+    if spec is None:
+        raise TypeFilterUnavailable(f"unknown type {type_arg!r}")
+
+    params: dict = {}
+    if spec["langs"]:
+        params["originalLanguage[]"] = list(spec["langs"])
+
+    if spec["tags"]:
+        tmap = _tag_map() if tmap is None else tmap
+        ids = [tmap[n.lower()] for n in spec["tags"] if n.lower() in tmap]
+        missing = [n for n in spec["tags"] if n.lower() not in tmap]
+        if missing:
+            # Don't quietly drop the format constraint. If the origin
+            # language still pins the result set (webtoon -> ko) we can
+            # carry on; if it was the ONLY constraint (long), we cannot.
+            logger.warning("manga type=%s: MangaDex has no tag(s) %s",
+                           t, missing)
+            if not params:
+                raise TypeFilterUnavailable(
+                    f"MangaDex no longer publishes the tag(s) "
+                    f"{', '.join(missing)} needed for type={t!r}")
+        if ids:
+            params["includedTags[]"] = ids
+
+    if not params:
+        raise TypeFilterUnavailable(f"no usable filter for type={t!r}")
+    return params
 
 
 async def manga_discover_fn(args, *, ctx=None):
@@ -560,11 +608,12 @@ async def manga_discover_fn(args, *, ctx=None):
     params[key] = direction
 
     try:
-        # Resolve user-supplied tags AND the implicit type filter tag(s)
-        # into a single includedTags[] list. Type-derived tags are merged
-        # first so a search for type=manhwa tags=["romance"] becomes
-        # [manhwa-uuid, romance-uuid] and MangaDex returns only Korean
-        # romance manga.
+        # Resolve user-supplied tags into includedTags[], then merge the
+        # type filter on top. The type contributes originalLanguage[] (for
+        # manhwa/manhua/manga) and/or its own format tag (webtoon/long),
+        # so a search for type=manhwa tags=["romance"] becomes
+        # originalLanguage[]=ko + includedTags[]=[romance-uuid] — Korean
+        # romance only. MangaDex ANDs both.
         tmap = await asyncio.to_thread(_tag_map)
         ids, unknown = [], []
         for t in tags:
@@ -575,9 +624,14 @@ async def manga_discover_fn(args, *, ctx=None):
             return (f"❌ unknown tag(s): {', '.join(unknown)}. "
                     f"MangaDex uses a fixed set of {len(tmap)}, e.g. {near}")
         if type_filter != "any":
-            for tid in _type_to_tag_ids(type_filter, tmap):
+            try:
+                tp = _type_params(type_filter, tmap)
+            except TypeFilterUnavailable as e:
+                return f"❌ can't filter by type={type_filter!r}: {e}"
+            for tid in tp.pop("includedTags[]", []):
                 if tid not in ids:
                     ids.append(tid)
+            params.update(tp)
         if ids:
             params["includedTags[]"] = ids
         if demo:
@@ -605,15 +659,49 @@ async def manga_discover_fn(args, *, ctx=None):
 # ---------------------------------------------------------------------------
 # random
 # ---------------------------------------------------------------------------
+def _random_from_list(included_ids: list[str], extra: dict) -> Optional[dict]:
+    """Pick one random manga from the /manga list endpoint.
+
+    Stand-in for /manga/random when the filter includes originalLanguage[]
+    (which /manga/random rejects with a 400). Asks for the total first so
+    the offset spans the whole matching set rather than always sampling
+    the first page. Returns None when nothing matches.
+    """
+    import random as _random
+
+    base: dict = {"contentRating[]": _SAFE_RATINGS,
+                  "hasAvailableChapters": "true", **extra}
+    if included_ids:
+        base["includedTags[]"] = included_ids
+
+    head = _get("/manga", {**base, "limit": 1})
+    total = int(head.get("total") or 0)
+    if total <= 0:
+        return None
+    # MangaDex caps offset+limit at 10_000; stay inside it.
+    span = min(total, 10_000 - 1)
+    offset = _random.randrange(span)
+    d = _get("/manga", {**base, "limit": 1, "offset": offset})
+    rows = d.get("data") or []
+    if rows:
+        return rows[0]
+    # Offset raced past the end (the set shrank between calls) — take the
+    # first row rather than reporting a spurious "nothing matched".
+    rows = (_get("/manga", {**base, "limit": 1}).get("data") or [])
+    return rows[0] if rows else None
+
+
 async def manga_random_fn(args, *, ctx=None):
     tag = (args.get("tag") or "").strip()
     type_filter = (args.get("type") or "any").strip().lower()
     if type_filter not in _VALID_TYPES:
         type_filter = "any"
     try:
-        # Resolve both the user tag and the implicit type filter into one
-        # includedTags[] list — MangaDex ANDs all of them.
+        # Resolve both the user tag and the implicit type filter. Tags go
+        # into one includedTags[] list (MangaDex ANDs them); the type may
+        # also contribute originalLanguage[].
         included_ids: list[str] = []
+        extra: dict = {}
         if tag or type_filter != "any":
             tmap = await asyncio.to_thread(_tag_map)
         else:
@@ -625,10 +713,29 @@ async def manga_random_fn(args, *, ctx=None):
                         f"{len(tmap)}, e.g. {', '.join(sorted(tmap)[:12])}")
             included_ids.append(tid)
         if type_filter != "any":
-            for tid in _type_to_tag_ids(type_filter, tmap):
+            try:
+                extra = _type_params(type_filter, tmap)
+            except TypeFilterUnavailable as e:
+                return f"❌ can't filter by type={type_filter!r}: {e}"
+            for tid in extra.pop("includedTags[]", []):
                 if tid not in included_ids:
                     included_ids.append(tid)
-        if included_ids:
+        if extra:
+            # /manga/random does NOT accept originalLanguage — it 400s with
+            # "The property originalLanguage is not defined and the
+            # definition does not allow additional properties". So for any
+            # origin-scoped type (manhwa/manhua/manga/webtoon) we roll our
+            # own random: page the /manga list with a random offset and
+            # pick one row. Verify before "simplifying" this back:
+            #   curl -s -o /dev/null -w '%{http_code}\n' \
+            #     'https://api.mangadex.org/manga/random?originalLanguage[]=ko'
+            m = await asyncio.to_thread(
+                _random_from_list, included_ids, extra)
+            if m is None:
+                return (f"❌ nothing to pick from for type={type_filter!r}"
+                        + (f" + tag {tag!r}" if tag else ""))
+            d = {"data": m}
+        elif included_ids:
             d = await asyncio.to_thread(_get, "/manga/random", {
                 "contentRating[]": _SAFE_RATINGS,
                 "includedTags[]": included_ids})

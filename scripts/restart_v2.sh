@@ -40,4 +40,12 @@ if [ -f "$HOME/.no_telegram" ]; then
     echo "restart_v2: ~/.no_telegram set — Telegram bot disabled (infra up)."
     exit 0
 fi
-exec python3 -u main_v2.py
+# Hand off to the same launcher systemd uses (zara-telegram.service ->
+# zara-run.sh). It sources BOTH .agent_env files and runs the venv
+# interpreter. This line used to be `exec python3 -u main_v2.py`, which
+# ran the SYSTEM python -- telethon is only installed in .venv, so every
+# restart through this script died instantly with
+# `ModuleNotFoundError: No module named telethon` (15 of them in
+# ~/agent_v2.log). Keep the delegation: duplicating the launch command
+# here is what let the two drift apart.
+exec /usr/local/bin/zara-run.sh main_v2

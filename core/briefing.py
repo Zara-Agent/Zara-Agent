@@ -159,9 +159,14 @@ def _feed(kind: str, limit: int) -> list[str]:
         return []
 
 
-def shared_sections() -> list[tuple[str, list[str]]]:
+def shared_sections(surface: str = "default") -> list[tuple[str, list[str]]]:
     """The briefing body both surfaces share, as (title, lines) pairs.
-    Empty sections are dropped."""
+    Empty sections are dropped.
+
+    `surface` identifies the caller ("telegram", "discord", ...) so the
+    site-status delta is tracked per surface instead of being consumed by
+    whichever briefing happens to render first.
+    """
     out = []
     for title, lines in (
         ("Top job matches (new)", _jobs(3)),
@@ -174,25 +179,65 @@ def shared_sections() -> list[tuple[str, list[str]]]:
         ("r/developersIndia", _feed("community", 2)),
         ("Overnight self-work (Zara improved her own code)",
          _feed("selfimprove", 2)),
-        ("Site status (manga/manhwa/trendshift)", _site_monitor_lines()),
+        ("Site status (manga/manhwa/trendshift)", _site_monitor_lines(surface)),
     ):
         if lines:
             out.append((title, lines))
     return out
 
 
-def _site_monitor_lines() -> list[str]:
-    """One line per known site, plus a delta if anything changed since
-    the last briefing was rendered.
+def _briefing_marks_path():
+    """Where each surface's 'I last rendered the site delta at' timestamp
+    lives. Deliberately NOT site_monitor.json: that file is owned by
+    cron.site_monitor.tick(), and having the briefing read-modify-write it
+    meant a tick landing mid-render silently clobbered the fresh probe
+    results with the stale copy the briefing had loaded."""
+    import os
+    from pathlib import Path as _Path
+    base = os.environ.get("AGENT_DATA_DIR") or str(_Path.home() / ".agent_data")
+    return _Path(base) / "briefing_marks.json"
 
-    Reads the cron/site_monitor state file directly so this can run in
-    either Telegram's cron/morning.py or Discord's morning pass without
-    a circular import. Never raises — the briefing just skips the
-    section on any failure.
+
+def _load_marks() -> dict:
+    import json as _json
+    try:
+        p = _briefing_marks_path()
+        return _json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except Exception:
+        return {}
+
+
+def _save_mark(surface: str, ts: float) -> None:
+    import json as _json
+    try:
+        p = _briefing_marks_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        marks = _load_marks()
+        marks[surface] = ts
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(_json.dumps(marks, indent=1), encoding="utf-8")
+        tmp.replace(p)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("briefing: could not persist mark for %s: %s", surface, e)
+
+
+def _site_monitor_lines(surface: str = "default") -> list[str]:
+    """One line per known site, plus a delta of anything that changed since
+    THIS surface last rendered the section.
+
+    `surface` matters: Discord's briefing runs at 08:00 and Telegram's at
+    08:30 off the same shared_sections(). With a single shared marker the
+    first surface to render consumed the delta and the second showed none
+    — so the site changes only ever reached one of the two briefings.
+    Each surface now keeps its own high-water mark in a separate file.
+
+    Reads cron/site_monitor's state read-only, so this can run in either
+    surface without a circular import. Never raises — the briefing just
+    skips the section on any failure.
     """
     import time as _time
     try:
-        from cron.site_monitor import _load_state, _save_state
+        from cron.site_monitor import _load_state
         state = _load_state()
         sites = state.get("sites") or []
         if not sites:
@@ -201,22 +246,18 @@ def _site_monitor_lines() -> list[str]:
         for s in sites:
             mark = "✓" if s.get("status") == "ok" else "✗"
             lines.append(f"{mark} {s.get('name', '?')}")
-        last_briefing = float(state.get("last_briefing_at") or 0.0)
+        last_seen = float(_load_marks().get(surface) or 0.0)
         changes = [c for c in (state.get("recent_changes") or [])
-                   if float(c.get("ts", 0)) > last_briefing]
+                   if float(c.get("ts", 0)) > last_seen]
         if changes:
             bits = []
-            for c in changes[-6:]:  # cap to most-recent 6 to keep the line short
-                site = c.get("site", "?")
-                kind = c.get("kind", "?")
-                bits.append(f"{site} {kind}")
+            for c in changes[-6:]:  # cap to keep the line short
+                bits.append(f"{c.get('site', '?')} {c.get('kind', '?')}")
             lines.append("• since last briefing: " + ", ".join(bits))
-        # Stamp the briefing time so the next render only shows NEW changes.
-        state["last_briefing_at"] = _time.time()
-        try:
-            _save_state(state)
-        except Exception:
-            pass
+            # Only advance the mark when we actually showed the changes.
+            # Stamping unconditionally would silently skip a delta that
+            # arrived between this render and the next.
+            _save_mark(surface, _time.time())
         return lines
     except Exception as e:  # noqa: BLE001
         logger.debug("briefing: site_monitor lines failed: %s", e)
@@ -420,10 +461,14 @@ async def _ai_news_bullets(gateway=None) -> str:
 
 
 async def compose_briefing(*, gateway=None, reflection: str = "",
-                           include_news: bool = True):
+                           include_news: bool = True,
+                           surface: str = "default"):
     """Build the unified morning briefing. Returns (intro, sections): intro is
     the warm Hinglish greeting, sections is an ordered list of (title, body)
-    tuples. Both Telegram and Discord render this identically."""
+    tuples. Both Telegram and Discord render this identically.
+
+    `surface` is passed through to shared_sections so each surface keeps
+    its own site-status high-water mark."""
     import asyncio
     loop = asyncio.get_event_loop()
     weather = await loop.run_in_executor(None, weather_line)
@@ -435,7 +480,7 @@ async def compose_briefing(*, gateway=None, reflection: str = "",
         loop.run_in_executor(None, overnight_results),
         loop.run_in_executor(None, calendar_today),
         loop.run_in_executor(None, github_summary),
-        loop.run_in_executor(None, shared_sections),
+        loop.run_in_executor(None, shared_sections, surface),
         _ai_news_bullets(gateway) if include_news else _noop_str(),
     )
     sections = []

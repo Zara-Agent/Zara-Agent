@@ -905,6 +905,85 @@ def test_handle_user_message_langgraph_primary_returns_langgraph_when_ok():
         cfg_mod.ZARA_LANGGRAPH_SHADOW = saved_shadow
 
 
+def test_handle_user_message_does_not_run_both_engines():
+    """The c6faa9b regression guard.
+
+    That commit ran the legacy loop unconditionally and then tried
+    langgraph on top, so a healthy PRIMARY=1 turn executed BOTH engines —
+    every tool call twice (duplicate file sends, duplicate memory writes),
+    double latency, double tokens. It escaped notice only because `daren`
+    isn't installed on the Pi, so langgraph always died at import.
+
+    Here langgraph SUCCEEDS, so the legacy loop must never be entered.
+    """
+    import core.config as cfg_mod
+    saved_primary = cfg_mod.ZARA_LANGGRAPH_PRIMARY
+    saved_shadow = cfg_mod.ZARA_LANGGRAPH_SHADOW
+    cfg_mod.ZARA_LANGGRAPH_PRIMARY = True
+    cfg_mod.ZARA_LANGGRAPH_SHADOW = False
+    try:
+        cfg = GatewayConfig(model="test", data_dir=Path(tempfile.mkdtemp()))
+        async def llm(req):
+            return LLMResponse(content="legacy reply")
+        gw = Gateway(cfg, llm)
+
+        legacy_runs = []
+        real_run_turn = gw.loop.run_turn
+        async def _counting_run_turn(*a, **kw):
+            legacy_runs.append(1)
+            return await real_run_turn(*a, **kw)
+        gw.loop.run_turn = _counting_run_turn  # type: ignore[assignment]
+
+        from gateway.agent_loop import TurnResult
+        async def _ok(*a, **kw):
+            return TurnResult(assistant_text="daren reply", tool_calls=[],
+                              rounds=1, duration_ms=10)
+        gw._run_turn_langgraph = _ok  # type: ignore[assignment]
+
+        result = asyncio.run(gw.handle_user_message(chat_id=97, text="ping"))
+        assert result.assistant_text == "daren reply"
+        assert legacy_runs == [], (
+            f"legacy loop ran {len(legacy_runs)}x alongside a healthy "
+            "langgraph — tool side effects would fire twice")
+    finally:
+        cfg_mod.ZARA_LANGGRAPH_PRIMARY = saved_primary
+        cfg_mod.ZARA_LANGGRAPH_SHADOW = saved_shadow
+
+
+def test_handle_user_message_runs_legacy_exactly_once_on_langgraph_failure():
+    """The complement: when langgraph dies the legacy loop must run — but
+    only once, not once per engine attempt."""
+    import core.config as cfg_mod
+    saved_primary = cfg_mod.ZARA_LANGGRAPH_PRIMARY
+    saved_shadow = cfg_mod.ZARA_LANGGRAPH_SHADOW
+    cfg_mod.ZARA_LANGGRAPH_PRIMARY = True
+    cfg_mod.ZARA_LANGGRAPH_SHADOW = False
+    try:
+        cfg = GatewayConfig(model="test", data_dir=Path(tempfile.mkdtemp()))
+        async def llm(req):
+            return LLMResponse(content="legacy reply")
+        gw = Gateway(cfg, llm)
+
+        legacy_runs = []
+        real_run_turn = gw.loop.run_turn
+        async def _counting_run_turn(*a, **kw):
+            legacy_runs.append(1)
+            return await real_run_turn(*a, **kw)
+        gw.loop.run_turn = _counting_run_turn  # type: ignore[assignment]
+
+        async def _boom(*a, **kw):
+            raise RuntimeError("No module named 'daren' (simulated)")
+        gw._run_turn_langgraph = _boom  # type: ignore[assignment]
+
+        result = asyncio.run(gw.handle_user_message(chat_id=96, text="ping"))
+        assert result.assistant_text == "legacy reply"
+        assert len(legacy_runs) == 1, \
+            f"legacy loop ran {len(legacy_runs)}x, expected exactly 1"
+    finally:
+        cfg_mod.ZARA_LANGGRAPH_PRIMARY = saved_primary
+        cfg_mod.ZARA_LANGGRAPH_SHADOW = saved_shadow
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------

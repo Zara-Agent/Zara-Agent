@@ -36,7 +36,6 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +48,17 @@ logger = logging.getLogger(__name__)
 # tiny limit=1 query; the reader site doesn't, so we just GET the home.
 # AniList uses graphql.anilist.co (small public introspection OK).
 
+# `method`/`json` are optional; GET with no body is the default. AniList is
+# a GraphQL endpoint: a GET returns 404 forever, which had it permanently
+# and falsely reported as "down" (state file showed last_ok=0.0 since the
+# very first tick). It needs a POST with a query body.
 _SITES: list[dict] = [
     {"name": "MangaDex API",    "url": "https://api.mangadex.org/manga?limit=1"},
     {"name": "MangaDex reader", "url": "https://mangadex.org/"},
     {"name": "MangaUpdates",    "url": "https://api.mangaupdates.com/v1"},
     {"name": "TrendShift",      "url": "https://trendshift.io/"},
-    {"name": "AniList",         "url": "https://graphql.anilist.co/"},
+    {"name": "AniList",         "url": "https://graphql.anilist.co/",
+     "method": "POST", "json": {"query": "{__typename}"}},
 ]
 
 
@@ -62,7 +66,6 @@ _SITES: list[dict] = [
 # state file
 # ---------------------------------------------------------------------------
 
-_STORE_PATH = Path.home() / ".agent_data" / "site_monitor.json"
 _MAX_RECENT_CHANGES = 50          # rolling cap on state.recent_changes
 _PROBE_TIMEOUT_S = 10.0
 _PROBE_ATTEMPTS = 2                # one retry on a transient blip
@@ -91,14 +94,24 @@ def _load_state() -> dict:
         return empty
 
 
-def _save_state(state: dict) -> None:
-    """Atomic tmp+replace, same pattern as tools/anime_alerts._save."""
-    p = _path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False),
-                   encoding="utf-8")
-    tmp.replace(p)
+def _save_state(state: dict) -> bool:
+    """Atomic tmp+replace, same pattern as tools/anime_alerts._save.
+
+    Returns True on success. Never raises: tick() advertises that a bad
+    network (or here, a bad disk) cannot break the cron runner, and this
+    box does throw real disk I/O errors — the portfolio backfill hits
+    sqlite3.OperationalError on the same filesystem."""
+    try:
+        p = _path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(p)
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning("site_monitor: could not persist state: %s", e)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -109,14 +122,23 @@ def _save_state(state: dict) -> None:
 # while to_thread succeeds. Same gotcha that bit proactive.py.
 
 async def _probe_http_ok(url: str, *, timeout: float = _PROBE_TIMEOUT_S,
-                         attempts: int = _PROBE_ATTEMPTS) -> bool:
+                         attempts: int = _PROBE_ATTEMPTS,
+                         method: str = "GET",
+                         json_body: dict | None = None) -> bool:
     """Return True iff the URL returned HTTP 2xx within `timeout`. Retries
-    transient failures up to `attempts` times. Never raises."""
+    transient failures up to `attempts` times. Never raises.
+
+    `method`/`json_body` exist for endpoints that reject a bare GET —
+    graphql.anilist.co answers 404 to GET and 200 to a POSTed query."""
     import requests
     last = "no attempt"
     for i in range(attempts):
         try:
-            r = await asyncio.to_thread(requests.get, url, timeout=timeout)
+            if method.upper() == "POST":
+                r = await asyncio.to_thread(
+                    lambda: requests.post(url, json=json_body, timeout=timeout))
+            else:
+                r = await asyncio.to_thread(requests.get, url, timeout=timeout)
             if 200 <= r.status_code < 300:
                 return True
             last = f"HTTP {r.status_code}"
@@ -188,7 +210,9 @@ async def tick() -> str:
     client = _get_telethon_client()
 
     for site in _SITES:
-        up = await _probe_http_ok(site["url"])
+        up = await _probe_http_ok(site["url"],
+                                  method=site.get("method", "GET"),
+                                  json_body=site.get("json"))
         status = "ok" if up else "down"
         if up:
             ok_count += 1
@@ -220,19 +244,32 @@ async def tick() -> str:
                 "url": site["url"],
             })
 
-    # New site added to _SITES
+    # New site added to _SITES.
+    #
+    # `first_run` guards the cold-start case: with no prior state every
+    # site looks brand new, so a fresh install — or a state file that went
+    # missing or unparseable, which _load_state silently recovers from by
+    # returning an empty dict — would fire one "new site added" message per
+    # seed entry. Record them so the briefing can still show the initial
+    # list, but don't page Owner about sites he never saw us add.
+    first_run = not prev_known
     for name in added_names:
         site = next((s for s in _SITES if s["name"] == name), None)
         if not site:
             continue
-        text = f"📡 new site added to monitor list: {name} ({site['url']})"
-        await _send(client, text)
+        if not first_run:
+            await _send(
+                client,
+                f"📡 new site added to monitor list: {name} ({site['url']})")
         state.setdefault("recent_changes", []).append({
             "ts": time.time(),
             "site": name,
             "kind": "added",
             "url": site["url"],
         })
+    if first_run and added_names:
+        logger.info("site_monitor: first run — seeded %d sites, no alerts sent",
+                    len(added_names))
 
     # Site removed from _SITES (we don't tell Owner "removed" — only the
     # monitor list shape changed, which is our concern, not his)

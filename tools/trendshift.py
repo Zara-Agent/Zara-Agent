@@ -61,6 +61,16 @@ TRENDSHIFT_URL = os.environ.get(
     "TRENDSHIFT_URL", "https://trendshift.io").rstrip("/")
 TRENDSHIFT_TIMEOUT = float(os.environ.get("TRENDSHIFT_TIMEOUT", "15"))
 
+# Momentum window -> real site path. The daily list is the homepage; the
+# other two are /weekly and /monthly. An earlier version guessed
+# "trending" and "trending/monthly" — both 404, so `since=week|month` was
+# dead on arrival while the unit tests happily asserted those same wrong
+# paths. Re-verify before editing:
+#   for p in "" weekly monthly; do
+#     curl -s -o /dev/null -w "%{http_code} /$p\n" "https://trendshift.io/$p"
+#   done
+_SINCE_PATHS = {"today": "", "week": "weekly", "month": "monthly"}
+
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -98,117 +108,134 @@ def _get(path: str, timeout: float | None = None) -> dict:
         return {"_error": f"{type(e).__name__}: {e}", "_status": 0}
 
 
-# --- HTML parsing -----------------------------------------------------------
-# TrendShift's homepage is HTML, not a public JSON API. We parse the repo
-# cards directly. Each card looks like:
-#   <li class="repo-list-item">
-#     <a href="https://github.com/OWNER/REPO">
-#       <img alt="OWNER/REPO" />
-#       <span class="repo-name">REPO</span>
-#       <p class="repo-description">DESCRIPTION</p>
-#       <span class="repo-language">LANGUAGE</span>
-#       <span class="repo-stars">+123</span>
-#     </a>
-#   </li>
-# The exact class names have shifted between site revisions — match on the
-# stable structural cues (GitHub URL + adjacent text) instead.
+# --- payload parsing --------------------------------------------------------
+# trendshift.io is a Next.js app. The page ships NO trending markup — the
+# list is hydrated client-side from an RSC flight payload embedded as a
+# series of `self.__next_f.push([1,"<js-string>"])` calls. Scraping the
+# rendered HTML for <a href="github.com/..."> anchors (what this module
+# did before 2026-08-04) finds exactly two, both footer links belonging to
+# the site author, and would hand Owner `liweiyi88/onedump` as "trending".
+#
+# Inside the concatenated payload the data sits under an "initialData" key
+# as a plain JSON array of repo objects:
+#   {"id":..,"date":"2026-08-03T00:00:00Z","rank":1,"score":13475,
+#    "full_name":"owner/repo","language":"PowerShell",
+#    "repository_stars":15341,"repository_stars_gained":2111,
+#    "repository_forks":2279,"repository_description":"..."}
+# That is strictly richer than the old scrape could ever produce.
+#
+# Re-verify with:
+#   curl -s https://trendshift.io/ | grep -c '\\"full_name\\"'
 
-_REPO_HREF_RX = re.compile(
-    r'<a[^>]+href="(https://github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+))"',
-)
-_LANG_RX = re.compile(
-    r'class="[^"]*language[^"]*"[^>]*>\s*([^<]+?)\s*<', re.IGNORECASE,
-)
-_DESC_RX = re.compile(
-    r'class="[^"]*description[^"]*"[^>]*>\s*([^<]+?)\s*<', re.IGNORECASE,
-)
-_STAR_DELTA_RX = re.compile(
-    r'([+−-]\s*\d[\d,]*)\s*stars?\s*(today|this week|this month)',
-    re.IGNORECASE,
-)
+_PUSH_RX = re.compile(r'self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)')
+_INITIAL_DATA_KEY = '"initialData":'
 
 
-def _parse_trending_html(html: str, *, language: str | None = None,
-                         limit: int = 10, since: str = "today") -> list[dict]:
-    """Extract repo entries from a trendshift.io HTML page.
+def _flight_payload(html: str) -> str:
+    """Concatenate and unescape every __next_f flight chunk in the page.
 
-    `language` filters to repos with a matching `<language>` cell (case-
-    insensitive substring). `limit` caps the result. `since` controls
-    which bucket: 'today' is the default homepage; 'week' and 'month' go
-    to the period-specific pages.
-
-    Returns a list of dicts shaped for the model:
-      [{full_name, url, description, language, stars_today,
-        momentum_window}, ...]
-
-    Robust to markup shifts — if a regex misses, the field is "" rather
-    than the whole entry failing.
+    Each chunk's argument is a valid JSON string literal, so json.loads
+    handles the unescaping. Chunks that fail to decode are skipped rather
+    than aborting — a single malformed chunk shouldn't lose the rest.
     """
-    path = ""
-    if since == "week":
-        path = "trending"
-    elif since == "month":
-        path = "trending/monthly"
-    # For 'today' we just hit the homepage; for 'week'/'month' TrendShift
-    # has dedicated pages. If the page didn't change, the homepage scrape
-    # below still works for the daily bucket.
-
-    out: list[dict] = []
-    seen_full_names: set[str] = set()
-
-    # Walk the HTML one repo card at a time so description/language
-    # associations stay local to the card, not global.
-    # Naive but bounded: split on <a ...github.com/...> anchors.
-    for m in _REPO_HREF_RX.finditer(html):
-        full_name = f"{m.group(2)}/{m.group(3)}"
-        if full_name in seen_full_names:
+    parts: list[str] = []
+    for m in _PUSH_RX.finditer(html):
+        try:
+            parts.append(json.loads(m.group(1)))
+        except (json.JSONDecodeError, ValueError):
             continue
-        seen_full_names.add(full_name)
+    return "".join(parts)
 
-        # Look at the next ~1.5KB after the anchor for the surrounding
-        # description/language markup. Bound the chunk on the next card
-        # anchor or </li> so a sparse card doesn't pick up the next
-        # card's description. Bounded so a giant page can't OOM either.
-        start = m.end()
-        end = min(start + 1500, len(html))
-        next_card = _REPO_HREF_RX.search(html, start)
-        end_li = html.find("</li>", start)
-        cut_candidates = [end]
-        if next_card:
-            cut_candidates.append(next_card.start())
-        if end_li != -1:
-            cut_candidates.append(end_li)
-        end = min(cut_candidates)
-        chunk = html[start:end]
 
-        desc = ""
-        dm = _DESC_RX.search(chunk)
-        if dm:
-            desc = dm.group(1).strip()
+def _scan_json_array(text: str, start: int) -> str | None:
+    """Return the JSON array literal beginning at `text[start]` ('['),
+    tracking string state so brackets inside strings don't miscount.
+    None if it never closes."""
+    if start >= len(text) or text[start] != "[":
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        c = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return None
 
-        lang = ""
-        lm = _LANG_RX.search(chunk)
-        if lm:
-            lang = lm.group(1).strip()
 
-        stars = ""
-        sm = _STAR_DELTA_RX.search(chunk)
-        if sm:
-            stars = sm.group(1).strip()
-
-        if language:
-            # A language filter is meaningful only for cards that actually
-            # have a language cell — an empty cell is "unknown" and should
-            # be excluded so the filter is honest.
-            if not lang or language.lower() not in lang.lower():
+def _extract_repo_rows(html: str) -> list[dict]:
+    """Pull the raw repo dicts out of a trendshift page. [] if the payload
+    shape changed — callers must report that honestly, never fabricate."""
+    for blob in (_flight_payload(html), html):
+        if not blob:
+            continue
+        pos = 0
+        while True:
+            k = blob.find(_INITIAL_DATA_KEY, pos)
+            if k == -1:
+                break
+            pos = k + len(_INITIAL_DATA_KEY)
+            arr_start = pos
+            while arr_start < len(blob) and blob[arr_start] in " \t\r\n":
+                arr_start += 1
+            literal = _scan_json_array(blob, arr_start)
+            if not literal:
                 continue
+            try:
+                rows = json.loads(literal)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            rows = [r for r in rows
+                    if isinstance(r, dict) and r.get("full_name")]
+            if rows:
+                return rows
+    return []
 
+
+def _parse_trending(html: str, *, language: str | None = None,
+                    limit: int = 10, since: str = "today") -> list[dict]:
+    """Shape the extracted rows for the model.
+
+    `language` is a case-insensitive substring match against the repo's
+    language; rows with no language are excluded when a filter is set, so
+    the filter can't quietly pass unknowns through. `limit` caps the
+    result. Rows arrive pre-sorted by rank.
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    for r in _extract_repo_rows(html):
+        full_name = str(r.get("full_name") or "").strip()
+        if not full_name or full_name in seen:
+            continue
+        lang = str(r.get("language") or r.get("repository_language") or "").strip()
+        if language and (not lang or language.lower() not in lang.lower()):
+            continue
+        seen.add(full_name)
         out.append({
             "full_name": full_name,
-            "url": m.group(1),
-            "description": desc,
+            "url": f"https://github.com/{full_name}",
+            "description": str(r.get("repository_description") or "").strip(),
             "language": lang,
-            "stars_today": stars,
+            "rank": r.get("rank"),
+            "stars": r.get("repository_stars"),
+            "stars_gained": r.get("repository_stars_gained"),
+            "forks": r.get("repository_forks"),
+            "date": r.get("date"),
             "momentum_window": since,
         })
         if len(out) >= limit:
@@ -248,20 +275,16 @@ def trendshift_trending_fn(args, *, ctx) -> str:
         limit = 10
     limit = max(1, min(25, limit))
     since = (args.get("since") or "today").strip().lower()
-    if since not in ("today", "week", "month"):
+    if since not in _SINCE_PATHS:
         since = "today"
 
-    path = ""
-    if since == "week":
-        path = "trending"
-    elif since == "month":
-        path = "trending/monthly"
+    path = _SINCE_PATHS[since]
 
     body = _get(path)
     if "_error" in body:
         return (f"[error] trendshift fetch failed: {body['_error']} "
-                f"(status={body.get('_status')}). Try tencentdb_health-style "
-                "probe or just say the site is down.")
+                f"(status={body.get('_status')}). Tell Owner the site "
+                "looks down — do not invent a trending list.")
 
     html = body.get("_html", "")
     if not html:
@@ -271,8 +294,8 @@ def trendshift_trending_fn(args, *, ctx) -> str:
             "results": [],
         }, indent=2)
 
-    repos = _parse_trending_html(html, language=language,
-                                 limit=limit, since=since)
+    repos = _parse_trending(html, language=language,
+                            limit=limit, since=since)
     if not repos:
         return json.dumps({
             "_note": ("TrendShift returned HTML but no parseable repo cards. "

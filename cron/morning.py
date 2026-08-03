@@ -116,10 +116,10 @@ def _compose_raw(reflection: str, weather: str, reminders: list[str],
     return "\n\n".join(parts)
 
 
-def _shared_sections_safe() -> list[tuple[str, list[str]]]:
+def _shared_sections_safe(surface: str = "telegram") -> list[tuple[str, list[str]]]:
     try:
         from core.briefing import shared_sections
-        return shared_sections()
+        return shared_sections(surface)
     except Exception as e:
         logger.debug(f"morning: shared sections failed: {e}")
         return []
@@ -232,7 +232,8 @@ async def maybe_send(memory) -> str:
 
         from core.briefing import compose_briefing
         intro, sections = await compose_briefing(
-            gateway=_get_gateway(), reflection=reflection, include_news=True)
+            gateway=_get_gateway(), reflection=reflection, include_news=True,
+            surface="telegram")
         text = intro
         msg = f"\U0001F305 {intro}"
         for _title, _body in sections:

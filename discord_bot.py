@@ -1653,7 +1653,8 @@ async def _morning_briefing():
     except Exception:  # noqa: BLE001
         reflection = ""
     from core.briefing import compose_briefing
-    intro, sections = await compose_briefing(gateway=_gw, reflection=reflection)
+    intro, sections = await compose_briefing(gateway=_gw, reflection=reflection,
+                                             surface="discord")
     parts = [f"\U0001F305 {intro}",
              f"\U0001F4C5 {datetime.datetime.now().strftime('%A, %d %B %Y')}"]
     for _title, _body in sections:

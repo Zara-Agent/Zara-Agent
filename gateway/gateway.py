@@ -2956,21 +2956,24 @@ class Gateway:
             pass
 
         from core.config import ZARA_LANGGRAPH_PRIMARY, ZARA_LANGGRAPH_SHADOW
-        # Always run the legacy loop so PRIMARY=1 doesn't strand a turn
-        # when the langgraph engine is broken (e.g. daren package missing).
-        # Legacy result becomes the fallback if langgraph throws or returns
-        # None. (Cost: ~1 extra LLM call on PRIMARY=1 turns that succeed —
-        # acceptable insurance vs. the cryptic `'NoneType' object has no
-        # attribute 'rounds'` crash that a failed langgraph used to cause.)
-        legacy_result = await self.loop.run_turn(session, text, ctx=ctx)
+        # Exactly ONE engine answers a turn. Both variables are pre-bound so
+        # an import failure inside the try (the daren package is missing on
+        # the Pi — only `Daren` is exported since the 2026-08-03 rewrite)
+        # can't UnboundLocalError into the cryptic `'NoneType' object has no
+        # attribute 'rounds'` crash this whole block exists to prevent.
+        #
+        # Order matters. c6faa9b ran the legacy loop UNCONDITIONALLY and
+        # then tried langgraph on top, which meant every PRIMARY=1 turn
+        # executed both engines' tool calls: duplicate file sends, duplicate
+        # memory writes, double latency and double tokens. It only looked
+        # harmless because `daren` isn't installed here, so langgraph dies
+        # at import before it ever reaches an LLM call. Run one engine,
+        # fall back only when it actually failed.
         langgraph_result = None
+        legacy_result = None
 
-        # Pre-bind so an import/startup failure inside the try block (e.g.
-        # the daren package is missing on the Pi — only `Daren` is exported
-        # since the 2026-08-03 rewrite) can never UnboundLocalError the
-        # downstream `is not None` checks and bubble up as the cryptic
-        # `AttributeError: 'NoneType' object has no attribute 'rounds'`.
-        if ZARA_LANGGRAPH_PRIMARY or ZARA_LANGGRAPH_SHADOW:
+        async def _run_langgraph():
+            nonlocal langgraph_result
             try:
                 langgraph_result = await self._run_turn_langgraph(
                     session, text, ctx=ctx,
@@ -2981,35 +2984,52 @@ class Gateway:
                     "langgraph engine failed for chat=%s: %s", chat_id, e)
 
         if ZARA_LANGGRAPH_SHADOW:
+            # Shadow mode deliberately runs both so their outputs can be
+            # diffed. That double-executes tool side effects by design —
+            # it is an experiment mode, not something to leave on.
+            legacy_result = await self.loop.run_turn(session, text, ctx=ctx)
+            await _run_langgraph()
             if langgraph_result is not None:
                 self._log_langgraph_shadow_diff(chat_id, legacy_result, langgraph_result)
             result = legacy_result
         elif ZARA_LANGGRAPH_PRIMARY:
-            # Prefer langgraph when it ran cleanly, fall back to legacy.
-            result = langgraph_result if langgraph_result is not None else legacy_result
+            await _run_langgraph()
+            if langgraph_result is not None:
+                result = langgraph_result
+            else:
+                # langgraph threw or returned nothing. Re-run on legacy so
+                # the turn still gets answered. If langgraph managed to fire
+                # some tools before dying, those side effects may repeat —
+                # unavoidable in a fallback, and far rarer than the
+                # every-single-turn duplication this replaced.
+                logger.warning(
+                    "langgraph produced no result for chat=%s — falling "
+                    "back to the legacy loop", chat_id)
+                legacy_result = await self.loop.run_turn(session, text, ctx=ctx)
+                result = legacy_result
         else:
+            legacy_result = await self.loop.run_turn(session, text, ctx=ctx)
             result = legacy_result
 
         if result is None:
             # Last-resort safety: never let a None result leak past
-            # `handle_user_message`. The legacy loop is unconditional
-            # above, so this branch only fires if BOTH engines somehow
-            # returned None. Synthesize an honest AgentResult so the user
-            # gets a "sorry, internal error" reply instead of a 5-second
+            # `handle_user_message`. Only fires when the engine that ran
+            # returned None outright. Synthesize an honest TurnResult so
+            # the user gets a "sorry, internal error" reply instead of a
             # silence that looks like the bot ignored them.
             logger.error(
-                "handle_user_message: legacy loop returned None for "
+                "handle_user_message: no engine produced a result for "
                 "chat=%s — synthesizing error reply", chat_id,
             )
             from gateway.agent_loop import TurnResult as _AR
             result = _AR(
-                assistant_text=("Sorry — internal engine fault (legacy "
-                                "loop returned no result). Try again in "
-                                "a moment."),
+                assistant_text=("Sorry — internal engine fault (no result "
+                                "from either engine). Try again in a "
+                                "moment."),
                 tool_calls=[],
                 rounds=0,
                 duration_ms=0,
-                errors=["legacy_loop_returned_none"],
+                errors=["no_engine_result"],
             )
 
         # ---- delegation + memory + write-gate guards ----

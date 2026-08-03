@@ -3,9 +3,9 @@
 Covers:
   1. default-off behaviour: every entry point returns _disabled
   2. import + module-level config attrs
-  3. _parse_trending_html extracts repo cards from a real-looking HTML page
-  4. _parse_trending_html applies language filter + limit
-  5. _parse_trending_html is robust to markup shifts (missing fields → "")
+  3. _parse_trending extracts repo cards from a real-looking HTML page
+  4. _parse_trending applies language filter + limit
+  5. _parse_trending is robust to markup shifts (missing fields → "")
   6. _get returns an _error dict (not an exception) on connection refused
   7. _get returns an _error dict with status on 4xx/5xx
   8. trendshift_trending_fn builds the right path for week/month
@@ -45,43 +45,59 @@ def _free_port() -> int:
     return p
 
 
-_SAMPLE_HTML = """
-<html><body>
-<ul class="repo-list">
-  <li class="repo-list-item">
-    <a href="https://github.com/ownerA/cool-thing">
-      <img alt="ownerA/cool-thing" />
-      <span class="repo-name">cool-thing</span>
-      <p class="repo-description">A really nice thing</p>
-      <span class="repo-language">Python</span>
-      <span class="repo-stars">+123 stars today</span>
-    </a>
-  </li>
-  <li class="repo-list-item">
-    <a href="https://github.com/ownerB/other-thing">
-      <img alt="ownerB/other-thing" />
-      <span class="repo-name">other-thing</span>
-      <p class="repo-description">Built in Rust, ships fast</p>
-      <span class="repo-language">Rust</span>
-      <span class="repo-stars">+456 stars this week</span>
-    </a>
-  </li>
-  <li class="repo-list-item">
-    <a href="https://github.com/ownerC/typo">
-      <img alt="ownerC/typo" />
-    </a>
-  </li>
-  <li class="repo-list-item">
-    <a href="https://github.com/ownerD/webtoon-bot">
-      <img alt="ownerD/webtoon-bot" />
-      <p class="repo-description">Webtoon scraper in Go</p>
-      <span class="repo-language">Go</span>
-      <span class="repo-stars">+12 stars today</span>
-    </a>
-  </li>
-</ul>
-</body></html>
-"""
+# A trendshift.io page in its REAL shape: no trending markup at all, just
+# a Next.js RSC flight payload in `self.__next_f.push([1,"..."])` chunks
+# whose argument is a JSON string literal. The two <a href="github.com/...">
+# anchors below are footer links — deliberately present, because the old
+# scraper matched exactly those and reported them as "trending".
+def _flight_page(rows: list[dict], *, split: bool = True) -> str:
+    """Build a page embedding `rows` the way trendshift really does."""
+    inner = json.dumps({"initialData": rows}, ensure_ascii=False)
+    # The site wraps it in more RSC scaffolding; the leading `29:["$",...`
+    # prefix mimics that so the parser can't rely on the payload starting
+    # cleanly at the key.
+    payload = '29:["$","$L2a",null,' + inner + ']\n'
+    literal = json.dumps(payload)          # -> a JSON string literal
+    if split:
+        # Real pages break the payload across many push() calls.
+        mid = len(literal) // 2
+        head, tail = literal[:mid], literal[mid:]
+        chunks = (f'<script>self.__next_f.push([1,{head}"])</script>'
+                  f'<script>self.__next_f.push([1,"{tail}])</script>')
+    else:
+        chunks = f'<script>self.__next_f.push([1,{literal}])</script>'
+    return (
+        "<html><body>"
+        '<a href="https://github.com/liweiyi88/onedump">footer link</a>'
+        '<a href="https://github.com/liweiyi88/gosnakego">footer link</a>'
+        f"{chunks}"
+        "</body></html>"
+    )
+
+
+_ROWS = [
+    {"id": 1, "date": "2026-08-03T00:00:00Z", "rank": 1, "score": 13475,
+     "full_name": "ownerA/cool-thing", "language": "Python",
+     "repository_stars": 15341, "repository_stars_gained": 2111,
+     "repository_forks": 2279,
+     "repository_description": "A really nice thing"},
+    {"id": 2, "date": "2026-08-03T00:00:00Z", "rank": 2, "score": 9000,
+     "full_name": "ownerB/other-thing", "language": "Rust",
+     "repository_stars": 9244, "repository_stars_gained": 456,
+     "repository_forks": 100,
+     "repository_description": "Built in Rust, ships fast"},
+    {"id": 3, "date": "2026-08-03T00:00:00Z", "rank": 3, "score": 500,
+     "full_name": "ownerC/typo", "language": "",
+     "repository_stars": 12, "repository_stars_gained": 1,
+     "repository_forks": 0, "repository_description": ""},
+    {"id": 4, "date": "2026-08-03T00:00:00Z", "rank": 4, "score": 400,
+     "full_name": "ownerD/webtoon-bot", "language": "Go",
+     "repository_stars": 700, "repository_stars_gained": 12,
+     "repository_forks": 9,
+     "repository_description": "Webtoon scraper in Go"},
+]
+
+_SAMPLE_HTML = _flight_page(_ROWS)
 
 
 class _FakeUpstream(BaseHTTPRequestHandler):
@@ -175,50 +191,91 @@ def test_disabled_by_default_blocks_entry_point():
     assert "trendshift fetch failed" not in out
 
 
-def test_parse_trending_html_extracts_repo_cards():
+def test_parse_trending_extracts_repo_cards():
     os.environ["ZARA_TRENDSHIFT"] = "1"
     import importlib
     import tools.trendshift as t
     importlib.reload(t)
-    repos = t._parse_trending_html(_SAMPLE_HTML, limit=10, since="today")
-    assert len(repos) == 4
-    # First card sanity
+    repos = t._parse_trending(_SAMPLE_HTML, limit=10, since="today")
+    assert len(repos) == 4, repos
     a = repos[0]
     assert a["full_name"] == "ownerA/cool-thing"
     assert a["url"] == "https://github.com/ownerA/cool-thing"
     assert a["description"] == "A really nice thing"
     assert a["language"] == "Python"
-    assert a["stars_today"] == "+123"
+    assert a["rank"] == 1
+    assert a["stars"] == 15341
+    assert a["stars_gained"] == 2111
     assert a["momentum_window"] == "today"
-    # Rust entry
     assert repos[1]["language"] == "Rust"
-    assert repos[1]["stars_today"] == "+456"
-    # Card with minimal markup still appears (description/language empty)
+    assert repos[1]["stars_gained"] == 456
+    # A row with empty description/language still appears
     assert repos[2]["full_name"] == "ownerC/typo"
     assert repos[2]["description"] == ""
     assert repos[2]["language"] == ""
 
 
-def test_parse_trending_html_respects_language_filter():
+def test_parse_ignores_footer_github_anchors():
+    """The exact bug this parser replaced. The old regex scraper matched
+    <a href="github.com/..."> anchors, and the only ones on a real
+    trendshift page are the site author's two footer links — so it would
+    hand Owner `liweiyi88/onedump` as today's #1 trending repo."""
     os.environ["ZARA_TRENDSHIFT"] = "1"
     import importlib
     import tools.trendshift as t
     importlib.reload(t)
-    py_only = t._parse_trending_html(_SAMPLE_HTML, language="python",
+    names = {r["full_name"]
+             for r in t._parse_trending(_SAMPLE_HTML, limit=25, since="today")}
+    assert "liweiyi88/onedump" not in names
+    assert "liweiyi88/gosnakego" not in names
+
+
+def test_parse_handles_payload_split_across_push_chunks():
+    """Real pages break the flight payload over ~24 push() calls; the
+    array we want straddles them."""
+    os.environ["ZARA_TRENDSHIFT"] = "1"
+    import importlib
+    import tools.trendshift as t
+    importlib.reload(t)
+    for split in (True, False):
+        page = _flight_page(_ROWS, split=split)
+        repos = t._parse_trending(page, limit=25, since="today")
+        assert len(repos) == 4, f"split={split} -> {repos}"
+
+
+def test_parse_returns_empty_when_payload_shape_changes():
+    """No fabrication: an unrecognised page yields [], and the entry point
+    turns that into an explicit note rather than a plausible-looking list."""
+    os.environ["ZARA_TRENDSHIFT"] = "1"
+    import importlib
+    import tools.trendshift as t
+    importlib.reload(t)
+    for page in ("<html><body>nothing here</body></html>",
+                 '<script>self.__next_f.push([1,"not json at all"])</script>',
+                 '<script>self.__next_f.push([1,"{\\"initialData\\":[}"])</script>'):
+        assert t._parse_trending(page, limit=10, since="today") == []
+
+
+def test_parse_trending_respects_language_filter():
+    os.environ["ZARA_TRENDSHIFT"] = "1"
+    import importlib
+    import tools.trendshift as t
+    importlib.reload(t)
+    py_only = t._parse_trending(_SAMPLE_HTML, language="python",
                                      limit=10, since="today")
     assert all(r["language"].lower() == "python" for r in py_only)
     assert {r["full_name"] for r in py_only} == {"ownerA/cool-thing"}
-    go_only = t._parse_trending_html(_SAMPLE_HTML, language="go",
+    go_only = t._parse_trending(_SAMPLE_HTML, language="go",
                                      limit=10, since="today")
     assert {r["full_name"] for r in go_only} == {"ownerD/webtoon-bot"}
 
 
-def test_parse_trending_html_respects_limit():
+def test_parse_trending_respects_limit():
     os.environ["ZARA_TRENDSHIFT"] = "1"
     import importlib
     import tools.trendshift as t
     importlib.reload(t)
-    limited = t._parse_trending_html(_SAMPLE_HTML, limit=2, since="today")
+    limited = t._parse_trending(_SAMPLE_HTML, limit=2, since="today")
     assert len(limited) == 2
     assert limited[0]["full_name"] == "ownerA/cool-thing"
     assert limited[1]["full_name"] == "ownerB/other-thing"
@@ -291,10 +348,15 @@ def test_trending_routes_week_and_month_to_correct_paths():
         t.trendshift_trending_fn({"since": "week", "limit": 3}, ctx=None)
         t.trendshift_trending_fn({"since": "month", "limit": 3}, ctx=None)
         t.trendshift_trending_fn({"since": "today", "limit": 3}, ctx=None)
-        # week → /trending, month → /trending/monthly, today → /
+        # week → /weekly, month → /monthly, today → /.  The original
+        # version asserted /trending and /trending/monthly — both 404 on
+        # the real site, so this test passed while the feature was dead.
         paths = [p for _, p in svr.requests]
-        assert "/trending" in paths
-        assert "/trending/monthly" in paths
+        assert "/weekly" in paths, paths
+        assert "/monthly" in paths, paths
+        assert "/" in paths, paths
+        assert not any(p.startswith("/trending") for p in paths), \
+            f"/trending* 404s on the real site: {paths}"
         assert "/" in paths
     finally:
         _restore(saved)
@@ -425,6 +487,79 @@ def _run_all():
             print(tb)
         return 1
     return 0
+
+
+# ---------------------------------------------------------------------------
+# live contract (opt-in: ZARA_LIVE_CONTRACT=1)
+# ---------------------------------------------------------------------------
+# Every test above mocks the upstream, which is exactly why the original
+# module shipped green while being completely non-functional against the
+# real site. These hit trendshift.io for real.
+
+_LIVE = os.environ.get("ZARA_LIVE_CONTRACT") == "1"
+
+
+def test_live_all_since_paths_return_200():
+    if not _LIVE:
+        print("    (skipped — set ZARA_LIVE_CONTRACT=1)")
+        return
+    os.environ["ZARA_TRENDSHIFT"] = "1"
+    import importlib
+    import tools.trendshift as t
+    importlib.reload(t)
+    # Go through _get, not a bare urlopen — trendshift 403s the default
+    # python-urllib User-Agent, so a raw request would fail for a reason
+    # that has nothing to do with the path being right.
+    for since, path in t._SINCE_PATHS.items():
+        body = t._get(path)
+        assert "_error" not in body, (
+            f"since={since!r} -> /{path} failed: {body['_error']}")
+        assert body.get("_html"), f"since={since!r} -> /{path} returned no body"
+
+
+def test_live_homepage_still_carries_a_parseable_payload():
+    if not _LIVE:
+        print("    (skipped — set ZARA_LIVE_CONTRACT=1)")
+        return
+    os.environ["ZARA_TRENDSHIFT"] = "1"
+    import importlib
+    import tools.trendshift as t
+    importlib.reload(t)
+    body = t._get("")
+    assert "_html" in body, f"no html body: {body!r}"
+    repos = t._parse_trending(body["_html"], limit=25, since="today")
+    assert len(repos) >= 10, (
+        f"only parsed {len(repos)} repos from the live homepage — the "
+        "payload shape probably changed")
+    top = repos[0]
+    assert "/" in top["full_name"]
+    assert top["stars"], "no star count on the #1 repo"
+    assert top["description"], "no description on the #1 repo"
+    # The author's footer links must never show up as trending.
+    assert not any(r["full_name"].startswith("liweiyi88/") for r in repos)
+
+
+def test_live_windows_disagree():
+    """today/week/month must return genuinely different momentum numbers —
+    if they were identical, the `since` arg would be decorative."""
+    if not _LIVE:
+        print("    (skipped — set ZARA_LIVE_CONTRACT=1)")
+        return
+    os.environ["ZARA_TRENDSHIFT"] = "1"
+    import importlib
+    import tools.trendshift as t
+    importlib.reload(t)
+    gained = {}
+    for since in ("today", "month"):
+        out = json.loads(t.trendshift_trending_fn(
+            {"limit": 5, "since": since}, ctx=None))
+        gained[since] = {r["full_name"]: r["stars_gained"]
+                         for r in out.get("results", [])}
+        assert gained[since], f"no results for since={since}"
+    shared = set(gained["today"]) & set(gained["month"])
+    if shared:
+        assert any(gained["today"][k] != gained["month"][k] for k in shared), \
+            "daily and monthly report identical gains — wrong page?"
 
 
 if __name__ == "__main__":
