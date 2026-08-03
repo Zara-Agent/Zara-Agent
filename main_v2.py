@@ -716,7 +716,7 @@ async def run():
     # ── register the OLD handlers (so /commands work) ──────────────────────
     # Pass the v2 memory store so the v1 path also writes to the same
     # .memory/ directory (Phase 13).
-    register_handlers(client, channel_monitor, memory_store=gw_memory_store)
+    register_handlers(client, channel_monitor, memory_store=gw_memory_store, gateway=gw)
 
     # ── ADD: memory-layer TG handlers (/memory, /memory_recall) ──────────
     if gw_memory_store is not None:

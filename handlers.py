@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 # These are set by main.py before register_handlers() is called
 _channel_monitor: ChannelMonitor | None = None
 PROACTIVE_ENABLED_REF = {"value": True}   # mutable wrapper so handlers can toggle it
+# 2026-07-31: v2 Gateway instance, so /reset can clear the LIVE session
+# buffer (gw.sessions[chat_id]) — see reset_cmd below.
+_gateway_ref = None
 
 
 # ── auth decorator ────────────────────────────────────────────────────────────
@@ -40,9 +43,10 @@ def authorized(func):
 
 
 # ── handler registration ──────────────────────────────────────────────────────
-def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, memory_store=None):
-    global _channel_monitor
+def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, memory_store=None, gateway=None):
+    global _channel_monitor, _gateway_ref
     _channel_monitor = channel_monitor
+    _gateway_ref = gateway
 
     agent = AndroidAgent(memory_store=memory_store)
 
@@ -97,6 +101,15 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @authorized
     async def reset_cmd(event):
         agent.memory.clear(event.chat_id)
+        # 2026-07-31: agent.memory is the legacy v1 store, which the v2
+        # Gateway (the sole responder for real chat text — see this repo's
+        # CLAUDE.md "v1 kill") never reads. Clearing only that left the
+        # actual live conversation state — gw.sessions[chat_id]._turns —
+        # untouched, so /reset reported "Cleared" while the poisoned
+        # in-memory buffer kept feeding the model. Drop the real session too
+        # so the next message starts a genuinely fresh one.
+        if _gateway_ref is not None:
+            _gateway_ref.sessions.pop(event.chat_id, None)
         await event.reply("🗑️ Cleared")
 
     # ── /schedule ─────────────────────────────────────────────────────────────

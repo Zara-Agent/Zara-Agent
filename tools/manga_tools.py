@@ -370,6 +370,29 @@ def _chapters(manga_id: str, lang: str, limit: int, newest: bool) -> tuple[list[
     return d.get("data", []) or [], int(d.get("total") or 0)
 
 
+def _chapters_languages(manga_id: str, limit: int = 100) -> tuple[list[str], int]:
+    """Return the set of distinct translated languages this manga actually
+    has chapters in (sorted), plus the total chapter count. Used to tell
+    the user "this manhwa has [ko, es, fr] chapters, no English" instead
+    of silently shipping a Hindi/Spanish/etc. file.
+
+    Uses the same /feed endpoint as `_chapters` but pages through every
+    language (lang=""), capped at `limit` to keep the call bounded. The
+    cap is per-page; MangaDex returns 100 per page by default."""
+    d = _get(f"/manga/{manga_id}/feed", {
+        "order[chapter]": "asc",
+        "limit": max(1, min(limit, 100)),
+        "contentRating[]": _ALL_RATINGS,
+        "includeExternalUrl": 0,
+    })
+    langs: set[str] = set()
+    for c in d.get("data", []) or []:
+        code = (c.get("attributes", {}) or {}).get("translatedLanguage")
+        if code:
+            langs.add(code)
+    return sorted(langs), int(d.get("total") or 0)
+
+
 async def manga_chapters_fn(args, *, ctx=None):
     title = (args.get("title") or "").strip()
     if not title:
@@ -387,12 +410,20 @@ async def manga_chapters_fn(args, *, ctx=None):
         chs, total = await asyncio.to_thread(
             _chapters, m["id"], lang, limit, newest)
         if not chs and lang:
-            # No translation in the requested language is a real answer, but
-            # only after checking whether ANY language has it.
-            chs, total = await asyncio.to_thread(
-                _chapters, m["id"], "", limit, newest)
-            if chs:
-                lang = "any"
+            # No English (or other requested lang). Don't silently widen to
+            # "any" — that made Zara ship a Hindi/Spanish/etc. file when
+            # asked for English. List the actual languages instead.
+            alt_langs, _ = await asyncio.to_thread(
+                _chapters_languages, m["id"])
+            name = _title_of(m)
+            if not alt_langs:
+                return (f"📚 **{name}** — found it, but MangaDex has no "
+                        f"readable chapters uploaded.\n{_READER}{m['id']}")
+            langs = ", ".join(sorted(alt_langs))
+            return (f"📚 **{name}** — MangaDex pe '{lang}' ke chapters nahi "
+                    f"hain. Available languages: {langs}. "
+                    f"Pass `language=<code>` (e.g. `language=ko`) for one "
+                    f"of those.\n{_READER}{m['id']}")
     except Exception as e:
         return f"❌ chapter lookup failed: {e}"
 
@@ -402,7 +433,7 @@ async def manga_chapters_fn(args, *, ctx=None):
                 f"chapters uploaded.\n{_READER}{m['id']}")
 
     lines = [f"📚 **{name}** — {total} chapter(s)"
-             f"{' in ' + lang if lang and lang != 'any' else ''}",
+             f" in {lang}",
              f"{_READER}{m['id']}", ""]
     for c in chs:
         a = c.get("attributes", {}) or {}
@@ -833,12 +864,30 @@ async def manga_download_fn(args, *, ctx=None):
             return f"❌ no manga found matching {title!r}"
         chs, total = await asyncio.to_thread(_chapters, m["id"], lang, 100, False)
         if not chs and lang:
-            chs, total = await asyncio.to_thread(_chapters, m["id"], "", 100, False)
+            # Explicit fallback: don't widen to "any language" silently — that
+            # is how a manhwa request lands him a Hindi/Spanish/etc. chapter
+            # in the chat. Tell him what languages ARE available so he can
+            # pick one.
+            alt_langs, _ = await asyncio.to_thread(
+                _chapters_languages, m["id"])
+            if not alt_langs:
+                name_ = _title_of(m)
+                alt = await asyncio.to_thread(_mu_search, name_, 3)
+                if alt:
+                    return (f"❌ “{name_}” MangaDex pe readable chapters nahi hain — "
+                            f"file nahi bhej sakti.\n\nMangaUpdates pe mila:\n"
+                            + "\n".join(_mu_line(a) for a in alt[:2]))
+                return (f"❌ found “{name_}” but MangaDex has no readable "
+                        f"chapters for it — nothing to send.")
+            langs = ", ".join(sorted(alt_langs))
+            return (f"❌ “{_title_of(m)}” ke English chapters MangaDex pe nahi hain. "
+                    f"Available languages: {langs}. "
+                    f"Pass `language=<code>` (e.g. `language=ko` for Korean, "
+                    f"`language=es` for Spanish) to download in one of those.")
         if not chs:
-            # No MangaDex link here: it opens a page with nothing readable on
-            # it, which is the one case where the link is pure noise (he said
-            # so on 2026-07-30). Fall back to MangaUpdates so a dead end at
-            # least becomes "a chat message".
+            # Shouldn't reach here (lang="" fallback is removed above), but
+            # keep a guard so a future regression doesn't silently ship
+            # some other language.
             name_ = _title_of(m)
             alt = await asyncio.to_thread(_mu_search, name_, 3)
             if alt:
