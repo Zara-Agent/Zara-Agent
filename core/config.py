@@ -353,6 +353,15 @@ TENCENTDB_KNOWLEDGE_URL  = os.environ.get("TENCENTDB_KNOWLEDGE_URL",
 TENCENTDB_SERVICE_ID     = os.environ.get("TENCENTDB_SERVICE_ID", "zara").strip()
 TENCENTDB_TIMEOUT        = float(os.environ.get("TENCENTDB_TIMEOUT", "15"))
 
+# ── TrendShift.io tracker (live trending GitHub repos by momentum) ──
+# Off by default. When ZARA_TRENDSHIFT=1 the trendshift_trending skill becomes
+# active and the site_monitor cron probes trendshift.io alongside the other
+# content sites. Zero deps — stdlib urllib only. See tools/trendshift.py.
+ZARA_TRENDSHIFT    = os.environ.get("ZARA_TRENDSHIFT", "0") == "1"
+TRENDSHIFT_URL     = os.environ.get("TRENDSHIFT_URL",
+                                    "https://trendshift.io").rstrip("/")
+TRENDSHIFT_TIMEOUT = float(os.environ.get("TRENDSHIFT_TIMEOUT", "15"))
+
 # ── Ensure dirs exist ─────────────────────────────────────────────────────────
 EVOLVER_DIR = os.environ.get("EVOLVER_DIR", os.path.join(DATA_DIR, "evolver"))
 os.makedirs(EVOLVER_DIR, exist_ok=True)

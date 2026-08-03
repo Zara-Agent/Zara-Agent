@@ -174,10 +174,53 @@ def shared_sections() -> list[tuple[str, list[str]]]:
         ("r/developersIndia", _feed("community", 2)),
         ("Overnight self-work (Zara improved her own code)",
          _feed("selfimprove", 2)),
+        ("Site status (manga/manhwa/trendshift)", _site_monitor_lines()),
     ):
         if lines:
             out.append((title, lines))
     return out
+
+
+def _site_monitor_lines() -> list[str]:
+    """One line per known site, plus a delta if anything changed since
+    the last briefing was rendered.
+
+    Reads the cron/site_monitor state file directly so this can run in
+    either Telegram's cron/morning.py or Discord's morning pass without
+    a circular import. Never raises — the briefing just skips the
+    section on any failure.
+    """
+    import time as _time
+    try:
+        from cron.site_monitor import _load_state, _save_state
+        state = _load_state()
+        sites = state.get("sites") or []
+        if not sites:
+            return []
+        lines: list[str] = []
+        for s in sites:
+            mark = "✓" if s.get("status") == "ok" else "✗"
+            lines.append(f"{mark} {s.get('name', '?')}")
+        last_briefing = float(state.get("last_briefing_at") or 0.0)
+        changes = [c for c in (state.get("recent_changes") or [])
+                   if float(c.get("ts", 0)) > last_briefing]
+        if changes:
+            bits = []
+            for c in changes[-6:]:  # cap to most-recent 6 to keep the line short
+                site = c.get("site", "?")
+                kind = c.get("kind", "?")
+                bits.append(f"{site} {kind}")
+            lines.append("• since last briefing: " + ", ".join(bits))
+        # Stamp the briefing time so the next render only shows NEW changes.
+        state["last_briefing_at"] = _time.time()
+        try:
+            _save_state(state)
+        except Exception:
+            pass
+        return lines
+    except Exception as e:  # noqa: BLE001
+        logger.debug("briefing: site_monitor lines failed: %s", e)
+        return []
 
 
 # ── unified morning-briefing composer ────────────────────────────────────────

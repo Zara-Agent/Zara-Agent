@@ -504,6 +504,15 @@ def default_jobs() -> list[Job]:
             timeout_seconds=180.0,
             retry=RetryPolicy(max_attempts=2, backoff_seconds=60.0),
         ),
+        Job(
+            name="site_monitor",
+            schedule="@every 30m",
+            callable="cron.site_monitor:tick",
+            description="Probe known content sites (manga/manhwa/trendshift/anilist) and announce up/down/added transitions to Owner; state feeds the morning briefing's Site status section.",
+            timeout_seconds=120.0,
+            retry=RetryPolicy(max_attempts=1),
+            tags=["monitoring", "sites", "background"],
+        ),
     ]
 
 
