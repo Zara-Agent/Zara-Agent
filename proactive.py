@@ -256,6 +256,7 @@ class ProactiveMessenger:
 # ══════════════════════════════════════════════════════════════════════════════
 from pathlib import Path
 import json
+import os
 
 
 class ChannelMonitor:
@@ -437,10 +438,33 @@ class NightlyJobApplier:
        and compile Playwright bridge scripts.
     4. Delivers the scripts and a comprehensive application report straight to Owner's Telegram!
     """
-    STATE_FILE = Path.home() / ".nightly_applier_state.json"
+    # The run marker lives in AGENT_DATA_DIR (on /mnt, 916G) rather than
+    # $HOME (on /, a 6.9G SD card). On 2026-08-04 the root filesystem hit
+    # 100% and this write failed, which is what let the nightly run fire
+    # five times. Keeping state off the small volume removes the trigger;
+    # claiming-before-work below removes the fragility.
+    STATE_FILE = Path(
+        os.environ.get("AGENT_DATA_DIR") or str(Path.home())
+    ) / ".nightly_applier_state.json"
 
     def __init__(self):
         self._running = False
+        self._migrate_legacy_state()
+
+    def _migrate_legacy_state(self) -> None:
+        """Carry a pre-existing marker over from $HOME. Without this the
+        first run after the move would see an unclaimed night and fire a
+        duplicate on the very night of the upgrade."""
+        legacy = Path.home() / ".nightly_applier_state.json"
+        try:
+            if legacy.exists() and not self.STATE_FILE.exists() \
+                    and legacy.resolve() != self.STATE_FILE.resolve():
+                self.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+                self.STATE_FILE.write_text(legacy.read_text())
+                logger.info("nightly applier: migrated run marker %s -> %s",
+                            legacy, self.STATE_FILE)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("nightly applier: state migration failed: %s", e)
 
     def _load_state(self) -> dict:
         try:
@@ -450,11 +474,26 @@ class NightlyJobApplier:
             pass
         return {"last_run": ""}
 
-    def _save_state(self, state: dict):
+    def _save_state(self, state: dict) -> bool:
+        """Persist the run marker. Returns False if it could not be written.
+
+        This used to swallow every error. On 2026-08-04 the root filesystem
+        was 100% full, so the write failed silently on four consecutive
+        nightly runs — the marker never landed, every 30m tick thought the
+        night was still unclaimed, and the applier ran five times
+        (00:00, 00:30, 01:00, 01:30, 02:00), mailing a report each time.
+        A marker that cannot be written has to be loud.
+        """
         try:
-            self.STATE_FILE.write_text(json.dumps(state))
-        except Exception:
-            pass
+            self.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.STATE_FILE.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(state))
+            tmp.replace(self.STATE_FILE)
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.error("nightly applier: could not persist run marker to %s: %s",
+                         self.STATE_FILE, e)
+            return False
 
     async def tick(self):
         """One iteration of the nightly job applier.  Only does the
@@ -464,6 +503,15 @@ class NightlyJobApplier:
         Designed to be called by cron at e.g. @every 30m; the gating
         logic inside the tick keeps us from running more than once
         per night.
+
+        The night is CLAIMED BEFORE the work starts, not after it
+        finishes. The run searches four portals and drives the applier
+        sub-agent over two postings, which takes minutes and can raise
+        anywhere along the way; with the marker written only on success,
+        any failure meant the whole thing re-ran on the next 30m tick,
+        all night. This job sends mail and submits applications, so
+        repeats are not harmless — a missed night is much cheaper than
+        eight duplicate applications.
         """
         now = datetime.now()
         if not (0 <= now.hour < 4):
@@ -473,11 +521,28 @@ class NightlyJobApplier:
         if state.get("last_run") == today_str:
             return  # already ran tonight
 
+        # Re-entrancy guard. A run can outlast the 30m tick interval, and
+        # `_running` existed on this class but was never checked — every
+        # other loop in this module uses it.
+        if self._running:
+            logger.info("nightly applier: previous run still in progress, skipping")
+            return
+
+        # Claim the night up front. If the marker can't be persisted we
+        # must NOT proceed: the next tick would find the night unclaimed
+        # and start all over again, which is exactly tonight's bug.
+        state["last_run"] = today_str
+        if not self._save_state(state):
+            logger.error("nightly applier: refusing to run — the run marker "
+                         "could not be saved, so this would repeat every tick")
+            return
+
         logger.info(f"🌙 Starting Nightly Job Application run for {today_str}...")
         owner_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else None
         if not telethon_client or not owner_id:
             return
 
+        self._running = True
         try:
             await telethon_client.send_message(
                 owner_id,
@@ -502,9 +567,7 @@ class NightlyJobApplier:
                     owner_id,
                     f"🌙 **Nightly Search Report**\nNo new postings found tonight for `{role}` in `{loc}`."
                 )
-                state["last_run"] = today_str
-                self._save_state(state)
-                return
+                return  # night already claimed before the run started
 
             jobs_to_apply = jobs[:2]
 
@@ -557,15 +620,17 @@ class NightlyJobApplier:
             except Exception:
                 pass
 
-            state["last_run"] = today_str
-            self._save_state(state)
-
         except Exception as ex:
             logger.error(f"Nightly applier loop error: {ex}", exc_info=True)
             try:
                 await telethon_client.send_message(owner_id, f"❌ Nightly Job Applier Error: {ex}")
             except Exception:
                 pass
+        finally:
+            # Always release the re-entrancy guard, including on the error
+            # path — otherwise one crash would wedge the applier until the
+            # next process restart.
+            self._running = False
 
     async def run(self):
         self._running = True
