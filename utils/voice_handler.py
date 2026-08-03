@@ -1,22 +1,34 @@
 """voice_handler.py — gateway voice note pipeline.
 
-Handles incoming Telegram voice notes (OGG/Opus → WAV → Vosk STT) and
-optional voice replies (text → edge-tts/gTTS → OGG/Opus voice note).
+Handles incoming Telegram voice notes (OGG/Opus → WAV → STT) and optional
+voice replies (text → edge-tts/gTTS → OGG/Opus voice note).
 
 This module is intentionally separate from utils.py's VoiceHandler so the
 gateway path can depend on it without pulling in the legacy v1 code.
 
-Dependencies (Termux):
-    pip install vosk gtts edge-tts
-    pkg install ffmpeg
+Dependencies:
+    pip install faster-whisper vosk gtts edge-tts
+    apt install ffmpeg
 
-The Vosk model must be downloaded separately:
+STT is faster-whisper as of 2026-08-04; Vosk is the fallback. See the
+benchmark note above `transcribe_voice` for why. Whisper weights download
+themselves on first use into ZARA_WHISPER_CACHE (default
+/opt/zara-data/hf_cache — deliberately NOT on the root filesystem).
+
+The Vosk models, still used for fallback, are installed separately:
     wget https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
     unzip -d ~/vosk-model
+
+Env:
+    ZARA_STT_BACKEND    "whisper" (default) | "vosk"
+    ZARA_WHISPER_MODEL  "base" (default) — tiny/base/small benchmarked
+    ZARA_WHISPER_COMPUTE"int8" (default)
+    ZARA_WHISPER_CACHE  where the weights live
 """
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shlex
 import subprocess
@@ -105,8 +117,96 @@ def _recognize(wav_path: Path, model_path: str) -> tuple[str, float]:
         return "", 0.0
 
 
+# ── STT backend: faster-whisper (default) ───────────────────────────────────
+# Vosk was the original engine and is kept as a fallback, but it fails badly
+# on how Owner actually talks. Measured 2026-08-04 on four real voice notes
+# from VOICE_DIR, Pi 5 / 4 cores / int8:
+#
+#   "You know how much important are you for me like as a project?"
+#     vosk  (hybrid) -> "a chat message"   rtf 1.38
+#     whisper base   -> "You know how much important are you for me like
+#                        as a project?"                                rtf 0.67
+#
+# Vosk maps Hinglish onto confident-but-wrong Devanagari, and it is also
+# SLOWER than whisper base (rtf 0.74-1.38 vs 0.35-0.89). Whisper handles the
+# code-switching natively in one pass, so the two-model hybrid dance below is
+# unnecessary on this path.
+#
+# Model sizes benchmarked: tiny (rtf 0.17-0.45, drops words), base (the
+# default here), small (rtf 0.72-2.07 — over realtime on short clips, not
+# worth it on this hardware).
+
+_STT_BACKEND = os.environ.get("ZARA_STT_BACKEND", "whisper").strip().lower()
+_WHISPER_MODEL_SIZE = os.environ.get("ZARA_WHISPER_MODEL", "base").strip()
+_WHISPER_COMPUTE = os.environ.get("ZARA_WHISPER_COMPUTE", "int8").strip()
+# Keep model weights off the root filesystem — / is a 6.9G SD card that has
+# already hit 100% once. /mnt is the 916G disk.
+_WHISPER_CACHE = os.environ.get("ZARA_WHISPER_CACHE",
+                                "/opt/zara-data/hf_cache")
+
+_whisper_model = None
+_whisper_failed = False
+
+
+def _load_whisper():
+    """Return a cached WhisperModel, or None if unavailable.
+
+    Cached at module level on purpose: cold-loading `base` costs ~32s on the
+    Pi, which would land on the first voice note of every bot restart.
+    """
+    global _whisper_model, _whisper_failed
+    if _whisper_model is not None or _whisper_failed:
+        return _whisper_model
+    try:
+        from faster_whisper import WhisperModel
+        import time as _t
+        t0 = _t.time()
+        _whisper_model = WhisperModel(
+            _WHISPER_MODEL_SIZE, device="cpu",
+            compute_type=_WHISPER_COMPUTE, download_root=_WHISPER_CACHE)
+        logger.info("voice: whisper %s loaded in %.1fs (compute=%s)",
+                    _WHISPER_MODEL_SIZE, _t.time() - t0, _WHISPER_COMPUTE)
+    except Exception as e:  # noqa: BLE001
+        # Don't retry on every note — one failure means the dependency or
+        # the model download is broken, and Vosk still works.
+        _whisper_failed = True
+        logger.warning("voice: whisper unavailable (%s); falling back to vosk", e)
+    return _whisper_model
+
+
+def warm_stt() -> bool:
+    """Preload the STT model so the first voice note isn't charged the
+    ~32s cold start. Safe to call from a background thread at startup."""
+    return _load_whisper() is not None
+
+
+def _transcribe_whisper(audio_path: Path, lang: str) -> str:
+    """Transcribe with faster-whisper. "" if the model is unavailable."""
+    m = _load_whisper()
+    if m is None:
+        return ""
+    # "hybrid"/"auto" -> let whisper detect. It resolves Hinglish to `en` and
+    # transliterates the Hindi words, which is what the LLM wants to read.
+    language = lang if lang in ("en", "hi") else None
+    try:
+        segments, info = m.transcribe(str(audio_path), beam_size=1,
+                                      language=language, vad_filter=True)
+        text = " ".join(s.text for s in segments).strip()
+        logger.info("voice: [whisper/%s] lang=%s(%.2f) text=%r",
+                    _WHISPER_MODEL_SIZE, getattr(info, "language", "?"),
+                    getattr(info, "language_probability", 0.0), text[:60])
+        return text
+    except Exception as e:  # noqa: BLE001
+        logger.warning("voice: whisper transcribe failed: %s", e)
+        return ""
+
+
 def transcribe_voice(voice_path: Path, lang: str = "auto") -> str:
-    """Transcribe a voice note (OGG or WAV) using Vosk.
+    """Transcribe a voice note (OGG or WAV).
+
+    Uses faster-whisper by default and falls back to Vosk when whisper is
+    unavailable or returns nothing. Set ZARA_STT_BACKEND=vosk to force the
+    old engine. See the benchmark note above for why the default flipped.
 
     ``lang``:
       - "en" → English model only
@@ -122,6 +222,17 @@ def transcribe_voice(voice_path: Path, lang: str = "auto") -> str:
         if not _ogg_to_wav(voice_path, wav_path):
             logger.warning("voice: failed to convert %s to wav", voice_path)
             wav_path = voice_path  # try the original anyway
+
+    if _STT_BACKEND == "whisper":
+        text = _transcribe_whisper(wav_path, lang)
+        if text:
+            logger.info("voice: transcribed %d chars from %s (whisper)",
+                        len(text), voice_path.name)
+            return text
+        # Empty result: either whisper is unavailable, or it genuinely heard
+        # silence. Vosk is cheap enough to try before giving up.
+        logger.info("voice: whisper returned nothing for %s — trying vosk",
+                    voice_path.name)
 
     from core.config import VOSK_MODEL_PATH_HI
     en = str(VOSK_MODEL_PATH)

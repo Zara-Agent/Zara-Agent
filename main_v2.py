@@ -707,6 +707,19 @@ async def run():
     asyncio.create_task(start_webhook(app_state))
     threading.Thread(target=_start_tunnel, daemon=True).start()
 
+    # Preload the STT model off the event loop. Loading faster-whisper takes
+    # ~2s warm (~32s the very first time, when the weights still have to be
+    # downloaded); without this that lands on whichever voice note arrives
+    # first after a restart.
+    def _warm_stt():
+        try:
+            from utils.voice_handler import warm_stt
+            warm_stt()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("stt warmup failed: %s", e)
+
+    threading.Thread(target=_warm_stt, daemon=True).start()
+
     # ── German tutor (same as main.py) ──────────────────────────────────────
     # When cron is primary, german_tutor is one of the 7 jobs the runner
     # drives (via cron.jobs.tick_german_tutor) — don't also run its loop.
