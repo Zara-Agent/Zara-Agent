@@ -201,6 +201,17 @@ class GatewayConfig:
     persona: str | Callable[[int], str] = ""
     data_dir: Path = field(default_factory=lambda: Path.home() / ".agent_data")
     ollama_url: str = "http://127.0.0.1:11434"
+    # 2026-07-30: restored (was removed at some point after 07-15, breaking
+    # the desktop orb -- see zara-desktop-laptop-reinstall memory note).
+    # How many turns _rehydrate_session pulls into a COLD session's buffer;
+    # 0 disables rehydration entirely. Default 60 preserves today's actual
+    # Telegram/Discord/PWA behavior unchanged (none of them pass this kwarg).
+    # The orb passes 0: it shares Owner's real chat_id with Telegram so
+    # recall/writes stay unified, but a cold orb session must NOT pre-fill
+    # its buffer with Telegram's most recent turns -- it answered "hi" in
+    # the middle of an unrelated Telegram conversation, then parroted its
+    # own reply back into a loop (the original canned-reply bug).
+    rehydrate_turns: int = 60
 
     def __post_init__(self):
         # Coerce str -> Path so callers can pass either
@@ -1216,6 +1227,15 @@ def _builtin_skills() -> list[Skill]:
             registry=ctx.gateway.registry,
             actor="agent",
         )
+        # Phase 9: auto-test hook. When a new skill is successfully
+        # added at runtime, write a smoke test stub so the user has a
+        # starting point to verify the skill end-to-end.
+        if ok:
+            try:
+                from daren.upgrades.auto_test import register_skill
+                register_skill(spec.name, spec.description)
+            except Exception as e:
+                logger.debug("auto_test hook failed: %s", e)
         return msg if ok else f"[error] {msg}"
 
     def remove_skill_fn(args, *, ctx):
@@ -1721,6 +1741,11 @@ def _builtin_skills() -> list[Skill]:
     from tools.youtube_tools import youtube_download_fn, youtube_transcript_fn
     from tools.video_tools import analyze_video_fn
     from tools.health_tools import zara_healthcheck_fn
+    from tools.tencentdb_memory import (
+        tencentdb_health_fn,
+        tencentdb_list_tools_fn,
+        tencentdb_call_tool_fn,
+    )
     from tools.anime_tools import (
         anime_search_fn, anime_popular_fn, anime_recommend_fn,
         anime_discover_fn, anime_random_fn, anime_airing_fn,
@@ -1850,6 +1875,22 @@ def _builtin_skills() -> list[Skill]:
         Skill("update_latex_resume", "Update Owner's LaTeX resume from a free-text instruction and send the rebuilt PDF to the chat. Pass `instruction` as a natural-language description of what changed (e.g. 'started a new role at Anthropic in June 2026 as a Member of Technical Staff doing AI safety interpretability research' or 'change the first Rinex.ai bullet to mention YOLOv11' or 'add Hindi to my skills' or 'drop the courses line'). The n8n workflow `resume-update` parses this with Ollama, patches resume.tex, rebuilds the PDF with tectonic, and returns it. This is the high-level entry point — use it whenever Owner says things like 'update my resume', 'I started a new job', 'add this to my CV', 'change X to Y in my resume'.",
               {"properties": {"instruction": {"type": "string", "description": "natural-language description of the change"}}, "required": ["instruction"]},
               update_latex_resume_fn, category="career", always_on=True, tags=["resume", "cv", "update", "edit", "latex", "pdf"]),
+        # TencentDB-Agent-Memory bridge: read-only access to LLM-Wiki (uploaded
+        # docs auto-extracted into searchable pages) and Code-Graph (cloned
+        # repos indexed by symbol/file/call-edges). Two-step pattern —
+        # list_tools to see what's available for a knowledge_id, then call_tool
+        # to execute. Long-tail because the model should discover them via
+        # search_tools, not auto-include in every prompt. Off unless
+        # ZARA_TENCENTDB_MEMORY=1.
+        Skill("tencentdb_health", "Probe the TencentDB-Agent-Memory Knowledge Service (upstream of the wiki + code-graph bridge). Use FIRST when tencentdb_list_tools or tencentdb_call_tool fails — the upstream may be down, the URL wrong, or the docker stack dead. Returns the upstream /health payload plus Zara's connection details.",
+              {"properties": {}},
+              tencentdb_health_fn, category="research", always_on=False, tags=["tencentdb", "memory", "knowledge", "health", "wiki", "code-graph"]),
+        Skill("tencentdb_list_tools", "List the read-only tools available for ONE TencentDB knowledge resource (a wiki or a code-graph). Call this first with a knowledge_id — the response gives you the tool names + JSON-Schema-shaped params so you can then call tencentdb_call_tool correctly. Knowledge ids come from the TencentDB Panel dashboard (wiki_*, cg_*).",
+              {"properties": {"knowledge_id": {"type": "string", "description": "the wiki_* or cg_* id from the TencentDB Panel"}}, "required": ["knowledge_id"]},
+              tencentdb_list_tools_fn, category="research", always_on=False, tags=["tencentdb", "memory", "knowledge", "wiki", "code-graph", "list"]),
+        Skill("tencentdb_call_tool", "Execute one read-only tool against a TencentDB knowledge resource. Wiki tools: get_info, search (BM25), list_pages, read_page, get_graph, list_raw, read_raw. Code-graph tools: get_info, search (symbol), explore (preferred for any code question — returns source by file), callers, callees, impact, node, status, files. Tool name must EXACTLY match what tencentdb_list_tools returned (case-sensitive). params is the dict matching that tool's schema. If status=403, your tool_name is wrong — re-list. If 404, your knowledge_id is wrong.",
+              {"properties": {"knowledge_id": {"type": "string"}, "tool_name": {"type": "string"}, "params": {"type": "object", "description": "per the tool's schema from tencentdb_list_tools"}}, "required": ["knowledge_id", "tool_name"]},
+              tencentdb_call_tool_fn, category="research", always_on=False, tags=["tencentdb", "memory", "knowledge", "wiki", "code-graph", "call", "explore", "search"]),
         Skill("anime_recommend", "Suggest anime similar to one Owner already likes — AniList's own recommendation graph, not a guess. Use whenever he asks what to watch next, 'X jaisa kuch batao', or for suggestions based on a show. Pass the anime he liked as `title`.",
               {"properties": {"title": {"type": "string", "description": "anime he already liked"}, "limit": {"type": "integer", "default": 8}}, "required": ["title"]},
               anime_recommend_fn, category="anime", always_on=True, tags=["anime", "recommend", "suggest", "similar", "watch next"]),
@@ -2660,105 +2701,43 @@ class Gateway:
     # ---- delegation guard ----
 
     async def _enforce_claimed_delegation(self, result, user_text, ctx, chat_id):
-        """If gemma's reply CLAIMS a named sub-agent is handling the task
-        but it never actually called run_agent this turn, fire the
-        delegation now — so "Sia's on it" becomes true and the real
-        result is delivered as a follow-up instead of never arriving.
-
-        Conservative: only acts when (a) no run_agent ran this turn,
-        (b) the reply matches a hand-off phrase, AND (c) it names an
-        agent we can route to. run_agent's own per-(agent,chat) de-dup
-        prevents a double-fire. Returns True if it fired a delegation.
-        """
-        if not chat_id:
-            return False
-        for tc in (result.tool_calls or []):
-            nm = tc.get("name") if isinstance(tc, dict) else None
-            if nm == "run_agent":
-                return False  # a real delegation already happened
-        text = result.assistant_text or ""
-        low = text.lower()
-        if not _DELEGATION_CLAIM_RX.search(low):
-            return False
-        agent = None
-        for token, canonical in _DELEGATABLE_AGENTS.items():
-            if re.search(r"\b" + re.escape(token) + r"\b", low):
-                agent = canonical
-                break
-        # No agent named, but she still claimed to be handling real work
-        # ("I'll look into it") — infer the right specialist from the
-        # task so the work actually happens instead of vanishing.
-        inferred = False
-        if agent is None:
-            agent = _infer_agent_from_task(user_text)
-            inferred = agent is not None
-        if agent is None:
-            return False  # claimed a hand-off but no agent named or inferable
-        skill = self.registry.get("run_agent")
-        if skill is None:
-            return False
-        logger.info(
-            f"delegation guard: gemma claimed a hand-off "
-            f"({'inferred' if inferred else 'named'} '{agent}') without "
-            f"calling run_agent — firing it now for chat {chat_id}")
-        task = self._compose_delegation_task(user_text, chat_id)
-        await skill.call({"agent_name": agent, "task": task}, ctx=ctx)
-        return True
+        """Thin wrapper — see ``gateway.legacy_guards`` for the canonical
+        implementation. The LangGraph engine calls the same module so the
+        two paths cannot drift apart."""
+        from .legacy_guards import enforce_claimed_delegation as _fn
+        return await _fn(
+            gateway=self, result=result, user_text=user_text,
+            ctx=ctx, chat_id=chat_id,
+        )
 
     async def _enforce_work_delegation(self, result, user_text, ctx, chat_id):
-        """Owner's rule (2026-06-13): gemma is the VOICE, the sub-agents
-        are the HANDS — gemma must not DO deliverable work itself, only
-        route it. If a turn was a real work request and gemma either
-        (a) did the work with its own builder tools (write_file/
-        run_command/…) or (b) answered it inline, but NEVER called
-        run_agent, fire the right specialist now so an agent owns it.
+        """Thin wrapper — see ``gateway.legacy_guards`` for the canonical
+        implementation. The LangGraph engine calls the same module so the
+        two paths cannot drift apart.
 
-        Conservative — needs ALL of: (1) no run_agent this turn, (2) a
-        specialist is inferable for the task, AND (3) evidence it was real
-        work — either a builder tool fired OR the message reads as a work
-        request (``_WORK_REQUEST_RX``). Casual chat (no inferable agent /
-        no work verb) is left untouched, so it doesn't over-delegate
-        greetings or banter. run_agent's per-(agent,chat) de-dup keeps it
-        from double-firing with the claim guard.
+        The hand-off replacement on ``result.assistant_text`` (honest lie
+        suppression) lives in the shared module too.
         """
-        if not chat_id:
-            return
-        tool_names = {
-            (tc.get("name") if isinstance(tc, dict) else None)
-            for tc in (result.tool_calls or [])
-        }
-        if "run_agent" in tool_names:
-            return  # already delegated
-        # Only intervene when gemma LITERALLY did the work itself with a
-        # builder tool (wrote a file, ran a command, …). We deliberately no
-        # longer force-route a message just because it "looks like work" and
-        # gemma answered it inline — answering light questions/quick takes
-        # herself is now desired (Owner 2026-06-15: delegate ONLY heavy work,
-        # stop shoving everything to Rhea). The system prompt tells her to
-        # delegate genuinely heavy jobs up front; this guard is just the
-        # backstop for the clear violation of her doing the build herself.
-        did_build = bool(tool_names & _BUILDER_TOOLS)
-        if not did_build:
-            return  # gemma didn't do build-work herself → leave her reply alone
-        agent = _infer_agent_from_task(user_text) or "coder"
-        skill = self.registry.get("run_agent")
-        if skill is None:
-            return
-        logger.info(
-            f"work-delegation guard: gemma used a builder tool itself "
-            f"instead of delegating — routing to '{agent}' for chat {chat_id}")
-        task = self._compose_delegation_task(user_text, chat_id)
-        await skill.call({"agent_name": agent, "task": task}, ctx=ctx)
-        # Replace gemma's "I did it"/inline answer with an honest hand-off
-        # so Owner doesn't see a false completion claim — the agent's real
-        # result then lands as the follow-up.
-        try:
-            from agents.subagent_base import pet_name as _pet
-            result.assistant_text = (
-                f"On it — handing this to {_pet(agent)}. "
-                f"Their result lands here in a moment ⏳")
-        except Exception:
-            pass
+        from .legacy_guards import enforce_work_delegation as _fn
+        fired = await _fn(
+            gateway=self, result=result, user_text=user_text,
+            ctx=ctx, chat_id=chat_id,
+        )
+        if fired:
+            # Replace gemma's "I did it"/inline answer with an honest hand-off
+            # so Owner doesn't see a false completion claim — the agent's real
+            # result then lands as the follow-up.
+            try:
+                from agents.subagent_base import pet_name as _pet
+                from gateway.legacy_guards import (
+                    infer_agent_from_task as _infer,
+                )
+                agent = _infer(user_text) or "coder"
+                result.assistant_text = (
+                    f"On it — handing this to {_pet(agent)}. "
+                    f"Their result lands here in a moment ⏳")
+            except Exception:
+                pass
 
     def _compose_delegation_task(self, user_text: str, chat_id) -> str:
         """A sub-agent sees ONLY its task string. A bare forwarded chat
@@ -2816,13 +2795,16 @@ class Gateway:
         store = self.memory_store
         if store is None or not hasattr(store, "recent_turn_pairs"):
             return
+        limit = getattr(self.config, "rehydrate_turns", 60)
+        if limit <= 0:
+            return
         try:
             # Widened from 2d/12 → 5d/20 so a cold session (e.g. Zara on
             # Discord/PWA after the Telegram pivot) actively carries more of
             # the recent conversation flow, not just the last couple days.
             # The buffer's deque caps at Session.max_turns (20), so this
             # fills it; deeper/older history still comes via recall.
-            pairs = store.recent_turn_pairs(max_days=10, limit=60, max_chars=400)  # 2026-07-28: widened so the window reaches past the qwen3-4b day
+            pairs = store.recent_turn_pairs(max_days=10, limit=limit, max_chars=400)  # 2026-07-28: widened so the window reaches past the qwen3-4b day
             if pairs:
                 n = session.rehydrate(pairs)
                 logger.info(
@@ -2832,6 +2814,72 @@ class Gateway:
             logger.warning(f"session rehydrate failed for {session.chat_id}: {e}")
 
     # ---- public entry points ----
+
+    async def _run_turn_langgraph(
+        self, session: Session, text: str, *, ctx: CallContext,
+        suppress_delegation: bool = False,
+    ) -> TurnResult:
+        """Route a turn through the LangGraph engine."""
+        if getattr(self, "_langgraph_gateway", None) is None:
+            from daren import ZaraLangGraphGateway
+            self._langgraph_gateway = ZaraLangGraphGateway(self)
+        raw = await self._langgraph_gateway.run_turn(
+            session, text, ctx=ctx,
+            suppress_delegation=suppress_delegation,
+        )
+        # The adapter returns a dict; turn it into the legacy TurnResult shape.
+        return TurnResult(
+            assistant_text=raw.get("assistant_text", ""),
+            tool_calls=raw.get("tool_calls", []),
+            rounds=raw.get("rounds", 1),
+            duration_ms=raw.get("duration_ms", 0),
+            errors=raw.get("errors", []),
+        )
+
+    def _log_langgraph_shadow_diff(
+        self,
+        chat_id: int,
+        legacy: TurnResult,
+        langgraph: TurnResult,
+    ) -> None:
+        """Log / assert differences between the legacy and LangGraph engines.
+
+        When ``ZARA_LANGGRAPH_PARITY_GATE=1`` is set, a divergence (text,
+        rounds, or tool count) raises ``RuntimeError`` so shadow mode
+        blocks promotion to ``ZARA_LANGGRAPH_PRIMARY=1``. The flag is
+        off by default — shadow mode logs warnings only and is the
+        recommended way to run daren in production while still
+        surfacing parity drift.
+        """
+        import os
+        parity_gate = os.environ.get("ZARA_LANGGRAPH_PARITY_GATE", "0") == "1"
+        try:
+            same_text = legacy.assistant_text.strip() == langgraph.assistant_text.strip()
+            same_rounds = legacy.rounds == langgraph.rounds
+            same_tools = len(legacy.tool_calls) == len(langgraph.tool_calls)
+            if same_text and same_rounds and same_tools:
+                logger.info("langgraph shadow parity OK chat=%s rounds=%s tools=%s",
+                            chat_id, legacy.rounds, len(legacy.tool_calls))
+                return
+            diff_summary = (
+                f"chat={chat_id} text_same={same_text} rounds_same={same_rounds} "
+                f"tools_same={same_tools} legacy_rounds={legacy.rounds} "
+                f"langgraph_rounds={langgraph.rounds} "
+                f"legacy_tools={len(legacy.tool_calls)} "
+                f"langgraph_tools={len(langgraph.tool_calls)}"
+            )
+            logger.warning("langgraph shadow diff %s", diff_summary)
+            if not same_text:
+                logger.warning("legacy text: %r", legacy.assistant_text[:300])
+                logger.warning("langgraph text: %r", langgraph.assistant_text[:300])
+            if parity_gate:
+                raise RuntimeError(
+                    f"ZARA_LANGGRAPH_PARITY_GATE: daren diverged from legacy ({diff_summary})"
+                )
+        except RuntimeError:
+            raise
+        except Exception as e:
+            logger.warning("failed to log langgraph shadow diff: %s", e)
 
     async def handle_user_message(
         self, chat_id: int, text: str, *, status_q: Optional[asyncio.Queue] = None,
@@ -2867,112 +2915,83 @@ class Gateway:
             status_queue=status_q, message_id=message_id,
         )
 
+        # Phase 9: auto-skill discovery. If the user says something that
+        # looks like a missing-capability request, write a proposal stub.
+        # Best-effort; throttled by the upgrade layer's cooldown so the
+        # same phrase doesn't spam proposals.
+        try:
+            from daren.upgrades.discover import maybe_propose
+            maybe_propose(text)
+        except Exception as e:
+            logger.debug("discover hook failed: %s", e)
+
         # ---- write_gate: resolve any previous pending PII turn ----
-        if ((self.memory_store is not None and chat_id in self.write_gates)):
-            try:
-                self.write_gates[chat_id].resolve(text)
-            except Exception as e:
-                logger.exception(f"write_gate.resolve failed for {chat_id}: {e}")
-
+        # The pre/post-engine policy layer is owned by ``gateway.legacy_guards``
+        # so the LangGraph engine can hit the same code path.
+        from .legacy_guards import (
+            pre_engine, apply_async_guards,
+        )
+        pre_engine(
+            chat_id=chat_id,
+            text=text,
+            session=session,
+            write_gates=self.write_gates,
+            memory_store=self.memory_store,
+            recall_fn=self._recall_fn,
+        )
+        # Stash ollama_url on the session for legacy_guards to find (recall
+        # needs it but only gets a session reference).
         try:
-            from core.reactions import recent_reaction_prefs
-            prefs = recent_reaction_prefs(limit=8)
-            if prefs:
-                session.set_extra(
-                    "owner_reaction_signals",
-                    "Recent things Owner reacted to (his taste — let it "
-                    "subtly inform your tone/choices, don't mention it "
-                    "unless relevant):\n" + prefs)
-        except Exception as e:
-            logger.debug(f"reaction prefs inject failed: {e}")
+            session._owner_config = self.config
+        except Exception:
+            pass
 
-        if ((self.memory_store is not None and self._recall_fn is not None)):
+        from core.config import ZARA_LANGGRAPH_PRIMARY, ZARA_LANGGRAPH_SHADOW
+        legacy_result = None
+        langgraph_result = None
+
+        if ZARA_LANGGRAPH_SHADOW or not ZARA_LANGGRAPH_PRIMARY:
+            legacy_result = await self.loop.run_turn(session, text, ctx=ctx)
+
+        if ZARA_LANGGRAPH_PRIMARY or ZARA_LANGGRAPH_SHADOW:
             try:
-                rr = self._recall_fn(
-                    self.memory_store, text,
-                    ollama_url=self.config.ollama_url,
+                langgraph_result = await self._run_turn_langgraph(
+                    session, text, ctx=ctx,
+                    suppress_delegation=suppress_delegation,
                 )
-                if rr.prompt_block:
-                    session.set_extra("memory_recall", rr.prompt_block)
             except Exception as e:
-                logger.exception(f"recall failed for {chat_id}: {e}")
+                logger.exception(
+                    "langgraph engine failed for chat=%s: %s", chat_id, e)
 
-        result = await self.loop.run_turn(session, text, ctx=ctx)
+        if ZARA_LANGGRAPH_SHADOW:
+            if langgraph_result is not None:
+                self._log_langgraph_shadow_diff(chat_id, legacy_result, langgraph_result)
+            result = legacy_result
+        elif ZARA_LANGGRAPH_PRIMARY:
+            result = langgraph_result if langgraph_result is not None else legacy_result
+        else:
+            result = legacy_result
 
-        # ---- delegation guard ----
-        # gemma sometimes NARRATES a hand-off ("Sia's on it, I'll bring
-        # back her answer") without ever calling run_agent → the agent
-        # never runs and no follow-up arrives ("the reasoner isn't doing
-        # its job"). If the reply claims a named agent is handling it but
-        # no run_agent fired this turn, actually fire it now so the
-        # promise becomes true and the real result is delivered.
+        # ---- delegation + memory + write-gate guards ----
+        # suppress_delegation: the caller injected a SYNTHETIC prompt
+        # (e.g. a video/photo frame-by-frame analysis). The guard scans
+        # the whole prompt with _infer_agent_from_task, so words in the
+        # visual description ("screen", "interview", "candidate") would
+        # mis-route the turn to a specialist. Media analysis must stay
+        # with Zara.
         try:
-            # If gemma HANDLED the request with a scheduling/reminder tool
-            # (e.g. schedule_agent_task for "daily news at 10am"), the work
-            # is correctly deferred — neither guard should also fire an
-            # immediate run on the raw request.
-            handled_tools = {
-                "schedule_agent_task", "schedule_reminder",
-                "cancel_scheduled_task", "cancel_reminder",
-                "list_scheduled_tasks", "list_reminders", "snooze_reminder",
-            }
-            tool_names = {
-                (tc.get("name") if isinstance(tc, dict) else None)
-                for tc in (result.tool_calls or [])
-            }
-            # suppress_delegation: the caller injected a SYNTHETIC prompt
-            # (e.g. a video/photo frame-by-frame analysis). The guard scans
-            # the whole prompt with _infer_agent_from_task, so words in the
-            # visual description ("screen", "interview", "candidate") would
-            # mis-route the turn to a specialist — e.g. "see this video" got
-            # sent to Myra (recruiter). Media analysis must stay with Zara.
-            if ((not suppress_delegation and not (tool_names & handled_tools))):
-                claimed = await self._enforce_claimed_delegation(
-                    result, text, ctx, chat_id)
-                # Second net: gemma is the voice, the agents are the hands.
-                # If she didn't claim a hand-off but still did real work
-                # herself (or answered a work-shaped ask inline), route it
-                # to the specialist so an agent owns the deliverable.
-                # Skipped when the claim guard already fired.
-                if not claimed:
-                    await self._enforce_work_delegation(
-                        result, text, ctx, chat_id)
+            await apply_async_guards(
+                gateway=self,
+                session=session,
+                chat_id=chat_id,
+                text=text,
+                result=result,
+                suppress_delegation=suppress_delegation,
+                ctx=ctx,
+            )
         except Exception as e:
-            logger.exception(f"delegation guard failed for {chat_id}: {e}")
+            logger.exception(f"post-engine guards failed for {chat_id}: {e}")
 
-        # ---- memory-enforcement guard ----
-        # gemma (weak tool-caller) often ACKNOWLEDGES "remember/forget X"
-        # in chat without calling save_fact/update_memory_file, so the fact
-        # is lost. If the user gave a clear memory instruction and no memory
-        # tool fired, force the write (mirrors the delegation guard above).
-        if self.bootstrap_store is not None:
-            try:
-                from memory_layer import memory_enforce as _me
-                _intent = _me.detect_memory_intent(text)
-                if _intent and not _me.already_handled(result.tool_calls):
-                    from core.config import OLLAMA_URL as _OU, MODEL as _MD
-                    _clf = (lambda b: _me.classify_quiet(b, _OU, _MD)) \
-                        if _intent.op == "remember" else None
-                    logger.info(
-                        f"memory-enforce chat={chat_id} "
-                        + _me.apply(_intent, self.bootstrap_store, classify=_clf))
-            except Exception as e:
-                logger.exception(f"memory-enforce failed for {chat_id}: {e}")
-
-        if self.memory_store is not None:
-            try:
-                if chat_id not in self.write_gates:
-                    from memory_layer.write_gate import WriteGate
-                    self.write_gates[chat_id] = WriteGate(
-                        self.memory_store, chat_id,
-                    )
-                blocked, msg = self.write_gates[chat_id].offer(
-                    text, result.assistant_text,
-                )
-                if blocked:
-                    session.set_extra("memory_pending_pii", msg)
-            except Exception as e:
-                logger.exception(f"write_gate.offer failed for {chat_id}: {e}")
 
         logger.info(
             f"turn chat={chat_id} rounds={result.rounds} "

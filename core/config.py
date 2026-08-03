@@ -148,6 +148,16 @@ GMAIL_USER         = os.environ.get("GMAIL_EMAIL", "owner@mail.test")
 GMAIL_PASSWORD     = os.environ.get("GMAIL_APP_PASSWORD", "")
 SUMMARY_TO_EMAIL   = os.environ.get("SUMMARY_EMAIL", "")
 
+# ── LangGraph rebuild (default ON, coexisting) ──────────────────────────────
+# 1 = route turns through the new daren engine (default, Phase 5 cutover).
+# 0 = use the existing gateway.AgentLoop (kept as the hard escape hatch).
+# Shadow mode (ZARA_LANGGRAPH_SHADOW=1) runs BOTH and logs diffs without
+# changing the default path — useful when investigating parity regressions.
+# Set ZARA_LANGGRAPH_PRIMARY=0 to fall back to the legacy loop for a turn /
+# session without rebuilding.
+ZARA_LANGGRAPH_PRIMARY = os.environ.get("ZARA_LANGGRAPH_PRIMARY", "1") == "1"
+ZARA_LANGGRAPH_SHADOW  = os.environ.get("ZARA_LANGGRAPH_SHADOW",  "0") == "1"
+
 # ── Ollama / Models ───────────────────────────────────────────────────────────
 OLLAMA_URL          = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_GENERATE_URL = os.environ.get("OLLAMA_GENERATE_URL", "http://localhost:11434/api/generate")
@@ -332,6 +342,16 @@ NEEDLE_ROUTER_PATH = os.environ.get(
 NEEDLE_CONFIDENCE_THRESHOLD = float(
     os.environ.get("ZARA_NEEDLE_CONFIDENCE", "0.40")
 )
+
+# ── TencentDB-Agent-Memory bridge (read-only knowledge surfaces: LLM-Wiki + Code-Graph) ──
+# Off by default. To enable: set ZARA_TENCENTDB_MEMORY=1 + bring up the upstream
+# Knowledge Service (docker stack in /home/user/projects/tencentdb-agent-memory).
+# See tools/tencentdb_memory.py for the bridge contract.
+ZARA_TENCENTDB_MEMORY    = os.environ.get("ZARA_TENCENTDB_MEMORY", "0") == "1"
+TENCENTDB_KNOWLEDGE_URL  = os.environ.get("TENCENTDB_KNOWLEDGE_URL",
+                                          "http://localhost:8421/v3").rstrip("/")
+TENCENTDB_SERVICE_ID     = os.environ.get("TENCENTDB_SERVICE_ID", "zara").strip()
+TENCENTDB_TIMEOUT        = float(os.environ.get("TENCENTDB_TIMEOUT", "15"))
 
 # ── Ensure dirs exist ─────────────────────────────────────────────────────────
 EVOLVER_DIR = os.environ.get("EVOLVER_DIR", os.path.join(DATA_DIR, "evolver"))
