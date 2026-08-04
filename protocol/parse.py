@@ -91,6 +91,67 @@ def _spans_of_matches(text: str, matches: list[re.Match]) -> list[tuple[int, int
 _NAME_KEYS = ("name", "tool", "tool_name", "function_name", "recipient_name")
 _ARG_KEYS = ("arguments", "parameters", "args", "params", "arguments_json")
 
+# A tool name is always a bare identifier. Anything after it is the model
+# having welded the arguments onto the name.
+_IDENT_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Salvage "key": value pairs out of a broken tail.
+_KV_RX = re.compile(
+    r'"(\w+)"\s*:\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|null)')
+# Last-resort: a final "key":"value with no closing quote, which is how the
+# weld usually ends because the name string was truncated there.
+_UNTERMINATED_KV_RX = re.compile(r'"(\w+)"\s*:\s*"([^"]*)$')
+
+
+def _split_welded_name(name: str) -> tuple[str, dict | None]:
+    """Split a corrupted tool name into (clean_name, recovered_args).
+
+    Distinct from the glm-5.2 case handled below, where the name is a whole
+    JSON blob starting with '{'. Here the name STARTS valid and then runs on:
+
+        'list_directory\\n{"path": "."}'
+        'read_file","path":"zz_test_duration.py'
+
+    Both were seen live from glm-5.2 during a coder run (2026-08-05) and each
+    came back as `unknown tool: ...`, burning a verify round. Returns the
+    leading identifier plus whatever arguments can be recovered from the
+    tail (None if nothing usable), so a welded call still executes.
+    """
+    stripped = (name or "").strip()
+    m = _IDENT_RX.match(stripped)
+    if not m:
+        return name, None
+    clean = m.group(0)
+    if clean == stripped:
+        return clean, None            # already fine, nothing welded on
+    tail = stripped[m.end():]
+
+    # a complete JSON object in the tail is the best case
+    start, end = tail.find("{"), tail.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(tail[start:end + 1])
+            if isinstance(obj, dict):
+                return clean, obj
+        except Exception:
+            pass
+
+    # otherwise scrape whatever "key": value pairs survived
+    out: dict[str, Any] = {}
+    for k, v in _KV_RX.findall(tail):
+        try:
+            out[k] = json.loads(v)
+        except Exception:
+            out[k] = v.strip('"')
+    # The last value is often left unterminated, because the weld happened
+    # where the name string itself was cut off:
+    #   'read_file","path":"zz_test_duration.py'   <- no closing quote
+    # _KV_RX needs a closing quote, so that final pair would be lost.
+    if not out:
+        m2 = _UNTERMINATED_KV_RX.search(tail)
+        if m2:
+            out[m2.group(1)] = m2.group(2)
+    return clean, (out or None)
+
 
 def _coerce_args(args: Any) -> tuple[dict, str | None]:
     """Normalize an `arguments` value into a dict.
@@ -171,6 +232,16 @@ def _call_from_dict(obj: Any, raw: str, _depth: int = 0) -> ToolCall | None:
         if k in obj and obj[k] is not None:
             raw_args = obj[k]
             break
+
+    # The name may have the arguments welded onto it (see _split_welded_name).
+    # Recovered args only fill in when the call carried none of its own — an
+    # explicit arguments field always wins.
+    clean_name, welded_args = _split_welded_name(name)
+    if clean_name != name:
+        name = clean_name
+        if welded_args and not raw_args:
+            raw_args = welded_args
+
     args, err = _coerce_args(raw_args)
     if err:
         return ToolCall(name=name, arguments={}, raw=raw, ok=False, error=err)
