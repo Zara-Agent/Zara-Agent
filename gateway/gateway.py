@@ -2104,7 +2104,7 @@ def _builtin_skills() -> list[Skill]:
               {"properties": {"path": {"type": "string", "description": "path to the file to make downloadable"}}, "required": ["path"]},
               share_file_fn, category="messaging", always_on=True, tags=["download", "link", "file", "send", "share", "pwa"]),
 
-        Skill("run_agent", "Run a registered sub-agent (specialist worker) with a task, each on the model best suited to it. Common agents: 'coder' aka Rhea (code-tuned model — delegate ANY real software task: read/fix/refactor/write code, run & test it), 'reasoner' aka Sia (strong reasoning model — delegate HARD non-coding analysis, planning, trade-offs, logic/debugging questions, 'think carefully about X'), 'researcher' aka Zoya (deep web research), 'ml_intern' aka Nova (ML engineer — reads papers/model cards, designs fine-tunes, writes training scripts into finetune/), 'recruiter' aka Myra (technical resume scorer — reads a resume PDF, enriches with public GitHub signals, scores the candidate with evidence into recruiter_reports/; works for screening a candidate OR self-evaluating Owner's own resume), 'filesystem', 'job_hunter'. Use 'coder' for programming, 'reasoner' for hard thinking, rather than answering a tough one yourself. Pass the full task so the agent has context. HOW IT WORKS: the agent runs in the BACKGROUND and the tool returns IMMEDIATELY with a 'Started …' confirmation. The agent's real result (and any files) is delivered straight to this chat as a FOLLOW-UP message when it finishes — you do NOT relay it yourself. So after calling run_agent, just tell Owner the agent is on it (e.g. 'Rhea's on it, I'll bring back what she finds'); the answer will arrive on its own. NEVER invent the result, a fake status, or a guess at what the agent 'found' — the tool response only confirms the run STARTED, not what it produced. If Owner asks for an update before the follow-up lands, tell him it's still running.",
+        Skill("run_agent", "Run a specialist sub-agent, each on the model best suited to it. Agents: 'coder'/Rhea — ANY real software task (read, fix, refactor, write, run, test); 'reasoner'/Sia — hard non-coding analysis, planning, trade-offs, 'think carefully about X'; 'researcher'/Zoya — deep web research; 'ml_intern'/Nova — papers, model cards, fine-tunes, training scripts into finetune/; 'recruiter'/Myra — scores a resume PDF against public GitHub signals into recruiter_reports/ (screening someone OR self-evaluating Owner); 'filesystem'; 'job_hunter'. Delegate instead of answering a hard one yourself, and pass the full task for context. ASYNC: returns IMMEDIATELY with 'Started …'; the real result and files arrive in this chat as a FOLLOW-UP. Do NOT relay it, and NEVER invent a result, status, or guess at what the agent found — the response confirms only that the run STARTED. Just say the agent is on it ('Rhea's on it, I'll bring back what she finds'). If asked before the follow-up lands, say it's still running.",
               {"properties": {"agent_name": {"type": "string", "description": "snake_case agent name"}, "task": {"type": "string", "description": "the task description to pass to the agent"}, "after": {"type": "array", "items": {"type": "string"}, "description": "agents this one must WAIT for. Use when the task depends on other agents' output (e.g. 'once everyone is done, make a plan'): pass their names and this agent starts only after they finish, WITH their results included. Without it the agent runs immediately and will have nothing to work from."}}, "required": ["agent_name", "task"]},
               run_agent_fn, category="agents", always_on=True, tags=["subagent", "run", "delegate"]),
 
@@ -2183,21 +2183,16 @@ def _builtin_skills() -> list[Skill]:
               "be reminded ('remind me to drink water every 15 min', 'tell me "
               "to stretch every hour', 'every morning at 8 say good morning', "
               "'remind me at 11:11 to manifest'). YOU translate the timing "
-              "into the 'schedule' argument as a cron expression OR @every "
-              "alias: '@every 1m' (every minute — the FASTEST allowed, and "
-              "fully supported), '@every 15m' (every 15 min), '@every 2h' "
-              "(every 2 hours), '0 8 * * *' (daily 08:00), '11 11 * * *' "
-              "(daily 11:11), '0 9 * * 1' (Mondays 09:00). For a ONE-TIME "
-              "reminder use '@in 30m' / '@in 2h' / '@in 1d' (fires once after "
-              "that long) or '@at 17:00' / '@at 2026-06-09T17:00' (fires once "
-              "at that time, then deletes itself). The only thing you CANNOT "
-              "do is finer than one minute (e.g. every 10 seconds). "
-              "IMPORTANT: the reminder fires AUTOMATICALLY in the background "
-              "from now on — you do NOT keep a loop running yourself and you "
-              "do NOT need to do anything else. The tool returns 'reminder "
-              "set ✅' on success; when it does, tell the user it's set and "
-              "NEVER say you can't do reminders/timers or that you missed one. "
-              "It fires until the user cancels it with cancel_reminder.",
+              "into 'schedule' as cron OR an @every alias: '@every 1m' (the "
+              "FASTEST allowed), '@every 15m', '@every 2h', '0 8 * * *' "
+              "(daily 08:00), '0 9 * * 1' (Mondays 09:00). ONE-TIME: '@in "
+              "30m' / '@in 2h' / '@in 1d', or '@at 17:00' / '@at "
+              "2026-06-09T17:00' — fires once, then deletes itself. The only "
+              "thing you CANNOT do is finer than one minute. It then fires "
+              "AUTOMATICALLY in the background — you do NOT keep a loop "
+              "running or do anything further. On 'reminder set ✅' tell the "
+              "user it's set, and NEVER claim you can't do reminders/timers "
+              "or that you missed one. Runs until cancel_reminder.",
               {"properties": {
                   "schedule": {"type": "string", "description": "cron expression or @every alias, e.g. '@every 15m' or '0 8 * * *'"},
                   "text": {"type": "string", "description": "what to remind the user, e.g. 'drink water'"},
