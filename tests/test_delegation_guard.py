@@ -66,6 +66,24 @@ def _install_fake_subagents():
     fake._AGENT_ALIASES = aliases
     fake.pet_name = pet_name
     fake.format_agent_delivery = format_agent_delivery
+
+    # The gateway delivers through sab.deliver_agent_result(...), which the
+    # real module grew during the async-delegation work. This fake never
+    # gained it, so every delivery raised AttributeError inside the
+    # background task, telethon_client.messages stayed empty, and FIVE tests
+    # in this file went red — including test_work_guard_fires_on_inline_answer,
+    # which is a test for the exact branch that had been dropped from
+    # enforce_work_delegation. A suite red for long enough stops being read,
+    # and that is how the regression survived. Keep this in step with
+    # agents.subagent_base.deliver_agent_result.
+    async def deliver_agent_result(client, chat_id, canonical, output,
+                                   status="success"):
+        if client is None or not chat_id:
+            return
+        await client.send_message(
+            int(chat_id), format_agent_delivery(canonical, output, status))
+
+    fake.deliver_agent_result = deliver_agent_result
     fake.telethon_client = FakeClient()
     sys.modules["agents.subagent_base"] = fake
     return fake, prior
