@@ -142,6 +142,65 @@ _WORK_REQUEST_RX = re.compile(
 )
 
 
+#: Turns that are obviously work even though they dodge _WORK_REQUEST_RX's
+#: verb list — "can you take a look at X", "why is this failing".
+_TASK_HINT_RX = re.compile(
+    r"\b(take a look|have a look|look into|figure out|work out|sort out|"
+    r"why is|why does|why did|what's wrong|whats wrong|not working|"
+    r"doesn'?t work|broken|failing|error|traceback|deploy|ship|push|commit|"
+    r"test|run it|make it)\b",
+    re.IGNORECASE,
+)
+
+
+#: Casual-content asks that trip _WORK_REQUEST_RX on a shared verb but are
+#: plainly conversation — "recommend me an anime" matches 'recommend', which
+#: is in the work regex for "recommend a database". We do NOT edit that regex
+#: because the delegation guard shares it; we override here instead.
+_CASUAL_CONTENT_RX = re.compile(
+    r"\b(anime|manga|manhwa|movie|film|series|show|episode|book|novel|song|"
+    r"music|album|recipe|food|restaurant|game|meme|joke)\b",
+    re.IGNORECASE,
+)
+#: Signals that a turn is about the codebase/system even if it also mentions
+#: casual nouns ("write a script for the anime tracker" is still work).
+_HARD_WORK_RX = re.compile(
+    r"(\.py\b|\.js\b|\.json\b|\.md\b|/|\bcode\b|\brepo\b|\bscript\b|\bbug\b|"
+    r"\btraceback\b|\bfunction\b|\bclass\b|\bdeploy\b|\bcommit\b|\btest\b)",
+    re.IGNORECASE,
+)
+
+
+def _classify_turn_mode(text: str, session) -> str:
+    """Which mode should THIS turn run in — 'chat' or 'task'.
+
+    Pinning wins: if the user explicitly set a mode with ``set_mode`` we
+    honour it and never second-guess. Otherwise a work-shaped turn flips to
+    task for this turn only, so "fix the parser" gets the full toolset and
+    the delegation guards without the user having to think about modes, and
+    the next "haha nice" drops straight back to chat.
+
+    Biased toward task on doubt: being in chat mode for a work turn costs a
+    search_tools round-trip, which is a worse failure than carrying a larger
+    prompt for one turn.
+    """
+    pinned = getattr(session, "mode", None)
+    if pinned == "task":
+        return "task"
+    body = (text or "").strip()
+    if not body:
+        return pinned or "chat"
+    # "recommend me an anime" is conversation, "write a script for the anime
+    # tracker" is not — casual nouns only win when nothing points at the code.
+    if _CASUAL_CONTENT_RX.search(body) and not _HARD_WORK_RX.search(body):
+        return "chat"
+    if _WORK_REQUEST_RX.search(body) or _TASK_HINT_RX.search(body):
+        return "task"
+    if _infer_agent_from_task(body):
+        return "task"
+    return "chat"
+
+
 def _chunk_text(text: str, limit: int = 3900) -> list[str]:
     """Split ``text`` into Telegram-sized chunks (~4096 cap), preferring
     paragraph then line boundaries so a long sub-agent result stays
@@ -1390,6 +1449,38 @@ def _builtin_skills() -> list[Skill]:
         return ("sparring mode ON — bring it 😏" if on
                 else "sparring mode off — back to normal 💛")
 
+    def set_mode_fn(args, *, ctx):
+        """Pin this chat to 'chat' or 'task' mode, or back to 'auto'.
+
+        chat  — Zara is talking, not working. Small tool set, delegation
+                guards off. The default, and the cheap path.
+        task  — full toolset plus the guards that force real delegation and
+                stop her claiming work she didn't do.
+        auto  — unpinned: each turn is classified on its own (work-shaped
+                turns run as task, everything else as chat).
+
+        Pinning wins over the per-turn classifier, so "stay in task mode"
+        keeps the full toolset even for a one-word follow-up.
+        """
+        if ctx is None or ctx.session is None:
+            return "[error] no session"
+        want = str(args.get("mode", "")).strip().lower()
+        if want in ("auto", "automatic", "default"):
+            ctx.session.mode = "chat"     # unpinned == classify per turn
+            _save_session_modes(ctx.session)
+            return ("mode AUTO — I'll stay conversational and switch to the "
+                    "full toolset by myself when you give me real work.")
+        if want not in ("chat", "task"):
+            return "[error] mode must be 'chat', 'task', or 'auto'"
+        ctx.session.mode = want
+        ctx.session.active_mode = want
+        _save_session_modes(ctx.session)
+        if want == "task":
+            return ("task mode ON (pinned) — full toolset and the delegation "
+                    "guards are active until you say chat mode or auto.")
+        return ("chat mode ON — light toolset, guards off. Real work still "
+                "flips me to the full set automatically for that turn.")
+
 
     def set_voice_mode_fn(args, *, ctx):
         """Turn voice-reply mode on/off for this chat. Sticky per chat.
@@ -2154,6 +2245,18 @@ def _builtin_skills() -> list[Skill]:
               }, "required": []},
               set_sparring_mode_fn, category="persona", always_on=True,
               tags=["persona", "sparring", "debate", "mode"]),
+        Skill("set_mode",
+              "Pin this chat to 'chat' or 'task' mode, or 'auto'. Use when "
+              "Owner says 'chat mode', 'task mode', 'stop working', 'focus "
+              "up', 'just talk to me', or 'auto'. chat = conversational, "
+              "light toolset; task = full toolset with the delegation "
+              "guards; auto = decide per turn (the default — work-shaped "
+              "turns become task by themselves, so you rarely need this).",
+              {"properties": {"mode": {"type": "string",
+                                       "description": "chat | task | auto"}},
+               "required": ["mode"]},
+              set_mode_fn, category="mode", always_on=True,
+              tags=["mode", "chat", "task", "focus", "auto"]),
         Skill("set_voice_mode", "Turn voice-reply mode ON or OFF for this chat. When ON, Zara speaks her replies to text messages (sends a voice note alongside). Use when Owner says 'talk to me', 'voice mode on', 'reply with voice', or 'stop talking / just text'. Sticky per chat. (Incoming voice notes already get voice replies regardless of this toggle.)",
               {"properties": {"on": {"type": "boolean", "default": True, "description": "true to enable, false to disable"}}, "required": []},
               set_voice_mode_fn, category="persona", always_on=True,
@@ -2349,7 +2452,7 @@ def _builtin_skills() -> list[Skill]:
 # ---------------------------------------------------------------------------
 
 
-_MODE_KEYS = ("persona_mode", "voice_mode")
+_MODE_KEYS = ("persona_mode", "voice_mode", "mode")
 
 
 def _mode_store_path() -> str:
@@ -2919,6 +3022,18 @@ class Gateway:
             status_queue=status_q, message_id=message_id,
         )
 
+        # ---- conversation mode for THIS turn ----
+        # chat  -> small tool block (see Registry.CHAT_MODE_SKILLS), guards off
+        # task  -> full always-on set + the delegation guards
+        # A work-shaped turn flips to task for this turn only; an explicit
+        # set_mode pin wins. Media-analysis turns (suppress_delegation) stay
+        # in chat: the injected frame description is full of work-ish words
+        # and used to drag the whole turn into a delegation (the Myra bug).
+        turn_mode = "chat" if suppress_delegation else _classify_turn_mode(text, session)
+        session.active_mode = turn_mode
+        if turn_mode == "task":
+            logger.info("turn mode: task (chat %s)", chat_id)
+
         # Phase 9: auto-skill discovery. If the user says something that
         # looks like a missing-capability request, write a proposal stub.
         # Best-effort; throttled by the upgrade layer's cooldown so the
@@ -3041,7 +3156,12 @@ class Gateway:
                 chat_id=chat_id,
                 text=text,
                 result=result,
-                suppress_delegation=suppress_delegation,
+                # Chat turns are conversation, so the delegation guards stay
+                # out: they exist to stop her doing/faking WORK, and firing
+                # them on banter is how casual lines got force-delegated to a
+                # sub-agent. A work-shaped turn is already classified as
+                # task above, so real work still gets guarded.
+                suppress_delegation=suppress_delegation or turn_mode == "chat",
                 ctx=ctx,
             )
         except Exception as e:

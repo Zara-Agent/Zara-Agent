@@ -51,6 +51,23 @@ class Session:
         # Persistent persona overlay for this chat (e.g. "sparring").
         # Survives across turns (Session lives per chat_id). None = default.
         self.persona_mode: Optional[str] = None
+        # Conversation mode for this chat. "chat" is the default: Zara is
+        # talking, not working, so she gets a much smaller tool block and the
+        # delegation guards stay out of the way. "task" is the full working
+        # set — every always-on tool plus the guards that force real
+        # delegation and stop her claiming work she didn't do.
+        #
+        # Two ways in: the user pins it with the ``set_mode`` skill
+        # ("task mode" / "chat mode"), or a single work-shaped turn flips it
+        # for that turn only (see gateway._classify_turn_mode). Pinning wins.
+        #
+        # Why: the always-on tool block is ~27k of the ~29k system prompt and
+        # costs +0.70s on EVERY llm call (measured 2026-08-05). Casual turns
+        # were paying for 53 tools to say hello.
+        self.mode: str = "chat"
+        # The mode actually in force for the CURRENT turn, set by the gateway
+        # before the loop runs. None = fall back to self.mode.
+        self.active_mode: Optional[str] = None
         # Sticky per-chat toggle: when True, Zara's replies to TEXT messages
         # are also sent as a voice note (voice notes already get voice
         # replies regardless). Flipped by the ``set_voice_mode`` skill

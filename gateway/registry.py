@@ -245,6 +245,53 @@ class SkillRegistry:
     def specs_for_always_on(self) -> list[dict[str, Any]]:
         return [s.spec() for s in self.always_on()]
 
+    #: Skills Zara keeps while she is CHATTING rather than working. The test
+    #: for membership is "would a casual message plausibly need this without
+    #: it being a work request?" — so anime/manga/book/shop lookups stay in
+    #: (asking for an anime rec is conversation, and demoting it would cost a
+    #: search_tools round on a common casual ask), while file editing, resume
+    #: building, n8n authoring and task queues drop out until a work-shaped
+    #: turn flips the session to task mode.
+    #:
+    #: search_tools and run_agent are non-negotiable members: together they
+    #: are the escape hatch, so nothing is ever truly unreachable from chat —
+    #: worst case it costs one extra round to find the tool.
+    CHAT_MODE_SKILLS: frozenset[str] = frozenset({
+        # escape hatches — never remove these two
+        "search_tools", "run_agent",
+        # mode + expression
+        "set_mode", "set_voice_mode", "send_sticker", "speak",
+        # memory, as it comes up mid-conversation
+        "recall_facts", "recall_markdown", "save_fact", "read_memory_file",
+        "memory_never_remember", "read_intentions", "add_intention",
+        # reminders — the most common casual ask there is
+        "schedule_reminder", "list_reminders", "cancel_reminder",
+        # light lookups
+        "reach_search", "reach_read", "share_file", "list_skills",
+        # casual content
+        "anime_recommend", "anime_popular", "manga_search", "manga_chapters",
+        "book_lookup", "shop_search",
+    })
+
+    def chat_mode_skills(self) -> list[Skill]:
+        """Always-on skills that survive into chat mode (see CHAT_MODE_SKILLS)."""
+        return [s for s in self.always_on() if s.name in self.CHAT_MODE_SKILLS]
+
+    def specs_for_chat_mode(self) -> list[dict[str, Any]]:
+        return [s.spec() for s in self.chat_mode_skills()]
+
+    def specs_for_mode(self, mode: str) -> list[dict[str, Any]]:
+        """Tool specs for a conversation mode. Unknown modes get the full
+        always-on set — failing toward MORE capability, never less."""
+        if mode == "chat":
+            specs = self.specs_for_chat_mode()
+            if specs:
+                return specs
+            # A registry with no chat-core members would silently strip every
+            # tool; fall back rather than leave her unable to act.
+            logger.warning("chat mode matched no skills — using full always-on set")
+        return self.specs_for_always_on()
+
     def summary(self) -> str:
         """One-line-per-skill summary for the model (used by search_tools)."""
         lines = []

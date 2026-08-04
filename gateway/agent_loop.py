@@ -573,7 +573,13 @@ class AgentLoop:
     # ---- internals ----
 
     def _build_system_message(self, session: Session) -> SystemMessage:
-        tools_block = tools_to_block(self.registry.specs_for_always_on())
+        # Chat turns carry a much smaller tool block than working turns. The
+        # gateway sets session.active_mode for the turn; self.mode is the
+        # pinned fallback. Sub-agent loops have no Session-with-mode, so
+        # getattr keeps them on the full set.
+        mode = (getattr(session, "active_mode", None)
+                or getattr(session, "mode", None) or "task")
+        tools_block = tools_to_block(self.registry.specs_for_mode(mode))
         # Resolve persona: callable(chat_id) -> str (v1's build_system_prompt)
         # or a plain string. Falls back to empty string if neither.
         if callable(self.persona):
