@@ -37,29 +37,87 @@ class ConversationMemory:
         self._init_db()
         self._backup_db()
 
+    @staticmethod
+    def _backup_is_usable(path: Path) -> bool:
+        """True only if ``path`` is a non-empty, openable sqlite db that has
+        the ``messages`` table. A 0-byte or truncated file is NOT a backup,
+        and restoring one over a lost db destroys the history it was meant
+        to protect."""
+        try:
+            if not path.exists() or path.stat().st_size == 0:
+                return False
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            try:
+                con.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
+                return True
+            finally:
+                con.close()
+        except Exception:
+            return False
+
     def _restore_from_backup(self):
+        """Restore only when the live db is missing/empty AND the backup is
+        actually usable. Previously this restored any backup that merely
+        existed — including the 0-byte file the old threaded backup left
+        behind (found 2026-08-04), which would have silently replaced a lost
+        database with nothing."""
         try:
             self.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-            if (not self.DB_PATH.exists() or self.DB_PATH.stat().st_size == 0) and self.BACKUP_PATH.exists():
-                import shutil
-                shutil.copy2(self.BACKUP_PATH, self.DB_PATH)
-                logger.info(f"🔄 Database restored losslessly from backup at {self.BACKUP_PATH}")
-                print(f"🔄 Database restored losslessly from backup at {self.BACKUP_PATH}")
+            live_missing = (not self.DB_PATH.exists()
+                            or self.DB_PATH.stat().st_size == 0)
+            if not live_missing:
+                return
+            if not self._backup_is_usable(self.BACKUP_PATH):
+                logger.error(
+                    "live db is missing/empty and the backup at %s is unusable "
+                    "(missing, 0 bytes, or not a sqlite db) — NOT restoring; "
+                    "starting empty rather than overwriting with junk",
+                    self.BACKUP_PATH)
+                return
+            import shutil
+            shutil.copy2(self.BACKUP_PATH, self.DB_PATH)
+            logger.info(f"🔄 Database restored losslessly from backup at {self.BACKUP_PATH}")
         except Exception as e:
             logger.error(f"Failed to restore DB from backup: {e}")
 
     def _backup_db(self):
-        def do_backup():
+        """Back up synchronously, atomically, via sqlite's own backup API.
+
+        Three bugs this replaces (all found 2026-08-04, backup was 0 bytes
+        while the live db was 100KB):
+          1. it ran in a DAEMON thread — the interpreter kills those at exit,
+             so a restart mid-copy truncated the destination;
+          2. it wrote straight to BACKUP_PATH, so any failure left a
+             half-written file where the good backup used to be;
+          3. shutil.copy2 on a live WAL database can capture a torn state —
+             sqlite's backup API takes a consistent snapshot instead.
+        This is a ~100KB local copy; doing it inline costs milliseconds and
+        removes the race entirely.
+        """
+        tmp = self.BACKUP_PATH.with_suffix(".tmp")
+        try:
+            self.BACKUP_PATH.parent.mkdir(parents=True, exist_ok=True)
+            if not (self.DB_PATH.exists() and self.DB_PATH.stat().st_size > 0):
+                return
+            tmp.unlink(missing_ok=True)
+            dest = sqlite3.connect(str(tmp))
             try:
-                self.BACKUP_PATH.parent.mkdir(parents=True, exist_ok=True)
-                if self.DB_PATH.exists() and self.DB_PATH.stat().st_size > 0:
-                    import shutil
-                    shutil.copy2(self.DB_PATH, self.BACKUP_PATH)
-                    logger.info(f"💾 Database backup updated at {self.BACKUP_PATH}")
-            except Exception as e:
-                logger.warning(f"Failed to back up DB: {e}")
-        
-        threading.Thread(target=do_backup, daemon=True).start()
+                with self._lock:
+                    self._conn.backup(dest)
+            finally:
+                dest.close()
+            if not self._backup_is_usable(tmp):
+                logger.warning("backup snapshot failed validation — keeping the previous backup")
+                tmp.unlink(missing_ok=True)
+                return
+            os.replace(tmp, self.BACKUP_PATH)   # atomic; never a partial file
+            logger.info(f"💾 Database backup updated at {self.BACKUP_PATH}")
+        except Exception as e:
+            logger.warning(f"Failed to back up DB: {e}")
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     # ── schema ────────────────────────────────────────────────────────────────
     def _init_db(self):

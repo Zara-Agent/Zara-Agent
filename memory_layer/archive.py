@@ -62,6 +62,9 @@ class ArchiveResult:
     duration_ms: int = 0
     error: Optional[str] = None
     commit_sha: Optional[str] = None
+    #: dry_run only: the archive would have committed this many paths. The
+    #: dry run leaves NO commit behind (see the dry_run branch below).
+    would_commit: Optional[int] = None
 
     def __str__(self) -> str:
         if self.error:
@@ -69,6 +72,8 @@ class ArchiveResult:
         flags = []
         if self.skipped:
             flags.append("skipped")
+        if self.would_commit is not None:
+            flags.append(f"dry-run would-commit={self.would_commit}")
         if self.committed:
             flags.append("committed")
         if self.pushed:
@@ -257,6 +262,34 @@ def _archive_unsafe(
         logger.info(f"archive: nothing to commit (no diff)")
         return res
 
+    # 5b. dry run: report what WOULD be committed, run the PII pre-commit
+    #     hook so the caller still learns about a block, then unstage and
+    #     return. It must not leave a commit behind — it used to skip only
+    #     the push (step 7), so a dry run committed for real. That created
+    #     a stray commit which then made the subsequent REAL run report
+    #     "skipped, nothing to commit" and never push (seen 2026-08-04:
+    #     the dry run's commit a71d744 sat unpushed while the real call
+    #     claimed success).
+    if dry_run:
+        staged = _run_git(
+            ["diff", "--cached", "--name-only", "--",
+             ".", ":(exclude)data/index.sqlite"],
+            cwd=clone_dir, capture=True, check=False)
+        res.would_commit = len([l for l in staged.stdout.splitlines() if l.strip()])
+        hook = clone_dir / ".git" / "hooks" / "pre-commit"
+        if hook.exists():
+            # Run the very hook a real commit would, so a dry run still
+            # surfaces a PII block instead of passing and failing later.
+            probe = subprocess.run(
+                [str(hook)], cwd=str(clone_dir), capture_output=True, text=True)
+            if probe.returncode != 0:
+                res.error = ("commit would be blocked (PII guard?): "
+                             + (probe.stderr or probe.stdout or "").strip())
+        _run_git(["reset"], cwd=clone_dir, check=False, capture=True)
+        res.duration_ms = int((time.perf_counter() - t0) * 1000)
+        logger.info(f"archive: dry_run, nothing committed ({res.would_commit} paths)")
+        return res
+
     # 6. commit. The pre-commit hook from Phase 4 will run. If it
     #    blocks (PII), the commit will fail and we return.
     ts = _dt.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -274,22 +307,19 @@ def _archive_unsafe(
         ["rev-parse", "--short", "HEAD"], cwd=clone_dir, capture=True,
     ).stdout.strip()
 
-    # 7. push
-    if dry_run:
-        logger.info(f"archive: dry_run, skipping push (sha={res.commit_sha})")
-    else:
-        try:
-            _run_git(
-                ["push", "origin", f"HEAD:{branch}"],
-                cwd=clone_dir,
-                pat=pat,
-                capture=True,
-            )
-        except subprocess.CalledProcessError as e:
-            res.error = f"push failed: {(e.stderr or e.stdout or '').strip()}"
-            res.duration_ms = int((time.perf_counter() - t0) * 1000)
-            return res
-        res.pushed = True
+    # 7. push (dry runs already returned at 5b, before committing)
+    try:
+        _run_git(
+            ["push", "origin", f"HEAD:{branch}"],
+            cwd=clone_dir,
+            pat=pat,
+            capture=True,
+        )
+    except subprocess.CalledProcessError as e:
+        res.error = f"push failed: {(e.stderr or e.stdout or '').strip()}"
+        res.duration_ms = int((time.perf_counter() - t0) * 1000)
+        return res
+    res.pushed = True
 
     # 8. prune local day files
     if prune_after_push and res.pushed and copied_days:
