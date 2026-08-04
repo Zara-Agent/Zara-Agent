@@ -253,12 +253,23 @@ class AgentLoop:
             num_ctx=self.num_ctx, errors=errors, tool_calls=all_tool_calls)
         await self.middleware.before_turn(mw_ctx)
 
-        # Working turns (and every sub-agent, which never sets active_mode)
-        # get the bigger budget; only gateway-classified chat turns keep the
-        # small one.
-        round_cap = (self.max_tool_rounds
-                     if getattr(session, "active_mode", None) == "chat"
-                     else self.max_tool_rounds_task)
+        # Who gets the big budget: SUB-AGENTS, not Zara.
+        #
+        # Zara's job on a work turn is to ROUTE it. The work-delegation guard
+        # hands off to the specialist after the turn ends, so every extra
+        # round she spends grinding is pure delay before the agent that can
+        # actually answer even starts. Measured 2026-08-05: asked why the
+        # briefing fires twice she used all 20 rounds, found nothing, and only
+        # THEN handed to Rhea — who located cron/morning.py::maybe_send with
+        # repo_map, a tool Zara doesn't carry. Raising her cap 8->20 bought a
+        # slower failure, nothing else.
+        #
+        # Sub-agents never pass through the gateway classifier, so their
+        # active_mode is None — they are the ones doing the deep work and the
+        # ones that need the headroom.
+        round_cap = (self.max_tool_rounds_task
+                     if getattr(session, "active_mode", None) is None
+                     else self.max_tool_rounds)
 
         while rounds < round_cap:
             rounds += 1

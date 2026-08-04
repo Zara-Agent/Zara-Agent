@@ -1,0 +1,436 @@
+"""Shared policy-layer guards used by both the legacy AgentLoop and the
+LangGraph engine.
+
+Anything in here is observable behaviour; the live bot depends on it.
+Owning one copy here means the LangGraph cutover cannot silently drop a
+guard when the day comes that ``ZARA_LANGGRAPH_PRIMARY=1`` ships.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any, Iterable, Optional
+
+logger = logging.getLogger(__name__)
+
+
+# canonical (kept in sync with subagent_base._AGENT_ALIASES).
+DELEGATABLE_AGENTS = {
+    "rhea": "coder", "coder": "coder",
+    "sia": "reasoner", "reasoner": "reasoner",
+    "myra": "recruiter", "recruiter": "recruiter",
+    "zoya": "researcher", "researcher": "researcher",
+    "nova": "ml_intern", "ml_intern": "ml_intern", "ml intern": "ml_intern",
+}
+
+# Phrases that mean "an agent is handling this" — gemma narrating a
+# hand-off. Paired with a named agent, this signals a delegation she
+# should have made with run_agent.
+DELEGATION_CLAIM_RX = re.compile(
+    r"\b(on it|i'?ve asked|i'?ll (?:bring|have|get|ask|let|loop|look|dig|check|figure|work)|"
+    r"bring(?:ing)? back|working on (?:it|this)|delegat|handed (?:it|this|that)|is on it|"
+    r"she'?s on|he'?s on|they'?re on|running (?:it|now)|get back to you|look into (?:it|this|that)|"
+    r"dig(?:ging)? into|figure (?:it|this|that) out|look at (?:it|this|that)|"
+    r"as soon as (?:she|he|they|it)|let me (?:get|have|put|loop|look|dig|check|figure|work|take))\b",
+    re.IGNORECASE,
+)
+
+# Task-shape → specialist routing, used when gemma claims a hand-off but
+# names NO agent ("I'll look into it"). Keyword signals are deliberately
+# conservative and ordered by priority below.
+AGENT_TASK_SIGNALS = {
+    "recruiter": (
+        "resume", "cv", "candidate", "applicant", "interview", "hire", "hiring",
+        "screen", "shortlist", "job description",
+    ),
+    "ml_intern": (
+        "fine-tune", "finetune", "fine tune", "training script", "train a model",
+        "dataset", "lora", "qlora", "hugging face", "huggingface", "model card",
+        "epoch", "checkpoint",
+    ),
+    "researcher": (
+        "look up", "search the web", "latest", "find out", "research ",
+        "what's new", "news on", "compare ", "documentation for", "paper on",
+    ),
+    "coder": (
+        "code", "bug", "debug", "fix ", "implement", "refactor", "function",
+        "script", "test ", "pytest", "stack trace", "traceback", "error in",
+        "compile", "build ", "repo", "file ", "module", "class ", "api ",
+    ),
+    "reasoner": (
+        "should i", "why ", "analy", "reason", "trade-off", "tradeoff",
+        "pros and cons", "design", "architecture", "decide", "strategy",
+        "think through", "evaluate", "approach",
+    ),
+}
+
+# Builder tools = gemma DOING deliverable work itself instead of routing
+# it to a specialist.
+BUILDER_TOOLS = {
+    "write_file", "edit_file", "run_command",
+    "create_skill", "create_tool", "remove_skill",
+}
+
+# Tighter "this is a real work request" cue.
+WORK_REQUEST_RX = re.compile(
+    r"\b(write|build|create|implement|code|program|fix|debug|refactor|"
+    r"optimi[sz]e|design|architect|analy[sz]e|review|research|look up|"
+    r"find out|investigate|fine[- ]?tune|finetune|train|screen|evaluate|"
+    r"benchmark|profile|migrate|generate|script|"
+    r"should i|should we|trade[- ]?offs?|pros and cons|recommend)",
+    re.IGNORECASE,
+)
+
+#: Diagnostic questions carry no work VERB — "why does the morning briefing
+#: fire twice?" has none of the words above — but they are exactly the turns
+#: that need the coder and its repo_map. Answered inline she wandered through
+#: 20 read_file calls and produced nothing (2026-08-05).
+DIAGNOSTIC_RX = re.compile(
+    r"\b(why (is|are|does|did|do|was|were)|what'?s wrong|whats wrong|"
+    r"how come|not working|does ?n'?t work|is ?n'?t working|broken|"
+    r"failing|keeps? (failing|crashing|breaking)|traceback|stack ?trace)\b",
+    re.IGNORECASE,
+)
+
+# Tools that mean "this turn scheduled work for later" — neither guard
+# should fire an immediate run on top of one of these.
+HANDLED_TOOLS = {
+    "schedule_agent_task", "schedule_reminder",
+    "cancel_scheduled_task", "cancel_reminder",
+    "list_scheduled_tasks", "list_reminders", "snooze_reminder",
+}
+
+
+def infer_agent_from_task(text: str) -> Optional[str]:
+    """Best-effort specialist pick from the user's task text."""
+    low = text.lower()
+    best, best_score = None, 0
+    for agent, signals in AGENT_TASK_SIGNALS.items():
+        score = sum(1 for s in signals if s in low)
+        if score > best_score:
+            best, best_score = agent, score
+    return best
+
+
+def _tool_names(tool_calls: Iterable[Any]) -> set:
+    out: set = set()
+    for tc in tool_calls or []:
+        nm = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+        if nm:
+            out.add(nm)
+    return out
+
+
+def pre_engine(
+    *,
+    chat_id: int,
+    text: str,
+    session: Any,
+    write_gates: dict,
+    memory_store: Any,
+    recall_fn: Any,
+) -> None:
+    """Side effects BEFORE the engine runs.
+    """
+    if ((memory_store is not None and chat_id in write_gates)):
+        try:
+            write_gates[chat_id].resolve(text)
+        except Exception as e:
+            logger.exception(f"write_gate.resolve failed for {chat_id}: {e}")
+
+    try:
+        from core.reactions import recent_reaction_prefs
+        prefs = recent_reaction_prefs(limit=8)
+        if prefs and hasattr(session, "set_extra"):
+            session.set_extra(
+                "owner_reaction_signals",
+                "Recent things Owner reacted to (his taste — let it "
+                "subtly inform your tone/choices, don't mention it "
+                "unless relevant):\n" + prefs)
+    except Exception as e:
+        logger.debug(f"reaction prefs inject failed: {e}")
+
+    if ((memory_store is not None and recall_fn is not None)):
+        try:
+            rr = recall_fn(
+                memory_store, text,
+                ollama_url=getattr(getattr(session, "_owner_config", None), "ollama_url", None),
+            )
+            if rr.prompt_block and hasattr(session, "set_extra"):
+                session.set_extra("memory_recall", rr.prompt_block)
+        except Exception as e:
+            logger.exception(f"recall failed for {chat_id}: {e}")
+
+
+async def enforce_claimed_delegation(
+    *,
+    gateway: Any,
+    result: Any,
+    user_text: str,
+    ctx: Any,
+    chat_id: int,
+) -> bool:
+    """If gemma's reply CLAIMS a named sub-agent is handling the task
+    but it never actually called run_agent this turn, fire the delegation
+    now. Returns True if it fired."""
+    if not chat_id:
+        return False
+    tool_calls = getattr(result, "tool_calls", None) or []
+    tool_names = _tool_names(tool_calls)
+    if "run_agent" in tool_names:
+        return False
+    if tool_names & HANDLED_TOOLS:
+        return False
+
+    text = getattr(result, "assistant_text", "") or ""
+    low = text.lower()
+    if not DELEGATION_CLAIM_RX.search(low):
+        return False
+
+    agent = None
+    for token, canonical in DELEGATABLE_AGENTS.items():
+        if re.search(r"\b" + re.escape(token) + r"\b", low):
+            agent = canonical
+            break
+    inferred = False
+    if agent is None:
+        agent = infer_agent_from_task(user_text)
+        inferred = agent is not None
+    if agent is None:
+        return False
+
+    skill = gateway.registry.get("run_agent")
+    if skill is None:
+        return False
+    task = gateway._compose_delegation_task(user_text, chat_id)
+    logger.info(
+        f"delegation guard: gemma claimed a hand-off "
+        f"({'inferred' if inferred else 'named'} '{agent}') without "
+        f"calling run_agent — firing it now for chat {chat_id}")
+    await skill.call({"agent_name": agent, "task": task}, ctx=ctx)
+    return True
+
+
+async def enforce_work_delegation(
+    *,
+    gateway: Any,
+    result: Any,
+    user_text: str,
+    ctx: Any,
+    chat_id: int,
+) -> bool:
+    """Owner's rule: gemma must not DO deliverable work itself, only route it.
+
+    Fires when (a) no run_agent this turn AND (b) gemma used a builder tool
+    OR the message was a work request. On fire, rewrites
+    ``result.assistant_text`` to an honest hand-off so Owner doesn't see a
+    false "Done, I did it" claim.
+    """
+    if not chat_id:
+        return False
+    tool_calls = getattr(result, "tool_calls", None) or []
+    tool_names = _tool_names(tool_calls)
+    if "run_agent" in tool_names:
+        return False
+    if tool_names & HANDLED_TOOLS:
+        return False
+    # Two ways this is "real work she should have routed":
+    #   (a) she used a builder tool herself, or
+    #   (b) the message was a work request she answered inline.
+    #
+    # (b) was documented in the docstring above and in CLAUDE.md, but the
+    # code only ever checked (a) — WORK_REQUEST_RX sat defined and unused
+    # after the legacy_guards refactor. So an ANALYSIS or DEBUG question
+    # ("why does the morning briefing fire twice?") never routed: she
+    # answered it herself, badly. Measured 2026-08-05 — she spent all 20
+    # rounds on read_file and returned nothing, while the coder (which has
+    # repo_map, the tool built for exactly this) was never asked.
+    did_build = bool(tool_names & BUILDER_TOOLS)
+    _txt = user_text or ""
+    work_shaped = bool(WORK_REQUEST_RX.search(_txt)
+                       or DIAGNOSTIC_RX.search(_txt))
+    if not (did_build or work_shaped):
+        return False
+    agent = infer_agent_from_task(user_text) or "coder"
+    skill = gateway.registry.get("run_agent")
+    if skill is None:
+        return False
+    task = gateway._compose_delegation_task(user_text, chat_id)
+    logger.info(
+        f"work-delegation guard: gemma used a builder tool itself "
+        f"instead of delegating — routing to '{agent}' for chat {chat_id}")
+    await skill.call({"agent_name": agent, "task": task}, ctx=ctx)
+    # Lie suppression: replace the false "I did it" with an honest hand-off.
+    try:
+        from agents.subagent_base import pet_name as _pet
+        if hasattr(result, "assistant_text"):
+            result.assistant_text = (
+                f"On it — handing this to {_pet(agent)}. "
+                f"Their result lands here in a moment ⏳")
+    except Exception:
+        pass
+    return True
+
+
+def enforce_memory_intent(
+    *,
+    chat_id: int,
+    text: str,
+    result: Any,
+    bootstrap_store: Any,
+    ollama_url: str,
+    model: str,
+) -> Optional[str]:
+    """If the user gave a clear remember/forget instruction but no memory
+    tool fired, force the write. Mirrors the delegation guards."""
+    if bootstrap_store is None:
+        return None
+    tool_calls = getattr(result, "tool_calls", None) or []
+    try:
+        from memory_layer import memory_enforce as _me
+        intent = _me.detect_memory_intent(text)
+        if intent and not _me.already_handled(tool_calls):
+            cls = (lambda b: _me.classify_quiet(b, ollama_url, model)) \
+                if intent.op == "remember" else None
+            outcome = _me.apply(intent, bootstrap_store, classify=cls)
+            logger.info(f"memory-enforce chat={chat_id} {outcome}")
+            return outcome
+    except Exception as e:
+        logger.exception(f"memory-enforce failed for {chat_id}: {e}")
+    return None
+
+
+def offer_memory_write(
+    *,
+    chat_id: int,
+    user_text: str,
+    assistant_text: str,
+    write_gates: dict,
+    memory_store: Any,
+    session: Any,
+) -> Optional[str]:
+    """Write-gate offer. Skipped in girl_chat. Returns any PII-approval
+    message that the caller should surface to the chat."""
+    if memory_store is None:
+        return None
+    try:
+        if chat_id not in write_gates:
+            from memory_layer.write_gate import WriteGate
+            write_gates[chat_id] = WriteGate(memory_store, chat_id)
+        blocked, msg = write_gates[chat_id].offer(user_text, assistant_text)
+        if blocked and hasattr(session, "set_extra"):
+            session.set_extra("memory_pending_pii", msg)
+            return msg
+    except Exception as e:
+        logger.exception(f"write_gate.offer failed for {chat_id}: {e}")
+    return None
+
+
+def apply_guards(
+    *,
+    gateway: Any,
+    session: Any,
+    chat_id: int,
+    text: str,
+    result: Any,
+    suppress_delegation: bool = False,
+) -> dict:
+    """Synchronous wrapper around everything we know how to do without I/O.
+
+    Returns a small report that the caller can log/observe.
+
+    Note: the delegation guards require an async context (CallContext).
+    Use ``apply_async_guards`` for those — `apply_guards` handles the
+    entirely-synchronous part: memory-enforce + write-gate offer.
+    """
+    report: dict = {}
+    if bootstrap_store := getattr(gateway, "bootstrap_store", None):
+        outcome = enforce_memory_intent(
+            chat_id=chat_id, text=text, result=result,
+            bootstrap_store=bootstrap_store,
+            ollama_url=getattr(gateway.config, "ollama_url", ""),
+            model=getattr(gateway.config, "model", ""),
+        )
+        if outcome:
+            report["memory_enforce"] = outcome
+
+    pending = offer_memory_write(
+        chat_id=chat_id,
+        user_text=text,
+        assistant_text=getattr(result, "assistant_text", "") or "",
+        write_gates=getattr(gateway, "write_gates", {}),
+        memory_store=getattr(gateway, "memory_store", None),
+        session=session,
+    )
+    if pending:
+        report["pii_pending"] = True
+    return report
+
+
+async def apply_async_guards(
+    *,
+    gateway: Any,
+    session: Any,
+    chat_id: int,
+    text: str,
+    result: Any,
+    suppress_delegation: bool = False,
+    ctx: Any = None,
+) -> dict:
+    """Async wrapper: runs delegation guards + memory-enforce + write-gate.
+
+    Returns a small report that the caller can log/observe.
+    """
+    report: dict = {}
+    if ctx is None:
+        ctx = getattr(gateway, "loop", None)
+
+    if not suppress_delegation:
+        # Import lazily so unit tests of just-enforce-helpers don't need
+        # the full gateway.
+        try:
+            claimed = await enforce_claimed_delegation(
+                gateway=gateway, result=result, user_text=text,
+                ctx=ctx, chat_id=chat_id,
+            )
+            if claimed:
+                report["delegation_fired"] = "claim"
+            else:
+                from .legacy_guards import enforce_work_delegation
+                did_work = await enforce_work_delegation(
+                    gateway=gateway, result=result, user_text=text,
+                    ctx=ctx, chat_id=chat_id,
+                )
+                if did_work:
+                    report["delegation_fired"] = "work"
+        except Exception as e:
+            logger.exception(f"delegation guard wrapper failed: {e}")
+
+    if bootstrap_store := getattr(gateway, "bootstrap_store", None):
+        try:
+            outcome = enforce_memory_intent(
+                chat_id=chat_id, text=text, result=result,
+                bootstrap_store=bootstrap_store,
+                ollama_url=getattr(gateway.config, "ollama_url", ""),
+                model=getattr(gateway.config, "model", ""),
+            )
+            if outcome:
+                report["memory_enforce"] = outcome
+        except Exception as e:
+            logger.exception(f"memory-enforce wrapper failed: {e}")
+
+    try:
+        pending = offer_memory_write(
+            chat_id=chat_id,
+            user_text=text,
+            assistant_text=getattr(result, "assistant_text", "") or "",
+            write_gates=getattr(gateway, "write_gates", {}),
+            memory_store=getattr(gateway, "memory_store", None),
+            session=session,
+        )
+        if pending:
+            report["pii_pending"] = True
+    except Exception as e:
+        logger.exception(f"write_gate wrapper failed: {e}")
+
+    return report
