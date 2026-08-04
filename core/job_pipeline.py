@@ -133,10 +133,47 @@ def _canon_url(url: str) -> str:
     return u.split("?", 1)[0].split("#", 1)[0] if u else u
 
 
-def ingest(listings: list[dict]) -> dict:
-    """Dedupe + score + store listings. Returns counts."""
+def _record_scan(c: sqlite3.Connection, source: str, received: int,
+                 added: int, duplicates: int) -> None:
+    """Log that ``source`` was scanned, whatever it produced.
+
+    jobs.ts is written on INSERT only, so MAX(ts) answers "when did something
+    NEW last appear", not "when did this last run". A healthy scraper on a
+    board with no new postings is indistinguishable from a dead one — on
+    2026-08-05 that cost hours: four sources looked DEAD, and remotive turned
+    out to be running fine and correctly reporting added=0, duplicates=8.
+    This table is the missing signal.
+    """
+    try:
+        c.execute("""CREATE TABLE IF NOT EXISTS scans (
+            source     TEXT,
+            ts         REAL,
+            received   INTEGER,
+            added      INTEGER,
+            duplicates INTEGER)""")
+        c.execute("CREATE INDEX IF NOT EXISTS scans_source_ts ON scans(source, ts)")
+        c.execute("INSERT INTO scans (source,ts,received,added,duplicates)"
+                  " VALUES (?,?,?,?,?)",
+                  (source or "?", time.time(), received, added, duplicates))
+    except Exception as e:            # never let telemetry break an ingest
+        logger.warning(f"job_pipeline: could not record scan: {e}")
+
+
+def ingest(listings: list[dict], source: str | None = None) -> dict:
+    """Dedupe + score + store listings. Returns counts.
+
+    ``source`` is an optional hint from the caller so a scan that returns
+    ZERO listings — the actual dead-scraper case — can still be recorded.
+    Without it an empty post is invisible, which is exactly the blind spot
+    this is meant to close.
+    """
     prof = _profile()
     added = dup = 0
+    per_source: dict[str, list[int]] = {}   # source -> [received, added, dup]
+    for j in listings or []:
+        if isinstance(j, dict):
+            s = str(j.get("source") or source or "?")
+            per_source.setdefault(s, [0, 0, 0])[0] += 1
     with _conn() as c:
         for j in listings or []:
             if not isinstance(j, dict):
@@ -145,8 +182,11 @@ def ingest(listings: list[dict]) -> dict:
             jid = str(j.get("id") or _url or "")[:500]
             if not jid:
                 continue
+            _src = str(j.get("source") or source or "?")
             if c.execute("SELECT 1 FROM jobs WHERE id=?", (jid,)).fetchone():
                 dup += 1
+                if _src in per_source:
+                    per_source[_src][2] += 1
                 continue
             c.execute(
                 "INSERT INTO jobs (id,title,company,url,location,source,tags,score,ts)"
@@ -161,8 +201,62 @@ def ingest(listings: list[dict]) -> dict:
                  _score(j, prof),
                  time.time()))
             added += 1
+            if _src in per_source:
+                per_source[_src][1] += 1
+
+        # Record the scan even when it produced nothing — an empty post from
+        # a broken scraper is precisely what needs to be visible.
+        if not per_source and source:
+            per_source[str(source)] = [0, 0, 0]
+        for src, (recv, add, dp) in per_source.items():
+            _record_scan(c, src, recv, add, dp)
+
     logger.info(f"job_pipeline: ingested {added} new, {dup} dupes")
     return {"added": added, "duplicates": dup}
+
+
+def scan_health(stale_h: float = 12.0) -> list[dict]:
+    """Per-source: when it last RAN, and when it last added anything.
+
+    The pair is the point. last_scan_h answers "is the scraper alive",
+    last_new_h answers "is the board producing" — conflating them is what
+    made four healthy sources look dead.
+    """
+    out: list[dict] = []
+    now = time.time()
+    with _conn() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS scans (
+            source TEXT, ts REAL, received INTEGER,
+            added INTEGER, duplicates INTEGER)""")
+        sources = [r[0] for r in c.execute(
+            "SELECT DISTINCT source FROM jobs WHERE source IS NOT NULL"
+            " UNION SELECT DISTINCT source FROM scans WHERE source IS NOT NULL")]
+        for s in sorted(x for x in sources if x):
+            last_scan = c.execute(
+                "SELECT MAX(ts) FROM scans WHERE source=?", (s,)).fetchone()[0]
+            last_new = c.execute(
+                "SELECT MAX(ts) FROM jobs WHERE source=?", (s,)).fetchone()[0]
+            recv = c.execute(
+                "SELECT received FROM scans WHERE source=? ORDER BY ts DESC"
+                " LIMIT 1", (s,)).fetchone()
+            out.append({
+                "source": s,
+                "last_scan_h": None if not last_scan else (now - last_scan) / 3600,
+                "last_new_h": None if not last_new else (now - last_new) / 3600,
+                "last_received": (recv[0] if recv else None),
+                # Only a source that hasn't RUN is broken. One that runs and
+                # adds nothing is just a quiet board.
+                #
+                # None, not True, when there is no scan record at all: the
+                # scans table starts empty, so every pre-existing source
+                # would otherwise be reported BROKEN on day one. Shipping a
+                # monitor that cries wolf immediately is the same class of
+                # mistake this whole change exists to fix — "unknown" is an
+                # honest state and callers must handle it.
+                "stale": None if last_scan is None
+                else ((now - last_scan) / 3600 > stale_h),
+            })
+    return out
 
 
 def _ensure_llm_col(c: sqlite3.Connection) -> None:

@@ -315,7 +315,12 @@ def _make_router() -> web.RouteTableDef:
         try:
             from core.job_pipeline import ingest
             listings = data if isinstance(data, list) else data.get("listings", [])
-            res = ingest(listings)
+            # Optional source hint so a scan that returns ZERO listings is
+            # still recorded. Without it a broken scraper posts nothing and
+            # leaves no trace, which is the blind spot that let four healthy
+            # sources look dead on 2026-08-05.
+            src = data.get("source") if isinstance(data, dict) else None
+            res = ingest(listings, source=src)
             logger.info(f"jobs/ingest: {res}")
             return web.json_response(res)
         except Exception as e:

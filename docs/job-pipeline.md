@@ -145,6 +145,46 @@ parser above is used instead because the JSON-LD lacks company and location.
 
 **Never auto-apply.** The pipeline shortlists; Owner applies himself.
 
+### the rule was being violated (fixed 2026-08-05)
+
+The ten `job-hunter-*` n8n workflows drove **Skyvern** browser automation and
+their node chain ended:
+
+```
+Discover -> Filter by Criteria -> Skyvern: Apply -> Was Halted? -> emails
+```
+
+That last stretch submitted real applications. An `internshala` run on
+2026-08-04 applied to a Machine Learning role at Hope Behind Tails Foundation
+and emailed Owner about it. Directly against the rule above.
+
+Fix: the **`Skyvern: Apply` node is disabled** in all ten (not the workflows —
+n8n passes data straight through a disabled node, so Discover → Filter →
+Summary still runs and `job-hunter-master`'s 09:00 daily digest still
+arrives). Discovery is useful; submitting is what broke the rule. All 11
+workflows remain active.
+
+Re-enable only on Owner's explicit instruction. Each disabled node carries a
+note saying so. To check nothing has silently flipped back:
+
+```bash
+source ~/.agent_env
+curl -s -H "X-N8N-API-KEY: $N8N_API_KEY" \
+  'http://localhost:5678/api/v1/workflows?limit=200' |
+python3 -c '
+import sys,json,urllib.request,os
+k=os.environ["N8N_API_KEY"]
+for w in json.load(sys.stdin)["data"]:
+    if "job-hunter" not in w["name"]: continue
+    r=urllib.request.Request(f"http://localhost:5678/api/v1/workflows/{w[\"id\"]}",
+                             headers={"X-N8N-API-KEY":k})
+    full=json.load(urllib.request.urlopen(r))
+    live=[n["name"] for n in full["nodes"]
+          if "apply" in n["name"].lower() and not n.get("disabled")]
+    if live: print("RE-ENABLED:", w["name"], live)
+'
+```
+
 ## Gotchas
 
 - Don't key dedup on scraper-supplied volatile fields (URLs with tracking
