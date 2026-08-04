@@ -25,6 +25,7 @@ identities. Everything else that matches the name regex is blocked.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -62,6 +63,36 @@ class ScanResult:
 #: Lowercase first names the operator allows in memory writes. Anything
 #: else that looks like a name is treated as third-party PII and blocked.
 ALLOWED_NAMES: frozenset[str] = frozenset({"owner", "sam"})
+
+#: Literal values belonging to the OWNER, which must never block his own
+#: memory write or backup. This guard exists to protect *other people's*
+#: PII — the same reason ALLOWED_NAMES exists. Owner's own address inside
+#: Owner's own private memory repo is not a leak, but it was hard-blocking
+#: every archive commit, so the backup silently stopped for 44 days
+#: (last archive 2026-06-21, found 2026-08-04).
+#:
+#: Matched case-insensitively against the WHOLE matched span, so it only
+#: ever suppresses an exact value — it cannot widen what counts as PII for
+#: anyone else. Extend at runtime with ZARA_PII_ALLOW (comma-separated).
+_ALLOWED_VALUES_DEFAULT: frozenset[str] = frozenset({
+    "owner@mail.test",
+    # This Pi's own Tailscale address (verified with `tailscale ip -4`).
+    # It is not a phone number — the phone matcher's "digit groups with a
+    # separator" rule matches long IPv4s. That regex bug is KNOWN AND
+    # DELIBERATELY UNFIXED (Owner's call, 2026-08-04); this entry unblocks
+    # the archive without touching detection. Shorter IPs (192.168.0.2,
+    # 8.8.8.8) never tripped it — too few digits. If another long IP shows
+    # up in memory it will block the archive again; fix the regex then.
+    "100.64.0.2",
+})
+
+
+def _allowed_values() -> frozenset[str]:
+    """Owner-owned literals that never count as PII. Read at call time so
+    ZARA_PII_ALLOW can be changed without a restart."""
+    extra = os.environ.get("ZARA_PII_ALLOW", "")
+    return _ALLOWED_VALUES_DEFAULT | frozenset(
+        v.strip().lower() for v in extra.split(",") if v.strip())
 
 #: Redaction markers by kind. Lengths are chosen so a single-character
 #: width is preserved when the original is also short.
@@ -188,11 +219,17 @@ def scan(text: str, *, extra_blocked_names: Iterable[str] = ()) -> ScanResult:
         spans.append(PIISpan(PIIKind.NAME, m.start(), m.end(), m.group(0)))
 
     # de-dupe by (start,end) — different patterns can hit the same span
+    allowed = _allowed_values()
     seen: set[tuple[int, int]] = set()
     deduped: list[PIISpan] = []
     for s in sorted(spans, key=lambda x: (x.start, x.end)):
         key = (s.start, s.end)
         if key in seen:
+            continue
+        # owner's own literals never count as PII (see _ALLOWED_VALUES_DEFAULT).
+        # Exact whole-span match only, so this can never soften detection of
+        # anyone else's email or phone.
+        if s.value.strip().lower() in allowed:
             continue
         seen.add(key)
         deduped.append(s)
