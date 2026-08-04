@@ -68,6 +68,13 @@ class Session:
         # The mode actually in force for the CURRENT turn, set by the gateway
         # before the loop runs. None = fall back to self.mode.
         self.active_mode: Optional[str] = None
+        # How many more turns should stay in task mode after a work turn.
+        # A work conversation continues in follow-ups that carry no work
+        # words of their own — "ok so what would you change?" was dropping
+        # straight back to chat mid-investigation, losing the full toolset
+        # exactly when it was still needed. Set by _classify_turn_mode,
+        # decremented each turn, and cleared by a clearly casual message.
+        self.task_sticky: int = 0
         # Sticky per-chat toggle: when True, Zara's replies to TEXT messages
         # are also sent as a voice note (voice notes already get voice
         # replies regardless). Flipped by the ``set_voice_mode`` skill

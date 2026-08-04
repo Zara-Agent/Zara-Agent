@@ -171,6 +171,21 @@ _HARD_WORK_RX = re.compile(
 )
 
 
+#: How many follow-up turns stay in task mode after a work turn. Three covers
+#: the usual "what would you change? / why? / do it" tail without leaving a
+#: whole conversation stuck on the big prompt.
+TASK_STICKY_TURNS = 3
+
+#: Lines that end a work streak immediately — pure social turns. Anchored, so
+#: "thanks, now why is it still failing?" does NOT count as casual.
+_CLEARLY_CASUAL_RX = re.compile(
+    r"^\s*(hi|hey|hello|yo|sup|hola|namaste|thanks|thank you|thx|ty|ok|okay|"
+    r"cool|nice|great|lol|haha|hmm|bye|gn|good night|good morning|gm|"
+    r"kaise ho|kya haal|theek hai|accha|arre)\b[\s!.…,]*$",
+    re.IGNORECASE,
+)
+
+
 def _classify_turn_mode(text: str, session) -> str:
     """Which mode should THIS turn run in — 'chat' or 'task'.
 
@@ -190,15 +205,44 @@ def _classify_turn_mode(text: str, session) -> str:
     body = (text or "").strip()
     if not body:
         return pinned or "chat"
+
+    def _enter_task():
+        try:
+            session.task_sticky = TASK_STICKY_TURNS
+        except Exception:
+            pass
+        return "task"
+
+    def _leave_task():
+        try:
+            session.task_sticky = 0
+        except Exception:
+            pass
+        return "chat"
+
     # "recommend me an anime" is conversation, "write a script for the anime
     # tracker" is not — casual nouns only win when nothing points at the code.
     if _CASUAL_CONTENT_RX.search(body) and not _HARD_WORK_RX.search(body):
-        return "chat"
+        return _leave_task()
     if _WORK_REQUEST_RX.search(body) or _TASK_HINT_RX.search(body):
-        return "task"
+        return _enter_task()
     if _infer_agent_from_task(body):
+        return _enter_task()
+
+    # Sticky: a work conversation carries on through follow-ups that have no
+    # work words of their own — "ok so what would you change?", "why?", "and
+    # then?". Judging each turn in isolation dropped those to chat mid-
+    # investigation, taking the toolset away exactly when it was still in
+    # use. A clearly casual line (greeting, thanks, goodbye) ends the streak
+    # immediately so banter after work doesn't stay expensive.
+    sticky = int(getattr(session, "task_sticky", 0) or 0)
+    if sticky > 0 and not _CLEARLY_CASUAL_RX.match(body):
+        try:
+            session.task_sticky = sticky - 1
+        except Exception:
+            pass
         return "task"
-    return "chat"
+    return _leave_task()
 
 
 def _chunk_text(text: str, limit: int = 3900) -> list[str]:

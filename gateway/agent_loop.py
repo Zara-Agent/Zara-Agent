@@ -110,6 +110,13 @@ class AgentLoop:
         temperature: float = 0.7,
         num_ctx: int = 32768,  # 2026-07-28: full uncapped prompt needs headroom
         max_tool_rounds: int = 8,
+        # Investigation needs far more rounds than conversation. Asked "why
+        # does the briefing fire twice?" with the read-the-code-first rule in
+        # play, she spent all 8 rounds on read_file/grep and returned NOTHING
+        # (2026-08-05) — strictly worse for Owner than the wrong-but-instant
+        # guess it replaced. Chat turns almost never exceed 2 rounds, so the
+        # low cap only ever bit real work.
+        max_tool_rounds_task: int = 20,
         owner: str = "Owner",
         persona: str | Callable[[int], str] = "",
         bootstrap_store: Any = None,
@@ -122,6 +129,7 @@ class AgentLoop:
         self.temperature = temperature
         self.num_ctx = num_ctx
         self.max_tool_rounds = max_tool_rounds
+        self.max_tool_rounds_task = max(max_tool_rounds, max_tool_rounds_task)
         self.owner = owner
         self.persona = persona
         self.bootstrap_store = bootstrap_store
@@ -245,7 +253,14 @@ class AgentLoop:
             num_ctx=self.num_ctx, errors=errors, tool_calls=all_tool_calls)
         await self.middleware.before_turn(mw_ctx)
 
-        while rounds < self.max_tool_rounds:
+        # Working turns (and every sub-agent, which never sets active_mode)
+        # get the bigger budget; only gateway-classified chat turns keep the
+        # small one.
+        round_cap = (self.max_tool_rounds
+                     if getattr(session, "active_mode", None) == "chat"
+                     else self.max_tool_rounds_task)
+
+        while rounds < round_cap:
             rounds += 1
             mw_ctx.rounds = rounds
             await self.middleware.before_model(mw_ctx)
@@ -503,7 +518,7 @@ class AgentLoop:
             for _e in errors[:3]:
                 logger.warning("  first errors: %s", str(_e)[:300])
 
-        if rounds >= self.max_tool_rounds and not final_text:
+        if rounds >= round_cap and not final_text:
             final_text = turn.assistant_text or "[hit max tool rounds]"
             errors.append("hit max_tool_rounds")
             if any(
@@ -546,7 +561,7 @@ class AgentLoop:
                 )
                 stripped = (
                     f"[error] I hit the tool-round cap ({rounds}/"
-                    f"{self.max_tool_rounds}) without finishing. "
+                    f"{round_cap}) without finishing. "
                     f"{len(errors)} tool error(s) ({_kinds}). Re-run, or "
                     f"break the task into smaller steps."
                 )
@@ -555,7 +570,7 @@ class AgentLoop:
                 # of budget but each call worked.  Still honest: this is
                 # budget exhaustion, not a clean finish.
                 stripped = (
-                    f"[error] I used my full {self.max_tool_rounds} tool "
+                    f"[error] I used my full {round_cap} tool "
                     f"rounds without producing a final answer. Try again "
                     f"or break it into smaller steps."
                 )
