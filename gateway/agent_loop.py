@@ -573,12 +573,19 @@ class AgentLoop:
     # ---- internals ----
 
     def _build_system_message(self, session: Session) -> SystemMessage:
-        # Chat turns carry a much smaller tool block than working turns. The
-        # gateway sets session.active_mode for the turn; self.mode is the
-        # pinned fallback. Sub-agent loops have no Session-with-mode, so
-        # getattr keeps them on the full set.
-        mode = (getattr(session, "active_mode", None)
-                or getattr(session, "mode", None) or "task")
+        # Chat turns carry a much smaller tool block than working turns.
+        #
+        # ONLY session.active_mode counts, and it is set exclusively by
+        # gateway.handle_user_message per turn (honouring any set_mode pin).
+        # Do NOT fall back to session.mode: every Session defaults mode to
+        # "chat", so sub-agent loops — which build their own Session and
+        # never go through the gateway classifier — were being handed the
+        # chat filter. Their registries share no names with CHAT_MODE_SKILLS,
+        # so every sub-agent turn hit the empty-set fallback and logged
+        # "chat mode matched no skills" (seen live 2026-08-05 during a coder
+        # run). Defaulting to task keeps every non-gateway caller — coder,
+        # reasoner, researcher, autonomy — on the full toolset.
+        mode = getattr(session, "active_mode", None) or "task"
         tools_block = tools_to_block(self.registry.specs_for_mode(mode))
         # Resolve persona: callable(chat_id) -> str (v1's build_system_prompt)
         # or a plain string. Falls back to empty string if neither.
