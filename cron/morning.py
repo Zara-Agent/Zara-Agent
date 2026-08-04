@@ -29,6 +29,14 @@ from urllib.request import Request, urlopen
 logger = logging.getLogger(__name__)
 
 _META_KEY = "last_briefing_day"
+#: How long after the scheduled time a morning briefing may still be sent.
+#: Covers a late start or a restart shortly after waking; past it the day is
+#: marked done instead, because a "morning" briefing at 21:00 is noise, not a
+#: briefing. Override with ZARA_BRIEFING_WINDOW_H.
+try:
+    _BRIEFING_WINDOW_H = max(1, int(os.environ.get("ZARA_BRIEFING_WINDOW_H", "4")))
+except (TypeError, ValueError):
+    _BRIEFING_WINDOW_H = 4
 _OVERNIGHT_LOOKBACK_H = 16
 _MARKER = "finished a delegated task"
 
@@ -212,6 +220,27 @@ async def maybe_send(memory) -> str:
         today = now.strftime("%Y-%m-%d")
         if memory._meta_get(0, _META_KEY, "") == today:
             return ""
+
+        # The window has an END as well as a start. The old gate was only
+        # "past 08:30", with nothing stopping a *morning* briefing from
+        # going out at 21:00 — so whenever the bot came up late (or was
+        # restarted after a quiet morning) the first tick fired one
+        # immediately. Every duplicate observed had that shape: 2026-08-04
+        # 20:52, 2026-08-03 19:34, 2026-07-31 14:36, each a second briefing
+        # hours after the real 08:30 one.
+        #
+        # Past the window we mark the day DONE rather than just skipping, so
+        # the next tick doesn't re-evaluate this every minute until midnight.
+        start_min = hh * 60 + mm
+        now_min = now.hour * 60 + now.minute
+        if now_min - start_min > _BRIEFING_WINDOW_H * 60:
+            memory._meta_set(0, _META_KEY, today)
+            logger.info(
+                "morning: %d:%02d is past the %dh briefing window (starts "
+                "%02d:%02d) — marking today done instead of sending a "
+                "morning briefing this late", now.hour, now.minute,
+                _BRIEFING_WINDOW_H, hh, mm)
+            return " briefing-window-passed"
         from core.config import ALLOWED_CHAT_IDS
         if not ALLOWED_CHAT_IDS:
             return ""
