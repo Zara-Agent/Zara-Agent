@@ -1,0 +1,212 @@
+{
+  "name": "Job Scan — Global Boards",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 6
+            }
+          ]
+        }
+      },
+      "id": "every-6-hours",
+      "name": "Every 6 Hours",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -260,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "scan-jobs",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook:-scan-jobs",
+      "name": "Webhook: scan-jobs",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -260,
+        240
+      ],
+      "webhookId": "job-scan-global-boards"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// n8n Code node: \"Scrape Boards\" (Run Once for All Items)\n// Fetches every configured board, normalizes to the /jobs/ingest contract:\n//   {id, title, company, url, location, source, tags}\n// Built In is the only board that yields data server-side. The other four are\n// listed in BLOCKED on purpose: the scan REPORTS them as blocked rather than\n// silently contributing zero rows (that failure mode has bitten this repo\n// before — a dead backend that looks like \"no matches today\").\n\nconst UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36';\n\n// Built In listing pages. `loc` is the fallback location implied by the page\n// when a card has no explicit one; `tags` records which slice it came from.\nconst BUILTIN_TARGETS = [\n  { url: 'https://builtin.com/jobs/remote/entry-level',      loc: 'Remote', tags: ['remote', 'entry-level'] },\n  { url: 'https://builtin.com/jobs/entry-level',             loc: '',       tags: ['entry-level'] },\n  { url: 'https://builtin.com/jobs/dev-engineering',         loc: '',       tags: ['dev-engineering'] },\n  { url: 'https://builtin.com/jobs/dev-engineering?page=2',  loc: '',       tags: ['dev-engineering'] },\n  { url: 'https://builtin.com/jobs/remote',                  loc: 'Remote', tags: ['remote'] },\n  { url: 'https://builtin.com/jobs/data-analytics',          loc: '',       tags: ['data-analytics'] },\n];\n\n// Probed 2026-08-04. Re-probe before assuming any of these is still blocked.\nconst BLOCKED = [\n  { board: 'wellfound',    why: 'HTTP 403 Cloudflare bot block. Unlock: headless-browser proxy (Browserless/Firecrawl) or their API.' },\n  { board: 'underdog.io',  why: 'Closed network. /jobs is a marketing page, zero listings in HTML. Unlock: none — sign up, employers come to you.' },\n  { board: 'jobgether',    why: 'No public API; sitemap index-offers.xml is empty. Also targets senior professionals, not freshers.' },\n  { board: 'skipthedrive', why: 'RSS dead (/feed/ 302s to HTML); search results are JS-rendered. Unlock: headless-browser proxy.' },\n];\n\nconst CARD_RX    = /<a\\s+href=\"(\\/job\\/[a-z0-9-]+\\/(\\d+))\"[^>]*data-id=\"job-card-title\"[^>]*>([\\s\\S]*?)<\\/a>/gi;\nconst COMPANY_RX = /data-id=\"company-title\"[\\s\\S]*?<span[^>]*>([\\s\\S]*?)<\\/span>/gi;\nconst LOC_RX     = /fa-location-dot[\\s\\S]*?<span[^>]*>([\\s\\S]*?)<\\/span>/i;\n\nfunction strip(s) {\n  return String(s)\n    .replace(/<[^>]+>/g, '')\n    .replace(/&#x2B;/g, '+').replace(/&quot;/g, '\"')\n    .replace(/&#0?39;/g, \"'\").replace(/&#x27;/g, \"'\")\n    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ')\n    .replace(/&amp;/g, '&')          // last, so &amp;lt; doesn't double-decode\n    .replace(/\\s+/g, ' ').trim();\n}\n\nfunction parseBuiltIn(page, target) {\n  const out = [];\n  for (const m of page.matchAll(CARD_RX)) {\n    const path = m[1], jid = m[2], title = strip(m[3]);\n    if (!title) continue;\n\n    // Company: the card renders it just BEFORE the job title anchor.\n    const before = page.slice(Math.max(0, m.index - 4000), m.index);\n    const comps = [...before.matchAll(COMPANY_RX)];\n    const company = comps.length ? strip(comps[comps.length - 1][1]) : '';\n\n    // Location: the location-dot icon sits just AFTER the title anchor.\n    const after = page.slice(m.index + m[0].length, m.index + m[0].length + 4000);\n    const lm = after.match(LOC_RX);\n    const location = (lm ? strip(lm[1]) : '') || target.loc;\n\n    out.push({\n      id: 'builtin:' + jid,            // stable numeric id -> dedup works day one\n      title, company, location,\n      url: 'https://builtin.com' + path,\n      source: 'builtin',\n      tags: target.tags,\n    });\n  }\n  return out;\n}\n\nconst listings = [];\nconst seen = new Set();\nconst report = [];\n\nfor (const target of BUILTIN_TARGETS) {\n  try {\n    const page = await this.helpers.httpRequest({\n      method: 'GET', url: target.url, timeout: 30000,\n      headers: { 'User-Agent': UA, 'Accept': 'text/html' },\n      json: false,\n    });\n    const rows = parseBuiltIn(String(page), target);\n    let added = 0;\n    for (const r of rows) {\n      if (seen.has(r.id)) continue;\n      seen.add(r.id); listings.push(r); added++;\n    }\n    report.push({ board: 'builtin', url: target.url, found: rows.length, new: added, ok: true });\n  } catch (e) {\n    // One dead page must not kill the whole scan.\n    report.push({ board: 'builtin', url: target.url, ok: false, error: String(e.message || e) });\n  }\n}\n\nfor (const b of BLOCKED) {\n  report.push({ board: b.board, ok: false, blocked: true, error: b.why });\n}\n\nconst okPages = report.filter(r => r.ok).length;\nreturn [{\n  json: {\n    listings,\n    stats: {\n      total: listings.length,\n      pages_ok: okPages,\n      pages_failed: report.filter(r => !r.ok && !r.blocked).length,\n      boards_blocked: BLOCKED.length,\n    },\n    report,\n    // Loud signal: Built In is the only live source, so zero rows means the\n    // parser broke (their markup changed), not \"no jobs today\".\n    warning: listings.length === 0\n      ? 'SCRAPER BROKE: 0 listings from Built In. Check the card selectors in the Scrape Boards node.'\n      : null,\n  },\n}];\n"
+      },
+      "id": "scrape-boards",
+      "name": "Scrape Boards",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8080/jobs/ingest",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ listings: $json.listings }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "post-/jobs/ingest",
+      "name": "POST /jobs/ingest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        240,
+        140
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "HdGTB8TK6MD2ZZxE",
+          "name": "Zara webhook X-Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Shape the response Zara sees when she fires this from chat.\nconst scrape = $('Scrape Boards').first().json;\nconst ingest = $input.first().json || {};\nconst blocked = scrape.report.filter(r => r.blocked).map(r => r.board);\nconst failed  = scrape.report.filter(r => !r.ok && !r.blocked);\n\nlet summary = `scanned ${scrape.stats.pages_ok} Built In pages -> ${scrape.stats.total} listings; `\n            + `ingested ${ingest.added ?? '?'} new, ${ingest.duplicates ?? '?'} dupes.`;\nif (failed.length) summary += ` ${failed.length} page(s) FAILED.`;\nif (blocked.length) summary += ` Not scrapable: ${blocked.join(', ')}.`;\nif (scrape.warning) summary += ' ' + scrape.warning;\n\nreturn [{ json: {\n  ok: !scrape.warning && failed.length === 0,\n  summary,\n  added: ingest.added ?? null,\n  duplicates: ingest.duplicates ?? null,\n  found: scrape.stats.total,\n  blocked_boards: blocked,\n  report: scrape.report,\n} }];\n"
+      },
+      "id": "summarize",
+      "name": "Summarize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        140
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "wellfound-(blocked-—-403)",
+      "name": "Wellfound (BLOCKED — 403)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        0,
+        420
+      ],
+      "disabled": true,
+      "notes": "Wellfound returns HTTP 403 (Cloudflare bot block) to any plain HTTP request.\nTO UNLOCK: route this node through a headless-browser proxy (Browserless,\nFirecrawl, ScrapingBee) or use an official Wellfound API key, then move the\nparsing into the Scrape Boards node. Probed 2026-08-04.\nNOTE: Wellfound is US-startup heavy — low fit for an India-based fresher.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {},
+      "id": "underdog.io-(blocked-—-no-listings)",
+      "name": "Underdog.io (BLOCKED — no listings)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        0,
+        550
+      ],
+      "disabled": true,
+      "notes": "Underdog.io is a CLOSED network: /jobs is a marketing page with zero job\nlistings in the HTML. There is nothing to scrape by design — you submit a\nprofile once and vetted employers come to you.\nTO UNLOCK: nothing to automate. Create an account manually. Probed 2026-08-04.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {},
+      "id": "jobgether-(blocked-—-no-feed)",
+      "name": "Jobgether (BLOCKED — no feed)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        0,
+        680
+      ],
+      "disabled": true,
+      "notes": "No public API found; /sitemap/index-offers.xml is empty (9 bytes, 0 <loc>).\nSite self-describes as a 'Career Platform for Senior Professionals' — the\njob_pipeline scorer docks senior roles -6, so fit is poor regardless.\nTO UNLOCK: a headless-browser proxy against their search UI. Probed 2026-08-04.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {},
+      "id": "skipthedrive-(blocked-—-dead-rss)",
+      "name": "SkipTheDrive (BLOCKED — dead RSS)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        0,
+        810
+      ],
+      "disabled": true,
+      "notes": "/feed/ and /?feed=rss2 both 302 to HTML (0 <item> elements) — the RSS is dead.\nSearch results are JS-rendered, so nothing is in the server HTML.\nTO UNLOCK: a headless-browser proxy. Low value anyway — SkipTheDrive mostly\nrelinks jobs already on other boards, so expect heavy dedup. Probed 2026-08-04.",
+      "notesInFlow": true
+    }
+  ],
+  "connections": {
+    "Every 6 Hours": {
+      "main": [
+        [
+          {
+            "node": "Scrape Boards",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook: scan-jobs": {
+      "main": [
+        [
+          {
+            "node": "Scrape Boards",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Scrape Boards": {
+      "main": [
+        [
+          {
+            "node": "POST /jobs/ingest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "POST /jobs/ingest": {
+      "main": [
+        [
+          {
+            "node": "Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

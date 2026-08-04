@@ -61,15 +61,23 @@ def _resolve_workflow(name: str) -> tuple:
 
 
 def _trigger_type(wf: dict) -> str:
-    """Return the trigger type: 'webhook' | 'schedule' | 'manual' | 'other'."""
-    for n in wf.get("nodes", []):
-        t = n.get("type", "")
-        if "webhook" in t:
-            return "webhook"
-        if "schedule" in t or "cron" in t:
-            return "schedule"
-        if "manual" in t or "form" in t:
-            return "manual"
+    """Return the trigger type: 'webhook' | 'schedule' | 'manual' | 'other'.
+
+    A workflow may carry SEVERAL triggers (Job Scan — Global Boards runs on a
+    6-hourly schedule *and* exposes a webhook so Zara can fire it from chat).
+    Webhook therefore wins over everything: it's the only one that answers the
+    "can I run this on demand?" question this is used for. Scanning node-by-node
+    and returning on the first match got this wrong whenever the schedule
+    trigger happened to be earlier in the array, which made chat-firable
+    workflows look unfirable.
+    """
+    types = [n.get("type", "") for n in wf.get("nodes", [])]
+    if any("webhook" in t for t in types):
+        return "webhook"
+    if any("schedule" in t or "cron" in t for t in types):
+        return "schedule"
+    if any("manual" in t or "form" in t for t in types):
+        return "manual"
     return "other"
 
 

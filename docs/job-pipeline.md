@@ -6,7 +6,8 @@ briefing. Code: `core/job_pipeline.py`. Store: `DATA_DIR/jobs.db` (SQLite).
 ## Flow
 
 1. **n8n** scrapes job boards on a schedule (RemoteOK, Remotive, HN, LinkedIn,
-   and India boards via TinyFish — Naukri/Internshala/LinkedIn).
+   and India boards via TinyFish — Naukri/Internshala/LinkedIn), plus the
+   global boards workflow below.
 2. n8n POSTs the listings to `POST /jobs/ingest` (webhook, `X-Secret`).
 3. `ingest()` dedupes, scores each against `job_profile.json`, and stores them.
 4. The morning briefing picks the top-scored jobs and shows them.
@@ -50,6 +51,95 @@ dedup against them). DB backups at `/tmp/jobs.db.bak*`.
 SEO spam — treat them as hostile), scores location on its own field (+3 for
 India — a role he can take beats a better one he can't), penalises seniority
 (fresher), and parses stated experience with `_min_years()`.
+
+## Global boards workflow (added 2026-08-04)
+
+`n8n/job-scan-global-boards.json` — import it in the n8n UI, then activate.
+Two triggers: a 6-hourly schedule, and a Webhook on `/webhook/scan-jobs` so
+Zara can fire it from chat with `n8n_run_workflow(name="Job Scan — Global
+Boards")`. No Zara code change was needed — the n8n bridge skills already
+exist in `tools/n8n_tools.py`.
+
+It POSTs to `http://localhost:8080/jobs/ingest` with `X-Secret` read from
+`{{ $env.WEBHOOK_SECRET }}` — the secret is **not** in the repo JSON.
+
+### Which of the five boards actually work
+
+Five boards were probed on 2026-08-04. Only one yields data server-side:
+
+| Board | Probe | Status |
+|---|---|---|
+| **Built In** | 200, server-rendered, 25 jobs/page, stable numeric ids | ✅ **live** |
+| SkipTheDrive | `/feed/` + `?feed=rss2` 302 → HTML, 0 `<item>`; listings JS-rendered | ❌ disabled node |
+| Jobgether | no public API; `sitemap/index-offers.xml` empty (9 bytes) | ❌ disabled node |
+| Wellfound | HTTP 403, Cloudflare bot block | ❌ disabled node |
+| Underdog.io | `/jobs` is a marketing page, zero listings — closed network | ❌ disabled node |
+
+The four dead ones are parked on the canvas as **disabled NoOp nodes** whose
+`notes` record the blocker and what would unlock it (a headless-browser proxy
+for three; nothing for Underdog — it's a profile-submit, sign up by hand).
+They are deliberately visible rather than absent, and the scrape node emits
+them in its `report` so a scan never *silently* contributes zero.
+
+### Built In parsing
+
+Cards are matched positionally, not by CSS class (classes churn, this doesn't):
+
+- title + url + id — `<a href="/job/<slug>/<id>" data-id="job-card-title">`
+- company — nearest `data-id="company-title"` **before** the title anchor
+- location — first `fa-location-dot` span **after** the title anchor
+
+`id` is stored as `builtin:<numeric id>`, so dedup works from the first run
+(no URL-tracking-param problem like LinkedIn had).
+
+Verified live: 59 unique jobs over 6 listing pages, **0 missing company, 0
+missing location**; 35 clear the `min_score=3` briefing bar; entry-level roles
+score 9–13 and senior/manager roles sink to −6.
+
+**Caveat — Built In is a US board.** Most rows are US locations a fresher in
+India can't take. Its `remote/entry-level` slice does return some India roles
+(Kolkata, Gujarat) and `_score()` correctly gives those +3, but the India
+inventory is thin and skews non-engineering. Treat Built In as a supplement to
+the India boards, not a replacement.
+
+### Live status
+
+Imported and **active** on the Pi as workflow id `wpo7SLo9tE2OK6zL`.
+First real run: 119 listings from 6/6 pages, 119 ingested. Second run:
+116 dupes, 3 new — dedup confirmed working. 73 of the 119 clear `score>=3`.
+Built In is now the second-largest source in `jobs.db` after linkedin.
+
+### Gotcha: `localhost` vs `127.0.0.1` (cost us an ECONNREFUSED)
+
+The ingest URL **must** be `http://127.0.0.1:8080/jobs/ingest`. The webhook
+service listens on `0.0.0.0:8080` (IPv4 only), but Node 17+ resolves
+`localhost` to IPv6 `::1` first — so n8n dials `[::1]:8080` and gets
+`ECONNREFUSED`. `curl` prefers IPv4, so the identical URL works fine from a
+shell, which makes this look like the service is down when it isn't.
+
+### Gotcha: n8n denies `$env` in expressions
+
+`{{ $env.WEBHOOK_SECRET }}` fails with `ExpressionError: access to env vars
+denied` (n8n runs with `N8N_BLOCK_ENV_ACCESS_IN_NODE` on). The `X-Secret`
+header comes from a **Header Auth credential** — "Zara webhook X-Secret",
+id `HdGTB8TK6MD2ZZxE`. A fresh n8n needs it recreated and the id repointed.
+Bonus: the secret stays out of the repo JSON either way.
+
+### Gotcha: `_trigger_type` and multi-trigger workflows
+
+This workflow has *both* a schedule and a webhook trigger.
+`tools/n8n_tools._trigger_type` used to return on the first matching node, so
+whenever the schedule trigger sorted earlier it reported `schedule` and
+`n8n_run_workflow` refused to fire the workflow from chat. Fixed 2026-08-04 —
+webhook now wins over every other trigger, since it is the only one that
+answers "can I run this on demand?".
+
+### Gotcha: Built In's JSON-LD is entity-encoded
+
+The page carries a `schema.org` `ItemList`, but the script tag is
+`type="application/ld&#x2B;json"` — the `+` is HTML-entity-encoded. A parser
+matching the literal `application/ld+json` finds **zero** blocks. The card
+parser above is used instead because the JSON-LD lacks company and location.
 
 ## Hard rule
 
