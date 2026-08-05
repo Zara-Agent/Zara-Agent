@@ -2919,7 +2919,14 @@ async def api_tools(request: web.Request) -> web.Response:
             tool_list.append({
                 "name": s.name,
                 "description": s.description,
-                "parameters": (s.schema or {}).get("properties", {})
+                # Skill.parameters, not .schema — the field has always been
+                # called parameters (gateway/skill.py:68). s.schema raised
+                # AttributeError and killed the whole Tools tab with
+                # "Failed to load tools: 'Skill' object has no attribute
+                # 'schema'" (seen 2026-08-05).
+                "parameters": (getattr(s, "parameters", None) or {}).get("properties", {}),
+                "category": getattr(s, "category", "general"),
+                "always_on": bool(getattr(s, "always_on", False)),
             })
         return web.json_response(tool_list)
     except Exception as e:

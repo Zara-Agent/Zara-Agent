@@ -25,6 +25,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # has to be set before the project imports below.
 _TMP_ROOT = tempfile.mkdtemp(prefix="zara-test-delegation-")
 os.environ["AGENT_WORKSPACE_ROOT"] = str(Path(_TMP_ROOT) / "agent_workspaces")
+# THIRD side effect: run_agent pushes "Rhea finished" to the PWA, which
+# forwards it to Owner's PHONE. Isolating the workspace and the status file
+# did not stop that — 18 pushes quoting these fixtures stacked on his lock
+# screen on 2026-08-05. A test must never notify a human.
+os.environ["ZARA_DISABLE_AGENT_PUSH"] = "1"
 
 from gateway import Gateway, GatewayConfig, CallContext, Session
 

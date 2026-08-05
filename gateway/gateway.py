@@ -256,6 +256,15 @@ async def _notify_agent_done(pet: str, canonical: str, status: str,
     that resolve localhost to ::1 get ECONNREFUSED. That exact bug cost an
     evening on the n8n side (see docs/job-pipeline.md).
     """
+    # Kill switch. This posts to the live PWA, which pushes to Owner's PHONE.
+    # tests/test_delegation_guard.py fires the real run_agent, so every suite
+    # run sent him a real "Rhea finished" push — 18 of them stacked on his lock
+    # screen on 2026-08-05, all quoting test fixtures. Isolating the workspace
+    # and the status file was not enough; the push is a third side effect and
+    # needs its own switch.
+    if os.environ.get("ZARA_DISABLE_AGENT_PUSH", "").strip() in ("1", "true", "yes"):
+        logger.debug("agent-done push disabled by ZARA_DISABLE_AGENT_PUSH")
+        return
     try:
         from core.config import WEBHOOK_SECRET
         import aiohttp
