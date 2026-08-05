@@ -1631,6 +1631,12 @@ textarea {
   <section class="tab-content" id="tab-subagents">
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px">
       <div class="card">
+        <h2>⚡ Working Right Now</h2>
+        <div id="agents-active">
+          <div class="stat"><span class="stat-label">Loading…</span></div>
+        </div>
+      </div>
+      <div class="card">
         <h2>🤖 Registered Sub-Agents</h2>
         <div id="subagents-list">
           <div class="stat"><span class="stat-label">Loading sub-agents...</span></div>
@@ -1924,6 +1930,58 @@ async function loadStats() {
   } catch{}
 }
 loadStats(); setInterval(loadStats, 15000);
+
+// ── Live agent status ──────────────────────────────────────────────────────
+// Reads /api/agents/active, which is backed by core/agent_status — a FILE,
+// because the bot runs sub-agents in a different process and this server's
+// own Gateway never sees them.
+let _agentKeys = '';
+function _agAgo(s){ if(s==null) return ''; s=Math.max(0,Math.round(s));
+  return s<60 ? s+'s' : (s<3600 ? Math.round(s/60)+'m' : (s/3600).toFixed(1)+'h'); }
+function _agEsc(t){ const d=document.createElement('div'); d.textContent=(t==null?'':String(t)); return d.innerHTML; }
+
+async function loadAgentStatus(){
+  try{
+    const snap = await (await safeFetch('/api/agents/active')).json();
+    const box = document.getElementById('agents-active');
+    const act = snap.active || [];
+    if(box){
+      if(!act.length){
+        const r=(snap.recent||[])[0];
+        box.innerHTML = '<div class="stat"><span class="stat-label">Nobody working'
+          + (r ? ' · last: '+_agEsc(r.pet||r.agent)+' '+_agEsc(r.status) : '')
+          + '</span></div>';
+      } else {
+        box.innerHTML = act.map(a =>
+          '<div class="stat"><span class="stat-label">⚡ '+_agEsc(a.pet||a.agent)
+          + ' — '+_agEsc(a.task||'')+'</span><span class="stat-value">'
+          + _agAgo(a.running_for_s)+'</span></div>').join('');
+      }
+    }
+    // badge the registered cards
+    document.querySelectorAll('.agent-card h3').forEach(h=>{
+      const nm=(h.textContent||'').replace(/[^A-Za-z_]/g,'').toLowerCase();
+      const on=act.some(a=>(a.agent||'').toLowerCase()===nm||(a.pet||'').toLowerCase()===nm);
+      h.style.opacity = on ? '1' : '';
+      if(on && !/⚡/.test(h.textContent)) h.textContent = '⚡ '+h.textContent;
+      if(!on) h.textContent = h.textContent.replace(/^⚡ /,'');
+    });
+    // notify on completion, only in a tab that saw it start
+    const keys = act.map(a=>a.agent+':'+(a.chat_id??'')).sort().join(',');
+    if(_agentKeys && keys !== _agentKeys){
+      _agentKeys.split(',').filter(k=>k && !keys.split(',').includes(k)).forEach(k=>{
+        const rec=(snap.recent||[]).find(r=>(r.agent+':'+(r.chat_id??''))===k);
+        if(rec && 'Notification' in window && Notification.permission==='granted'){
+          new Notification((rec.pet||rec.agent)+' '+(rec.status==='success'?'finished':'hit a problem'),
+            {body:(rec.summary||'').slice(0,140), tag:k});
+        }
+        if(rec && typeof toast==='function') toast((rec.pet||rec.agent)+' '+rec.status);
+      });
+    }
+    _agentKeys = keys;
+  }catch(e){ /* offline or logged out — retry next tick */ }
+}
+loadAgentStatus(); setInterval(loadAgentStatus, 5000);
 
 // ── Sub-Agents Logic ───────────────────────────────────────────────────────
 let loadedSubAgents = [];
