@@ -1,0 +1,316 @@
+{
+  "name": "News Digest",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 6
+            }
+          ]
+        }
+      },
+      "name": "Daily 6am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -200
+      ],
+      "id": "2364d7d6-19ae-48a7-bc0b-f43717356229"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "news-scan"
+      },
+      "name": "On demand",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        200
+      ],
+      "id": "70c273b3-19d5-48a6-a141-af461019fd6d",
+      "webhookId": "8326f88e-03b4-41bb-875f-56981429f596"
+    },
+    {
+      "parameters": {
+        "url": "https://hnrss.org/best",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+            },
+            {
+              "name": "Accept",
+              "value": "application/rss+xml, application/xml, text/xml"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "name": "HN best",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        -200
+      ],
+      "id": "c34dd50e-076a-4a37-93d5-c8fc8743f420",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "notes": "Was rssFeedRead, which sends no User-Agent — hnrss.org 429s anonymous clients and the whole digest died here (news feed went 4 days stale, fixed 2026-08-05).",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "url": "https://techcrunch.com/feed/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+            },
+            {
+              "name": "Accept",
+              "value": "application/rss+xml, application/xml, text/xml"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "name": "TechCrunch",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "id": "582f4027-9c50-41e4-ba2a-50cb103cf094",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "notes": "Was rssFeedRead, which sends no User-Agent — hnrss.org 429s anonymous clients and the whole digest died here (news feed went 4 days stale, fixed 2026-08-05).",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "url": "https://feeds.arstechnica.com/arstechnica/index",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+            },
+            {
+              "name": "Accept",
+              "value": "application/rss+xml, application/xml, text/xml"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "name": "Ars Technica",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        200
+      ],
+      "id": "04d4376b-7a4c-4088-b079-43de936ea865",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "notes": "Was rssFeedRead, which sends no User-Agent — hnrss.org 429s anonymous clients and the whole digest died here (news feed went 4 days stale, fixed 2026-08-05).",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "numberInputs": 3
+      },
+      "name": "Merge",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        440,
+        0
+      ],
+      "id": "32a38ca3-b241-4100-ba30-bca8873e5526"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Accepts BOTH shapes:\n//   * {title, link}  — parsed, as rssFeedRead emitted\n//   * {data: \"<rss>…\"} — raw XML, as httpRequest emits (needed because\n//     rssFeedRead cannot set a User-Agent and hnrss.org 429s anonymous\n//     clients, which took the whole digest down for 4 days)\nfunction decode(s) {\n  return String(s == null ? '' : s)\n    .replace(/<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>/g, '$1')\n    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')\n    .replace(/&quot;/g, '\"').replace(/&#0?39;/g, \"'\").replace(/&apos;/g, \"'\")\n    .replace(/&nbsp;/g, ' ')\n    .replace(/&amp;/g, '&')        // last, so &amp;lt; does not double-decode\n    .replace(/<[^>]+>/g, '')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\nfunction fromXml(xml) {\n  const rows = [];\n  // RSS <item> and Atom <entry>\n  const blocks = String(xml).match(/<(item|entry)\\b[\\s\\S]*?<\\/\\1>/gi) || [];\n  for (const b of blocks) {\n    const tm = b.match(/<title[^>]*>([\\s\\S]*?)<\\/title>/i);\n    let lm = b.match(/<link[^>]*>([\\s\\S]*?)<\\/link>/i);\n    let link = lm ? decode(lm[1]) : '';\n    if (!link) {                                   // Atom: <link href=\"…\"/>\n      const hm = b.match(/<link[^>]*href=[\"']([^\"']+)[\"']/i);\n      if (hm) link = hm[1];\n    }\n    const title = tm ? decode(tm[1]) : '';\n    if (title && link) rows.push({ title, link });\n  }\n  return rows;\n}\n\nconst out = [];\nconst seen = new Set();\nfor (const item of $input.all()) {\n  const j = item.json || {};\n  let rows;\n  if (j.title && j.link) {\n    rows = [{ title: j.title, link: j.link }];      // already parsed\n  } else {\n    const raw = j.data || j.body || j.response || '';\n    rows = typeof raw === 'string' && raw.includes('<') ? fromXml(raw) : [];\n  }\n  for (const r of rows) {\n    if (seen.has(r.link)) continue;\n    seen.add(r.link);\n    let src = 'news';\n    try { src = new URL(r.link).hostname.replace('www.', ''); } catch (e) {}\n    out.push({ id: r.link, title: r.title, url: r.link, source: src });\n  }\n}\nreturn [{ json: { kind: 'news', items: out.slice(0, 40) } }];\n"
+      },
+      "name": "Normalize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "id": "f0c620ba-0953-4763-9766-d1740a898fbc"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://192.168.0.2:8080/feed/ingest",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Secret",
+              "value": "change-me"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "name": "Ingest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        0
+      ],
+      "id": "0ab0e285-3d75-47a9-89e4-87604cf50e31"
+    }
+  ],
+  "connections": {
+    "Daily 6am": {
+      "main": [
+        [
+          {
+            "node": "HN best",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TechCrunch",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Ars Technica",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "On demand": {
+      "main": [
+        [
+          {
+            "node": "HN best",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "TechCrunch",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Ars Technica",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HN best": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "TechCrunch": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Ars Technica": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize": {
+      "main": [
+        [
+          {
+            "node": "Ingest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
