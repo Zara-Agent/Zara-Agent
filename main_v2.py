@@ -83,6 +83,7 @@ ZARA_CRON_PRIMARY = _os.environ.get("ZARA_CRON_PRIMARY", "0") == "1"
 from gateway import (
     Gateway, GatewayConfig, ollama_llm, Skill, SkillRegistry,
 )
+from gateway.skill import CallContext   # gateway slash commands build one
 from legacy.memory import ConversationMemory as _Memory
 from tools.parse_tg_tool_schema import extract_schema_from_description
 from core.system_prompt import build_system_prompt as _build_v1_persona
@@ -1072,6 +1073,22 @@ async def run():
             replied_text,
         )
 
+    #: Slash words the GATEWAY owns, mapped to (skill, args). handlers.py
+    #: owns /start /status /checkup /evolution; anything else starting with
+    #: "/" used to fall through both paths and do nothing — "/task" was
+    #: silently ignored (reported 2026-08-05).
+    #:
+    #: These are dispatched DIRECTLY to the skill rather than being fed to the
+    #: model as text: a slash command should be deterministic. Routing "/task"
+    #: through the LLM and hoping it picks set_mode is exactly the kind of
+    #: maybe-it-fires behaviour a command is supposed to avoid.
+    _GATEWAY_SLASH = {
+        "task":  ("set_mode", {"mode": "task"}),
+        "chat":  ("set_mode", {"mode": "chat"}),
+        "auto":  ("set_mode", {"mode": "auto"}),
+        "mode":  ("set_mode", {"mode": "auto"}),
+    }
+
     def _should_handle(e) -> bool:
         """True if the v2 gateway should respond to this text message.
 
@@ -1086,8 +1103,18 @@ async def run():
         # needs to see it). Only real media (photo/video/doc) is handled by
         # its own path, so skip those here.
         _real_media = bool(e.media) and type(e.media).__name__ != "MessageMediaWebPage"
-        if not e.text or e.text.startswith("/") or _real_media:
+        if not e.text or _real_media:
             return False
+        # Slash text is normally a v1 command (handlers.py owns /start,
+        # /status, /checkup, /evolution) so the gateway stays out of its way.
+        # But a slash word that is NOT a registered command used to fall
+        # through BOTH paths and do nothing at all — "/task" was silently
+        # ignored (reported 2026-08-05). Gateway-owned slash words are let
+        # through here and mapped to their skill below.
+        if e.text.startswith("/"):
+            _word = e.text[1:].split()[0].lower() if e.text[1:].split() else ""
+            if _word not in _GATEWAY_SLASH:
+                return False
         if e.is_private:
             return e.sender_id in ALLOWED_CHAT_IDS
         if not GROUP_CHATS_ENABLED:
@@ -1224,6 +1251,28 @@ async def run():
         try:
             logger.info(f"v2: routing text from chat {event.chat_id}: {event.text[:60]}")
 
+            # ── gateway slash commands ───────────────────────────────────
+            # Deterministic: call the skill, reply with its result. No model
+            # in the loop, so /task cannot silently no-op.
+            if event.text.startswith("/"):
+                _parts = event.text[1:].split()
+                _cmd = _parts[0].lower() if _parts else ""
+                _entry = _GATEWAY_SLASH.get(_cmd)
+                if _entry:
+                    _skill_name, _args = _entry
+                    _skill = gw.registry.get(_skill_name)
+                    if _skill is None:
+                        await event.respond(f"/{_cmd} is not available right now")
+                        return
+                    _sess = gw.session_for(event.chat_id)
+                    _ctx = CallContext(gateway=gw, session=_sess,
+                                       chat_id=event.chat_id)
+                    _out = _skill.fn(_args, ctx=_ctx)
+                    if asyncio.iscoroutine(_out):
+                        _out = await _out
+                    await event.respond(str(_out))
+                    return
+
             # ── reel/link flow ────────────────────────────────────────────
             import time as _t
             from utils.reel_dl import extract_reel_url
@@ -1299,6 +1348,24 @@ async def run():
                 tc for tc in result.tool_calls
                 if tc.get("status") == "error"
             ]
+            # ...but ONLY when she hasn't already owned the failure herself.
+            # This net exists to catch a FALSE success claim. When the reply
+            # already says it didn't work — "a chat message" — appending "the model may have claimed
+            # success above" repeats the bad news in raw plumbing AND accuses
+            # her of lying when she was straight with him (seen 2026-08-05,
+            # manga_download). Same rule agent_loop._enforce_failure_honesty
+            # already uses, and the same regex, so the two cannot drift.
+            if failed_sends:
+                try:
+                    from gateway.agent_loop import AgentLoop as _AL
+                    if _AL._FAILURE_ACK.search(reply or ""):
+                        logger.info(
+                            "tool failure already acknowledged in the reply — "
+                            "skipping the correction block (%s)",
+                            ", ".join(tc["name"] for tc in failed_sends))
+                        failed_sends = []
+                except Exception as _e:
+                    logger.debug("failure-ack check skipped: %s", _e)
             if failed_sends:
                 names = ", ".join(tc["name"] for tc in failed_sends)
                 corrections = []
@@ -1309,9 +1376,8 @@ async def run():
                     corrections.append(f"{tc['name']}: {err}")
                 correction_block = (
                     "\n\n---\n"
-                    f"⚠️ **Heads up — {len(failed_sends)} tool(s) failed in this turn "
-                    f"({names}).** The model may have claimed success above, "
-                    f"but they actually did not happen. Real reason:\n"
+                    f"⚠️ **Heads up — {len(failed_sends)} tool(s) failed "
+                    f"({names}).** That didn't happen. Why:\n"
                     + "\n".join(f"  • {c}" for c in corrections)
                 )
                 reply = reply + correction_block

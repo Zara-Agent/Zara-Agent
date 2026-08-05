@@ -2810,6 +2810,23 @@ async def api_stats(request: web.Request) -> web.Response:
 
 # ── API: subagents ────────────────────────────────────────────────────────────
 
+async def api_agents_active(request: web.Request) -> web.Response:
+    """Who is working right now, and what finished lately.
+
+    Read from core.agent_status, NOT from this process's Gateway: the bot
+    (zara-telegram) runs the sub-agents in a different process, so
+    Gateway._agent_inflight here is always empty. The status file is the only
+    thing that actually knows.
+    """
+    if not _get_session(request) and request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        from core import agent_status
+        return web.json_response(agent_status.snapshot())
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
+
+
 async def api_subagents(request: web.Request) -> web.Response:
     try:
         import agents.subagent_base as subagent_base
@@ -3338,6 +3355,7 @@ def make_app() -> web.Application:
     
     # Control Panel API
     app.router.add_get("/api/subagents",             api_subagents)
+    app.router.add_get("/api/agents/active",         api_agents_active)
     app.router.add_post("/api/run_subagent",         api_run_subagent)
     app.router.add_get("/api/logs",                  api_logs)
     app.router.add_post("/api/run_sandbox",          api_run_sandbox)

@@ -245,6 +245,37 @@ def _classify_turn_mode(text: str, session) -> str:
     return _leave_task()
 
 
+async def _notify_agent_done(pet: str, canonical: str, status: str,
+                             output: str = "") -> None:
+    """Push "Rhea finished" to the PWA. Best-effort, never raises.
+
+    Reuses the PWA's existing /api/push/send, which also records the entry in
+    notification history — so a missed push still shows up in the app.
+
+    127.0.0.1, never localhost: the server binds IPv4-only and Node/py clients
+    that resolve localhost to ::1 get ECONNREFUSED. That exact bug cost an
+    evening on the n8n side (see docs/job-pipeline.md).
+    """
+    try:
+        from core.config import WEBHOOK_SECRET
+        import aiohttp
+        ok = status == "success"
+        body = " ".join((output or "").split())[:140] or (
+            "finished" if ok else "hit a problem")
+        payload = {
+            "title": f"{pet} {'finished' if ok else 'hit a problem'}",
+            "body": body,
+            "url": "/#agents",
+        }
+        timeout = aiohttp.ClientTimeout(total=6)
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            await sess.post("http://127.0.0.1:8090/api/push/send",
+                            json=payload,
+                            headers={"X-Secret": WEBHOOK_SECRET})
+    except Exception as e:
+        logger.debug("agent-done push skipped: %s", e)
+
+
 def _chunk_text(text: str, limit: int = 3900) -> list[str]:
     """Split ``text`` into Telegram-sized chunks (~4096 cap), preferring
     paragraph then line boundaries so a long sub-agent result stays
@@ -1209,9 +1240,26 @@ def _builtin_skills() -> list[Skill]:
             finally:
                 if inflight is not None:
                     inflight.pop(key, None)
+                try:
+                    from core import agent_status as _st
+                    _status = getattr(result, "status", "unknown") if result else "error"
+                    _out = (getattr(result, "output", "") or "") if result else ""
+                    _st.mark_done(canonical, chat_id=chat_id,
+                                  status=_status, summary=_out[:300])
+                    await _notify_agent_done(pet, canonical, _status, _out)
+                except Exception as _e:
+                    logger.debug("agent_status.mark_done skipped: %s", _e)
 
         if inflight is not None:
             inflight[key] = _time.time()
+        # Cross-process status for the PWA. zara-server runs its own Gateway
+        # and cannot see _agent_inflight, so the "who is working" screen reads
+        # this file instead. Best-effort: never let telemetry break a run.
+        try:
+            from core import agent_status as _st
+            _st.mark_start(canonical, task, chat_id=chat_id, pet=pet)
+        except Exception as _e:
+            logger.debug("agent_status.mark_start skipped: %s", _e)
         t = asyncio.create_task(_job())
         tasks = getattr(gw, "_agent_tasks", None)
         if tasks is not None:

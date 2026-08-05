@@ -652,6 +652,108 @@ Ctrl+E — Export chat`);
             }
         });
         
+
+        // ── live agent status ────────────────────────────────────────────
+        // The sidebar agent list and Active Tasks panel were static markup —
+        // every dot said "idle" forever. They now poll /api/agents/active,
+        // which reads core/agent_status (the bot runs sub-agents in a
+        // DIFFERENT process, so the server's own Gateway never sees them).
+        const AGENT_POLL_MS = 5000;
+        let _lastActiveKeys = '';
+
+        function _agentKey(a) { return a.agent + ':' + (a.chat_id ?? ''); }
+
+        function _ago(sec) {
+            if (sec == null) return '';
+            const s = Math.max(0, Math.round(sec));
+            if (s < 60) return s + 's';
+            if (s < 3600) return Math.round(s / 60) + 'm';
+            return (s / 3600).toFixed(1) + 'h';
+        }
+
+        function renderAgents(snap) {
+            const active = snap.active || [];
+            const byAgent = {};
+            active.forEach(a => { byAgent[(a.agent || '').toLowerCase()] = a; });
+
+            // sidebar dots — match on data-agent (pet name) OR the canonical
+            document.querySelectorAll('.agent-item').forEach(el => {
+                const tag = (el.dataset.agent || '').toLowerCase();
+                const nameEl = el.querySelector('.agent-name');
+                const pet = nameEl ? nameEl.textContent.trim().toLowerCase() : '';
+                const hit = active.find(a =>
+                    (a.agent || '').toLowerCase() === tag ||
+                    (a.pet || '').toLowerCase() === tag ||
+                    (a.pet || '').toLowerCase() === pet);
+                const dot = el.querySelector('.agent-status');
+                if (!dot) return;
+                dot.classList.toggle('busy', !!hit);
+                dot.classList.toggle('idle', !hit);
+                el.title = hit ? (hit.task || 'working') : 'idle';
+            });
+
+            // Active Tasks panel
+            const list = document.getElementById('task-list');
+            if (!list) return;
+            if (!active.length) {
+                const recent = (snap.recent || [])[0];
+                list.innerHTML = '<div class="empty-state" style="padding:20px;">'
+                    + '<span style="font-size:11px;">No active tasks'
+                    + (recent ? ' &middot; last: ' + _esc(recent.pet || recent.agent)
+                        + ' ' + _esc(recent.status) : '')
+                    + '</span></div>';
+                return;
+            }
+            list.innerHTML = active.map(a =>
+                '<div class="agent-item" style="align-items:flex-start;">'
+              + '<div class="agent-status busy" style="margin-top:5px;"></div>'
+              + '<div style="min-width:0;">'
+              + '<div class="agent-name">' + _esc(a.pet || a.agent) + '</div>'
+              + '<div style="font-size:11px;color:var(--text-muted);'
+              + 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">'
+              + _esc(a.task || '') + '</div></div>'
+              + '<span class="agent-role">' + _ago(a.running_for_s) + '</span>'
+              + '</div>').join('');
+        }
+
+        function _esc(t) {
+            const d = document.createElement('div');
+            d.textContent = t == null ? '' : String(t);
+            return d.innerHTML;
+        }
+
+        async function pollAgents() {
+            try {
+                const r = await fetch('/api/agents/active', {credentials: 'same-origin'});
+                if (!r.ok) return;                     // 401 before login is fine
+                const snap = await r.json();
+                renderAgents(snap);
+
+                // Notify when a run FINISHES, and only in a tab that saw it
+                // start — otherwise every open tab re-announces old history
+                // on load.
+                const keys = (snap.active || []).map(_agentKey).sort().join(',');
+                if (_lastActiveKeys && keys !== _lastActiveKeys) {
+                    const done = _lastActiveKeys.split(',')
+                        .filter(k => k && !keys.split(',').includes(k));
+                    done.forEach(k => {
+                        const rec = (snap.recent || []).find(r2 => _agentKey(r2) === k);
+                        if (rec && 'Notification' in window
+                            && Notification.permission === 'granted') {
+                            new Notification(
+                                (rec.pet || rec.agent) + ' '
+                                + (rec.status === 'success' ? 'finished' : 'hit a problem'),
+                                {body: (rec.summary || '').slice(0, 140), tag: k});
+                        }
+                    });
+                }
+                _lastActiveKeys = keys;
+            } catch (e) { /* offline / server restart — try again next tick */ }
+        }
+
+        pollAgents();
+        setInterval(pollAgents, AGENT_POLL_MS);
+
         // Focus input on load
         messageInput.focus();
     </script>
