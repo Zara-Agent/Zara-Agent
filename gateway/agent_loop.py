@@ -142,6 +142,11 @@ class AgentLoop:
         # they aren't told they're Zara and then contradicted by persona.
         self.identity = identity
 
+    def _model_for(self, session) -> str:
+        """Which model serves THIS turn.
+        """
+        return self.model
+
     # ---- public ----
 
     # Words that count as owning up, in the three registers he actually gets
@@ -190,7 +195,7 @@ class AgentLoop:
                 "found, downloaded or finished anything. Reply with the message "
                 "only."))]
             resp = await self.llm(LLMRequest(
-                model=self.model,
+                model=self._model_for(session),
                 messages=messages_to_dicts(retry_msgs),
                 options={"temperature": 0.0, "num_ctx": self.num_ctx},
             ))
@@ -249,7 +254,7 @@ class AgentLoop:
         # `messages`, `errors` and `all_tool_calls` are passed by reference,
         # so middleware mutations are seen by the loop directly.
         mw_ctx = TurnContext(
-            session=session, messages=messages, model=self.model,
+            session=session, messages=messages, model=self._model_for(session),
             num_ctx=self.num_ctx, errors=errors, tool_calls=all_tool_calls)
         await self.middleware.before_turn(mw_ctx)
 
@@ -277,7 +282,7 @@ class AgentLoop:
             await self.middleware.before_model(mw_ctx)
             # Call the LLM
             req = LLMRequest(
-                model=self.model,
+                model=self._model_for(session),
                 messages=messages_to_dicts(messages),
                 options={
                     "temperature": self.temperature,
