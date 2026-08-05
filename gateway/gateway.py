@@ -484,8 +484,8 @@ async def ollama_llm(url: str) -> LLMCallable:
             }
             # 2026-07-27 DEBUG: log payload size + first/last message keys
             import logging as _logging
-            _logging.getLogger("gateway").warning(
-                "DEBUG ollama POST model=%s messages=%d first_role=%s last_role=%s "
+            _logging.getLogger("gateway").debug(
+                "ollama POST model=%s messages=%d first_role=%s last_role=%s "
                 "first_len=%d last_len=%d options_keys=%s",
                 payload.get("model"), len(payload.get("messages", [])),
                 payload["messages"][0].get("role") if payload.get("messages") else None,
