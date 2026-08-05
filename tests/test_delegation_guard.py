@@ -5,13 +5,33 @@ its job" (it was never being invoked).
 
 Standalone test (repo convention — needs requests/full Gateway → phone)."""
 import asyncio
+import os
 import sys
+import tempfile
 import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# ── isolation: this test must not write into the LIVE agent workspace ──────
+# Firing the guard calls the real run_agent, which saves a result file and
+# records agent status. Unisolated, every run dropped fabricated
+# "[coder] handled: ..." entries into agent_workspaces/coder/results/ and into
+# the agent-status feed the PWA renders. On 2026-08-05 those fakes were
+# mistaken for Rhea genuinely working — the test polluted the very system
+# built to answer "is she making this up?".
+#
+# AGENT_WORKSPACE_ROOT is read at IMPORT time by core.agent_workspace, so it
+# has to be set before the project imports below.
+_TMP_ROOT = tempfile.mkdtemp(prefix="zara-test-delegation-")
+os.environ["AGENT_WORKSPACE_ROOT"] = str(Path(_TMP_ROOT) / "agent_workspaces")
+
 from gateway import Gateway, GatewayConfig, CallContext, Session
+
+# agent_status resolves DATA_DIR at call time, so redirect it here rather than
+# via env — keeps the real .agent_data (jobs.db, cron.db) untouched.
+from core import agent_status as _agent_status
+_agent_status._path = lambda: str(Path(_TMP_ROOT) / "agent_status.json")
 from gateway.agent_loop import LLMResponse
 
 
