@@ -128,6 +128,64 @@ def _mu_search(title: str, limit: int = 5) -> list[dict]:
         return []
 
 
+def _mu_english(title: str) -> Optional[dict]:
+    """Is there an OFFICIAL English release, and who publishes it?
+
+    MangaDex only knows what fan translators uploaded there. It had zero
+    chapters for the manhwa Owner asked about, so Zara said she could not
+    send it — true, but useless, because an official English edition existed
+    the whole time and she had no way to see it.
+
+    MangaUpdates records carry `licensed` plus a publisher list tagged by
+    type, so an English licence is a direct lookup:
+
+        licensed:  True
+        publishers: Ize Press (English), LINE Webtoon (English), Naver (Original)
+
+    Returns {title, url, publishers[], licensed} or None. Metadata and a
+    link to where it is legitimately sold or serialised — this points at the
+    publisher, it does not fetch pages from anywhere.
+    """
+    try:
+        hits = _mu_search(title, 3)
+    except Exception:
+        return None
+    for rec in hits:
+        sid = rec.get("series_id")
+        if not sid:
+            continue
+        try:
+            r = requests.get(f"{_MU_API}/series/{sid}", timeout=25,
+                             headers={"User-Agent": _HEADERS["User-Agent"]})
+            r.raise_for_status()
+            full = r.json()
+        except Exception as e:  # noqa: BLE001
+            logger.debug("mangaupdates series lookup failed: %s", e)
+            continue
+        eng = [p.get("publisher_name") for p in (full.get("publishers") or [])
+               if str(p.get("type", "")).lower() == "english" and p.get("publisher_name")]
+        if eng:
+            return {"title": full.get("title") or rec.get("title"),
+                    "url": rec.get("url") or full.get("url"),
+                    "publishers": eng,
+                    "licensed": bool(full.get("licensed"))}
+    return None
+
+
+def _official_english_note(title: str) -> str:
+    """A line telling Owner where the official English edition lives, or ''."""
+    info = _mu_english(title)
+    if not info:
+        return ""
+    who = ", ".join(dict.fromkeys(info["publishers"]))[:120]
+    line = f"\n\n✅ Official **English** release exists — published by {who}."
+    if info.get("url"):
+        line += f"\n{info['url']}"
+    line += ("\nMangaDex only carries what scanlators upload there, so "
+             "'not on MangaDex' does not mean 'not in English'.")
+    return line
+
+
 def _mu_line(rec: dict) -> str:
     bits = [f"**{rec.get('title') or 'untitled'}**"]
     meta = []
@@ -479,10 +537,11 @@ async def manga_chapters_fn(args, *, ctx=None):
                 return (f"📚 **{name}** — found it, but MangaDex has no "
                         f"readable chapters uploaded.\n{_READER}{m['id']}")
             langs = ", ".join(sorted(alt_langs))
+            _note = await asyncio.to_thread(_official_english_note, name) if lang == "en" else ""
             return (f"📚 **{name}** — MangaDex pe '{lang}' ke chapters nahi "
                     f"hain. Available languages: {langs}. "
                     f"Pass `language=<code>` (e.g. `language=ko`) for one "
-                    f"of those.\n{_READER}{m['id']}")
+                    f"of those.\n{_READER}{m['id']}" + _note)
     except Exception as e:
         return f"❌ chapter lookup failed: {e}"
 
@@ -1032,14 +1091,17 @@ async def manga_download_fn(args, *, ctx=None):
                 if alt:
                     return (f"❌ “{name_}” MangaDex pe readable chapters nahi hain — "
                             f"file nahi bhej sakti.\n\nMangaUpdates pe mila:\n"
-                            + "\n".join(_mu_line(a) for a in alt[:2]))
+                            + "\n".join(_mu_line(a) for a in alt[:2])
+                            + await asyncio.to_thread(_official_english_note, name_))
                 return (f"❌ found “{name_}” but MangaDex has no readable "
                         f"chapters for it — nothing to send.")
             langs = ", ".join(sorted(alt_langs))
-            return (f"❌ “{_title_of(m)}” ke English chapters MangaDex pe nahi hain. "
+            _name = _title_of(m)
+            return (f"❌ “{_name}” ke English chapters MangaDex pe nahi hain. "
                     f"Available languages: {langs}. "
                     f"Pass `language=<code>` (e.g. `language=ko` for Korean, "
-                    f"`language=es` for Spanish) to download in one of those.")
+                    f"`language=es` for Spanish) to download in one of those."
+                    + await asyncio.to_thread(_official_english_note, _name))
         if not chs:
             # Shouldn't reach here (lang="" fallback is removed above), but
             # keep a guard so a future regression doesn't silently ship
@@ -1049,7 +1111,8 @@ async def manga_download_fn(args, *, ctx=None):
             if alt:
                 return (f"❌ “{name_}” MangaDex pe readable chapters nahi hain — "
                         f"file nahi bhej sakti.\n\nMangaUpdates pe mila:\n"
-                        + "\n".join(_mu_line(a) for a in alt[:2]))
+                        + "\n".join(_mu_line(a) for a in alt[:2])
+                        + await asyncio.to_thread(_official_english_note, name_))
             return (f"❌ found “{name_}” but MangaDex has no readable "
                     f"chapters for it — nothing to send.")
         ch = _pick_chapter(chs, wanted)
