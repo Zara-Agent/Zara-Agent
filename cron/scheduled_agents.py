@@ -29,6 +29,7 @@ pattern as ``reminders.telethon_client``:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -36,6 +37,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+import re
 
 from .schedule import parse_schedule, next_fire_after, CronError
 
@@ -165,6 +168,44 @@ def cancel_task(task_id: str, chat_id: Optional[int] = None) -> bool:
 # Fire
 # ---------------------------------------------------------------------------
 
+# A scheduled task whose answer depends on the outside world. Such a task
+# CANNOT be answered without a tool call, so a run that used zero tools has
+# necessarily made its answer up.
+_NEEDS_RESEARCH_RX = re.compile(
+    r"\b(news|research|latest|search|briefing|brief|papers?|"
+    r"announcements?|release[sd]?|updates?|headlines?)\b", re.I)
+
+
+def _untrustworthy(result, task: str) -> Optional[str]:
+    """Why this run must not be delivered as a briefing, or None if it's fine.
+
+    Measured 2026-08-06 10:00: qwen3.5:cloud returned HTTP 500, the gateway
+    degraded to the local 0.6b model *with tool definitions dropped on
+    purpose* (correct for interactive chat -- "answer honestly while the cloud
+    is down"), and that model answered "the biggest ML/AI research news is the
+    latest breakthrough in quantum machine learning. Let me know if you need
+    more details!" -- 145 confident, entirely invented characters, archived as
+    status=success and delivered to Owner as his briefing.
+
+    Non-empty text is therefore NOT evidence a run worked. For a task about
+    the outside world, the tool count is.
+    """
+    out = (getattr(result, "output", "") or "").strip()
+    if not out:
+        return "empty output"
+    if getattr(result, "status", "success") == "error":
+        return "status=error"
+    # Only an explicit 0 counts. tool_calls is None for every agent that does
+    # not report tool usage (researcher calls deep_research directly rather
+    # than through the agent loop, so it has no tool count to give), and
+    # treating that None as 0 would flag every one of its runs as fabricated.
+    tc = getattr(result, "tool_calls", None)
+    if tc == 0 and _NEEDS_RESEARCH_RX.search(task or ""):
+        return ("no tool calls on a task about current events — the model "
+                "answered from training data")
+    return None
+
+
 async def _run_and_deliver(item: dict) -> None:
     """Run the task's sub-agent and deliver a clean, Zara-framed result."""
     from agents.subagent_base import SubAgentRunner, deliver_agent_result
@@ -180,10 +221,58 @@ async def _run_and_deliver(item: dict) -> None:
         # not per-query progress spam (researcher honours this flag).
         result = await SubAgentRunner.run(
             agent, task, {"gateway": gateway, "quiet": True}, chat_id)
+
+        # One retry when the run can't be trusted. SubAgentRunner.run already
+        # walks a fallback MODEL ladder, but only when _looks_empty() fires --
+        # a confident fabrication from the degraded local model sails straight
+        # past it. A fresh run re-enters that ladder from the top, which on a
+        # transient cloud 500 is usually enough. These tasks fire twice a day,
+        # so one retry is cheap next to a wrong or missing briefing.
+        _why = _untrustworthy(result, task)
+        if _why:
+            logger.warning(
+                "scheduled_agents: %s run not trustworthy (%s) — retrying once "
+                "(task %s)", agent, _why, item.get("id"))
+            await asyncio.sleep(20)
+            result = await SubAgentRunner.run(
+                agent, task, {"gateway": gateway, "quiet": True}, chat_id)
     except Exception as e:
         logger.exception(f"scheduled_agents: run failed for {item.get('id')}")
         result = type("R", (), {"output": f"the run failed: {e}",
                                 "status": "error", "files": []})()
+    # Verdict AFTER the retry. A run that still can't be trusted is recorded
+    # and delivered as a failure -- never as a briefing. Owner's standing rule
+    # is that Zara must be straight with him when something doesn't work
+    # rather than invent something plausible; archiving a fabrication as
+    # status=success violates that twice over, because the fake briefing then
+    # becomes the memory of what happened that day.
+    _why = _untrustworthy(result, task)
+    if _why:
+        logger.error(
+            "scheduled_agents: %s STILL not trustworthy after retry (%s) — "
+            "reporting failure instead of delivering (task %s)",
+            agent, _why, item.get("id"))
+        # Archive the REAL output under status=error, and send Owner the
+        # honest note. An earlier version overwrote the output before
+        # archiving, which destroyed the only evidence of what the model
+        # actually said -- exactly what you need to tell a true catch from a
+        # false positive after the fact.
+        _rejected = (getattr(result, "output", "") or "").strip()
+        try:
+            from core import agent_workspace as _aw
+            _aw.save_result(
+                agent, task,
+                f"REJECTED as untrustworthy: {_why}\n\n--- model output ---\n{_rejected}",
+                status="error", files=[])
+        except Exception:
+            pass
+        _deliver_instead = (
+            f"couldn't get you the {agent} briefing this time — {_why}. "
+            f"not going to make one up.")
+        result = type("R", (), {
+            "output": _deliver_instead, "status": "error", "files": [],
+            "tool_calls": None, "rounds": 0})()
+
     # archive the result like interactive delegation does (best-effort).
     # save_result takes the output STRING (+ status/files), not the result.
     try:
@@ -194,6 +283,26 @@ async def _run_and_deliver(item: dict) -> None:
             files=getattr(result, "files", None) or [])
     except Exception:
         pass
+    # Say what the run actually produced. On 2026-08-06 both tasks fired on
+    # time and Owner received nothing, and the logs could not distinguish
+    # "produced nothing" from "produced a briefing that never sent" — Nova
+    # had in fact returned EMPTY after an ollama 500, while Zoya wrote a
+    # 9.5KB briefing that went who-knows-where.
+    _out = getattr(result, "output", "") or ""
+    _status = getattr(result, "status", "success")
+    logger.info(
+        "scheduled_agents: %s produced status=%s chars=%d files=%d (task %s)",
+        agent, _status, len(_out),
+        len(getattr(result, "files", None) or []), item.get("id"))
+
+    if not _out.strip():
+        # Nothing to send. Say so loudly rather than "delivering" silence.
+        logger.warning(
+            "scheduled_agents: %s returned EMPTY output — nothing delivered "
+            "for task %s. Upstream model failure is the usual cause.",
+            agent, item.get("id"))
+        return
+
     if telethon_client is None or not chat_id:
         logger.warning(
             f"scheduled_agents: no telethon/chat to deliver {item.get('id')}")
@@ -201,21 +310,51 @@ async def _run_and_deliver(item: dict) -> None:
     for fpath in (getattr(result, "files", None) or []):
         try:
             await telethon_client.send_file(int(chat_id), fpath)
+            logger.info("scheduled_agents: sent file %s to %s", fpath, chat_id)
         except Exception:
             logger.warning(f"scheduled_agents: file send failed {fpath}")
     # Long briefings (Nova's ML brief, Zoya's roundup) deliver as a .md
     # file attachment, not a wall of chunked messages.
-    await deliver_agent_result(
-        telethon_client, int(chat_id), agent,
-        getattr(result, "output", ""),
-        getattr(result, "status", "success"))
+    #
+    # This was previously unguarded, and _spawn's done-callback discards the
+    # task without ever reading its exception — so a delivery that raised
+    # vanished completely. That is exactly the shape of "it fired, it worked,
+    # and nothing arrived".
+    try:
+        await deliver_agent_result(
+            telethon_client, int(chat_id), agent, _out, _status)
+        logger.info(
+            "scheduled_agents: DELIVERED %s (%d chars) to chat %s",
+            agent, len(_out), chat_id)
+    except Exception:
+        logger.exception(
+            "scheduled_agents: DELIVERY FAILED for %s -> chat %s (task %s)",
+            agent, chat_id, item.get("id"))
 
 
 def _spawn(item: dict) -> None:
     import asyncio
+
+    def _done(task) -> None:
+        """Read the task's exception before dropping it.
+
+        The callback used to be a bare ``_running.discard``, which never
+        touches task.exception() — so anything raised in _run_and_deliver
+        was swallowed with no traceback anywhere. A scheduled briefing could
+        fire, fail, and leave the cron log saying "fired 2".
+        """
+        _running.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                "scheduled_agents: task %s (%s) raised: %r",
+                item.get("id"), item.get("agent"), exc, exc_info=exc)
+
     t = asyncio.create_task(_run_and_deliver(item))
     _running.add(t)
-    t.add_done_callback(_running.discard)
+    t.add_done_callback(_done)
 
 
 async def tick() -> str:

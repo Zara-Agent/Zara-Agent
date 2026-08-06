@@ -274,6 +274,22 @@ _CHAT_DEFAULT_TOOLS = {
     "download_media", "get_messages", "search_messages", "mark_as_read",
 }
 
+# Placeholder targets the model invents instead of a real peer. These used to
+# be passed through verbatim to _resolve(), which looks a non-numeric target up
+# as a Telegram USERNAME -- so download_media(target="chat") died with
+# 'No user has "chat" as username' and Owner's resume PDF was never read
+# (2026-08-06 12:51). Filling the target only when it was MISSING wasn't
+# enough: a wrong target is just as useless as no target, and on these
+# read-side tools the current chat is the only sane meaning.
+#
+# Deliberately excluded: "me" and "self", which Telethon already resolves to
+# Saved Messages -- those are real destinations, not placeholders.
+_PLACEHOLDER_TARGETS = {
+    "chat", "this chat", "this_chat", "thischat", "the chat",
+    "current", "current chat", "current_chat", "currentchat",
+    "here", "this", "this conversation", "conversation",
+}
+
 
 def _register_tg_registry_as_skills(gw: Gateway):
     """Promote every entry in agent._TG_REGISTRY to a gateway Skill.
@@ -319,11 +335,19 @@ def _register_tg_registry_as_skills(gw: Gateway):
                             and ctx.message_id is not None
                             and not args.get("message_id")):
                         args["message_id"] = int(ctx.message_id)
-                    # Read-side default: current chat when target omitted.
+                    # Read-side default: current chat when the target is
+                    # omitted OR is a placeholder the model made up.
                     if (ctx is not None and ctx.chat_id is not None
-                            and _name in _CHAT_DEFAULT_TOOLS
-                            and not args.get("target")):
-                        args["target"] = str(ctx.chat_id)
+                            and _name in _CHAT_DEFAULT_TOOLS):
+                        _t = args.get("target")
+                        _bogus = (isinstance(_t, str)
+                                  and _t.strip().lower() in _PLACEHOLDER_TARGETS)
+                        if not _t or _bogus:
+                            if _bogus:
+                                logger.info(
+                                    "%s: replacing placeholder target %r with "
+                                    "chat %s", _name, _t, ctx.chat_id)
+                            args["target"] = str(ctx.chat_id)
                     return await _fn(args)
                 skill_fn.__name__ = f"tg_{_name}"
                 return skill_fn

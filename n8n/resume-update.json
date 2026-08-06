@@ -1,0 +1,92 @@
+{
+  "name": "Resume Update",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "resume-update",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "wh-resume-update",
+      "name": "On demand",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "resume-update"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Accept whatever shape the caller used. The skill sends {user_message},\n// a human poking the webhook by hand is likely to send {instruction}.\nconst b = $json.body || $json || {};\nconst instruction = (b.user_message || b.instruction || b.message ||\n                     b.text || '').toString().trim();\nif (!instruction) {\n  throw new Error('no instruction found in the request \u2014 send {\"instruction\": \"change X to Y\"}');\n}\nreturn [{ json: { instruction } }];"
+      },
+      "id": "code-normalize",
+      "name": "Normalize input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://192.168.0.2:8080/resume/update",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Secret",
+              "value": "__WEBHOOK_SECRET__"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ instruction: $json.instruction, deliver: true }) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "http-apply",
+      "name": "Apply via Zara",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "On demand": {
+      "main": [
+        [
+          {
+            "node": "Normalize input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize input": {
+      "main": [
+        [
+          {
+            "node": "Apply via Zara",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

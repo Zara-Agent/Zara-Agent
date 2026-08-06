@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -55,9 +56,42 @@ def _resolve_workflow(name: str) -> tuple:
     """Find a workflow by name (exact, then fuzzy). Returns (match, all)."""
     flows = _api("/workflows?limit=200").get("data", [])
     low = name.lower().strip()
+
+    # Separator-insensitive comparison. Workflow names are written for humans
+    # ("Resume Update") while callers ask for slugs ("resume-update") -- and a
+    # plain substring test bridges neither, because "resume-update" is not a
+    # substring of "resume update". That mismatch made the always-on
+    # update_latex_resume skill unreachable even after its workflow existed.
+    def _slug(s: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", s.lower())
+
+    want = _slug(name)
     match = (next((w for w in flows if w["name"].lower() == low), None)
-             or next((w for w in flows if low in w["name"].lower()), None))
+             or next((w for w in flows if _slug(w["name"]) == want), None)
+             or next((w for w in flows if low in w["name"].lower()), None)
+             or next((w for w in flows if want and want in _slug(w["name"])), None))
     return match, flows
+
+
+def _last_execution_error(workflow_id: str) -> str:
+    """The error message from this workflow's most recent failed execution.
+
+    Best-effort: used only to turn n8n's opaque 500 into something actionable,
+    so any failure here just means the caller falls back to the raw HTTP text.
+    """
+    try:
+        data = _api(f"/executions?workflowId={workflow_id}&limit=3"
+                    f"&status=error&includeData=true").get("data", [])
+        for ex in data:
+            err = ((ex.get("data") or {}).get("resultData") or {}).get("error") or {}
+            msg = err.get("message")
+            if msg:
+                node = err.get("node")
+                node = node.get("name") if isinstance(node, dict) else node
+                return f"{msg}" + (f" (node: {node})" if node else "")
+    except Exception:
+        logger.debug("could not read last execution error", exc_info=True)
+    return ""
 
 
 def _trigger_type(wf: dict) -> str:
@@ -212,7 +246,22 @@ def n8n_run_workflow_fn(args, *, ctx):
             return (f"[error] webhook not registered — {match['name']!r} is "
                     f"probably deactivated. Activate it in n8n first "
                     f"(toggle the workflow to Active, then save).")
-        return f"[error] HTTP {he.code}: {he.read().decode(errors='replace')[:200]}"
+        raw = he.read().decode(errors="replace")[:400]
+        if he.code == 500:
+            # n8n answers a workflow-side exception with a bare
+            # {"message":"Error in workflow"}, which says nothing about WHY.
+            # The real reason is on the execution record -- usually the
+            # workflow's own input validation rejecting an empty payload
+            # (2026-08-06: Resume Tailor was fired with no body and reported
+            # 'no job_url / jd_text / link found in the request' internally,
+            # while chat only ever saw "Error in workflow").
+            detail = _last_execution_error(match["id"])
+            if detail:
+                return (f"[error] {match['name']!r} failed: {detail}\n"
+                        f"That's the workflow's own error — it usually means the "
+                        f"payload was missing a required field. Pass it via "
+                        f"payload={{...}}.")
+        return f"[error] HTTP {he.code}: {raw[:200]}"
     except Exception as e:
         return f"[error] {type(e).__name__}: {e}"
 

@@ -700,6 +700,79 @@ def _make_router() -> web.RouteTableDef:
         logger.info("Webhook: delivered tailored resume (%s)", title or job_url)
         return web.json_response(out)
 
+    @router.post("/resume/update")
+    async def resume_update(request: web.Request):
+        """Apply a free-text edit to Owner's resume and send the rebuilt PDF.
+
+        The sibling of /resume/tailor: tailor re-angles the resume for ONE job
+        and leaves resume.json alone, while this one actually CHANGES the
+        stored resume ("change Present to July 2026", "add Hindi to skills").
+
+        Called by the n8n `resume-update` workflow, which the always-on
+        update_latex_resume skill fires. That workflow did not exist until
+        2026-08-06 -- the skill had always failed with
+        `no workflow named 'resume-update'`, so every "change X in my resume"
+        request silently fell through to the wrong tool.
+
+        Body: {"instruction": "...", "dry_run": false, "deliver": true}
+        """
+        if request.headers.get("X-Secret", "") != WEBHOOK_SECRET:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+
+        instruction = (data.get("instruction") or data.get("user_message")
+                       or data.get("message") or "").strip()
+        if not instruction:
+            return web.json_response(
+                {"error": "instruction required"}, status=400)
+        dry_run = bool(data.get("dry_run", False))
+        deliver = data.get("deliver", True)
+
+        # An LLM call plus 1-3 tectonic passes: blocking, ~20s. Same treatment
+        # as /resume/tailor -- keep it off the webhook's event loop.
+        import asyncio
+        loop = asyncio.get_event_loop()
+        try:
+            from core.resume_edit import edit_resume
+            res = await loop.run_in_executor(
+                None, lambda: edit_resume(instruction, dry_run=dry_run))
+        except Exception as e:
+            logger.exception("resume/update failed")
+            return web.json_response({"error": str(e)}, status=500)
+
+        if not res.get("ok"):
+            # A refusal is a normal outcome here (ambiguous instruction, no
+            # matching entry). 200 with ok=false, so the caller can show the
+            # reason instead of an opaque "Error in workflow".
+            logger.info("Webhook: resume/update declined — %s", res.get("error"))
+            return web.json_response({"ok": False, "error": res.get("error")})
+
+        out = {"ok": True, "changes": res.get("changes", []),
+               "pdf": res.get("pdf"), "delivered": False}
+        if dry_run or not deliver:
+            return web.json_response(out)
+
+        client = _state.get("telethon_client")
+        owner_id = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else None
+        if not client or not owner_id:
+            out["error"] = "telegram client unavailable"
+            return web.json_response(out, status=503)
+        head = "\U0001F4C4 Resume updated\n\n" + "\n".join(
+            f"• {c}" for c in res.get("changes", []))
+        try:
+            await client.send_file(owner_id, res["pdf"], caption=head[:1024])
+            out["delivered"] = True
+        except Exception as e:
+            logger.exception("resume/update delivery failed")
+            out["error"] = str(e)
+            return web.json_response(out, status=500)
+        logger.info("Webhook: delivered updated resume (%s)",
+                    "; ".join(res.get("changes", []))[:160])
+        return web.json_response(out)
+
     @router.get("/ping")
     async def ping(request: web.Request):
         return web.json_response({"status": "alive", "time": datetime.now().isoformat()})

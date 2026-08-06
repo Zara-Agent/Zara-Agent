@@ -303,7 +303,9 @@ class MLInternAgent(BaseSubAgent):
                     _files.append(_p)
         except Exception:
             _files = []
-        return SubAgentResult(output=out, status=status, files=_files)
+        return SubAgentResult(output=out, status=status, files=_files,
+                              tool_calls=len(result.tool_calls or []),
+                              rounds=getattr(result, "rounds", 0))
 
 
 _ml_intern_agent = MLInternAgent()

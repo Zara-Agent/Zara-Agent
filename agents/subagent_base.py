@@ -58,10 +58,27 @@ _AGENT_REGISTRY: Dict[str, 'BaseSubAgent'] = {}
 telethon_client = None
 
 class SubAgentResult:
-    def __init__(self, output: str, status: str = "success", files: Optional[List[str]] = None):
+    def __init__(self, output: str, status: str = "success", files: Optional[List[str]] = None,
+                 tool_calls: Optional[int] = None, rounds: int = 0):
         self.output = output
         self.status = status
         self.files = files or []
+        # How much work the run actually did. Needed because a run can come
+        # back confident and non-empty while having done nothing: when a cloud
+        # model 500s, the gateway degrades to the local 0.6b model with tool
+        # definitions dropped on purpose, and that model answers a "what
+        # happened in the last 12 hours" question straight from training data.
+        # Callers that asked for research can check tool_calls to tell a real
+        # briefing from a fabricated one.
+        #
+        # None means "this agent does not report tool usage" and is NOT the
+        # same as 0. Most agents (researcher among them) never set it, and an
+        # earlier version of this defaulted to 0 -- which read as "did no work"
+        # and would have silently blocked every one of Zoya's briefings for
+        # good. Absence of evidence is not evidence of absence: only an
+        # explicit 0 is a signal.
+        self.tool_calls = tool_calls
+        self.rounds = rounds
 
 class BaseSubAgent:
     name: str = ""

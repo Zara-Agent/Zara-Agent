@@ -75,9 +75,18 @@ _DELEGATION_CLAIM_RX = re.compile(
 # for "look up / latest"; recruiter for resume/candidate; ml_intern for
 # training/fine-tune. Returns None when nothing matches confidently.
 _AGENT_TASK_SIGNALS = {
+    # NOT "resume"/"cv" on their own. Myra screens OTHER people's resumes and
+    # has no editing tools -- but "change the date on my resume" contains the
+    # word, so the work-delegation guard force-routed it to her, she tried
+    # web_fetch on a file:// path, and reported success she hadn't earned
+    # (2026-08-06 12:52). Owner's own resume is handled in-process by the
+    # always-on update_latex_resume / tailor_resume / build_resume skills, so
+    # routing those turns to a sub-agent is always wrong.
     "recruiter": (
-        "resume", "cv", "candidate", "applicant", "interview", "hire", "hiring",
+        "candidate", "applicant", "interview", "hire", "hiring",
         "screen", "shortlist", "job description",
+        "their resume", "his resume", "her resume", "this resume",
+        "resume of", "review the cv", "screen the cv",
     ),
     "ml_intern": (
         "fine-tune", "finetune", "fine tune", "training script", "train a model",
@@ -482,18 +491,7 @@ async def ollama_llm(url: str) -> LLMCallable:
                 "think": False,
                 "options": req.options,
             }
-            # 2026-07-27 DEBUG: log payload size + first/last message keys
-            import logging as _logging
-            _logging.getLogger("gateway").debug(
-                "ollama POST model=%s messages=%d first_role=%s last_role=%s "
-                "first_len=%d last_len=%d options_keys=%s",
-                payload.get("model"), len(payload.get("messages", [])),
-                payload["messages"][0].get("role") if payload.get("messages") else None,
-                payload["messages"][-1].get("role") if payload.get("messages") else None,
-                len(str(payload["messages"][0])) if payload.get("messages") else 0,
-                len(str(payload["messages"][-1])) if payload.get("messages") else 0,
-                list(payload.get("options", {}).keys()),
-            )
+            # Debug log removed 2026-08-06 — was generating 100+ entries/day
             async with aiohttp.ClientSession() as s:
                 async with s.post(chat_url, json=payload, timeout=300) as r:
                     r.raise_for_status()
