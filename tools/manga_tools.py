@@ -362,11 +362,40 @@ async def manga_search_fn(args, *, ctx=None):
 # ---------------------------------------------------------------------------
 # chapters — "get me the manga" ends here
 # ---------------------------------------------------------------------------
-def _resolve(title: str, type_filter: Optional[str] = None) -> Optional[dict]:
+def _resolve(title: str, type_filter: Optional[str] = None,
+             lang: Optional[str] = None) -> Optional[dict]:
     """Best-match manga for a free-text title, or None. `type_filter`
-    narrows to manhwa/webtoon/etc; pass None for 'any'."""
-    items = _search(title, 1, type_filter=type_filter)
-    return items[0] if items else None
+    narrows to manhwa/webtoon/etc; pass None for 'any'.
+
+    Ranks the top few hits instead of blindly taking the first. MangaDex
+    carries spin-offs, doujin and abandoned duplicates under near-identical
+    titles, and text relevance alone happily puts an empty stub above the
+    real series. Measured 2026-08-05 on "Omniscient Reader":
+
+        [0] Omniscient Reader's Viewpoint (Book Ver)   0 languages   <- was picked
+        [5] Jeonjijeok Dokja Sijeom                   19 languages, en
+
+    Owner hit exactly that: a title he could read in English reported as
+    Korean/Portuguese only, because the entry answering was not the series.
+
+    An entry that actually HAS the language asked for wins; then the one with
+    the most translations; search relevance only breaks ties. Reading is the
+    point, so a title nobody has translated is the worst possible match.
+    """
+    items = _search(title, 6, type_filter=type_filter)
+    if not items:
+        return None
+
+    def langs_of(m: dict) -> list:
+        return ((m or {}).get("attributes") or {}).get("availableTranslatedLanguages") or []
+
+    def rank(pair):
+        idx, m = pair
+        ls = langs_of(m)
+        has_lang = 1 if (lang and lang in ls) else 0
+        return (-has_lang, -len(ls), idx)      # idx keeps relevance for ties
+
+    return sorted(list(enumerate(items)), key=rank)[0][1]
 
 
 def _chapters(manga_id: str, lang: str, limit: int, newest: bool) -> tuple[list[dict], int]:
@@ -378,6 +407,22 @@ def _chapters(manga_id: str, lang: str, limit: int, newest: bool) -> tuple[list[
         "includeExternalUrl": 0,
     })
     return d.get("data", []) or [], int(d.get("total") or 0)
+
+
+def _declared_languages(m: dict) -> list[str]:
+    """Every language MangaDex says this title has, straight off the manga
+    object. Authoritative and unpaged — unlike sampling the feed.
+
+    _chapters_languages reads ONE ascending page of <=100 chapters, so a long
+    series reports only whatever languages happen to appear near chapter 1.
+    Measured 2026-08-05 on Omniscient Reader: the title declares 19 languages,
+    the sampled page saw 5, and it silently dropped en-adjacent ones like es,
+    it, ru, ar and th. Owner hit exactly this — a title he could read in
+    English came back as "Korean and Portuguese only".
+    """
+    a = (m or {}).get("attributes") or {}
+    langs = a.get("availableTranslatedLanguages") or []
+    return sorted({str(x) for x in langs if x})
 
 
 def _chapters_languages(manga_id: str, limit: int = 100) -> tuple[list[str], int]:
@@ -414,7 +459,7 @@ async def manga_chapters_fn(args, *, ctx=None):
     if type_filter not in _VALID_TYPES:
         type_filter = "any"
     try:
-        m = await asyncio.to_thread(_resolve, title, type_filter)
+        m = await asyncio.to_thread(_resolve, title, type_filter, lang)
         if not m:
             return f"❌ no {type_filter} found matching {title!r}"
         chs, total = await asyncio.to_thread(
@@ -423,8 +468,12 @@ async def manga_chapters_fn(args, *, ctx=None):
             # No English (or other requested lang). Don't silently widen to
             # "any" — that made Zara ship a Hindi/Spanish/etc. file when
             # asked for English. List the actual languages instead.
-            alt_langs, _ = await asyncio.to_thread(
-                _chapters_languages, m["id"])
+            # Prefer what the title DECLARES; only sample the feed if the
+            # field is missing, since sampling under-reports badly.
+            alt_langs = _declared_languages(m)
+            if not alt_langs:
+                alt_langs, _ = await asyncio.to_thread(
+                    _chapters_languages, m["id"])
             name = _title_of(m)
             if not alt_langs:
                 return (f"📚 **{name}** — found it, but MangaDex has no "
