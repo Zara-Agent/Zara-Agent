@@ -1405,6 +1405,20 @@ async def run():
                     + "\n".join(f"  • {c}" for c in corrections)
                 )
                 reply = reply + correction_block
+
+            # ---- memory retraction notice ----
+            # A fact was removed because Owner contradicted it. Say so out
+            # loud: a memory that silently rewrites itself is harder to trust
+            # than one that never forgets, and the whole failure this fixes
+            # was Zara *claiming* to have corrected herself while the fact sat
+            # untouched in her prompt (2026-08-07 a hobby).
+            _corr = getattr(gw, "_last_memory_correction", None)
+            if _corr:
+                _gone = _corr.get("retracted", "").lstrip("- ").rstrip(".")
+                reply = reply + (
+                    f"\n\n---\n🧠 removed from my memory: _{_gone}_ — "
+                    f"won't say that again.")
+                gw._last_memory_correction = None
             # ---- double-send guard ----
             # The model sometimes calls send_message("...") to answer the
             # current chat AND returns the same text as its final reply —

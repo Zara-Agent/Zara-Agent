@@ -3087,6 +3087,25 @@ class Gateway:
         except Exception as e:
             logger.warning("failed to log langgraph shadow diff: %s", e)
 
+    def _apply_memory_correction(self, text: str) -> None:
+        """Retract a stored fact Owner just denied, and remember that we did.
+
+        The retraction is surfaced (not silent) by main_v2 appending a short
+        note to the reply: a memory that quietly rewrites itself is harder to
+        trust than one that never forgets, and Owner needs to see that the
+        correction actually landed this time.
+        """
+        bs = getattr(self, "bootstrap_store", None)
+        if bs is None or not text:
+            return
+        import datetime as _dt
+        from memory_layer.corrections import apply_correction
+        rep = apply_correction(
+            text, bs, today=_dt.datetime.now().strftime("%Y-%m-%d"))
+        if rep:
+            self._last_memory_correction = rep
+            logger.info("memory correction applied: %s", rep["retracted"])
+
     async def handle_user_message(
         self, chat_id: int, text: str, *, status_q: Optional[asyncio.Queue] = None,
         message_id: Optional[int] = None, suppress_delegation: bool = False,
@@ -3116,6 +3135,18 @@ class Gateway:
         pushes (used in tests).
         """
         session = self.session_for(chat_id)
+        # Owner denying a stored fact retracts it HERE, before the prompt is
+        # built -- so the false fact is gone from this very turn rather than
+        # the next one. Otherwise the model answers a correction while still
+        # looking at the thing it is being corrected about, which is how
+        # "a chat message" ended with the a hobby fact intact
+        # and re-asserted (2026-08-07). Best-effort: memory is never allowed
+        # to break a turn.
+        self._last_memory_correction = None
+        try:
+            self._apply_memory_correction(text)
+        except Exception:
+            logger.exception("memory correction guard failed")
         ctx = CallContext(
             gateway=self, session=session, chat_id=chat_id,
             status_queue=status_q, message_id=message_id,

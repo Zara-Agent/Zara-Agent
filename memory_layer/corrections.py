@@ -1,0 +1,129 @@
+"""Retract stored facts when the owner corrects them.
+
+A denial in chat ("I don't play that") marks the matching fact as retracted, so it
+is not asserted again.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+# Owner denying something, in English or Hinglish. Kept tight on purpose:
+# a false positive deletes a true fact, which is worse than missing a
+# correction (he can always repeat himself).
+_DENIAL_RX = re.compile(
+    r"(?:"
+    r"\bi\s+(?:don'?t|do\s+not|never|no\s+longer)\b"
+    r"|\bi'?m\s+not\b"
+    r"|\bthat'?s\s+(?:wrong|not\s+right|not\s+true|false)\b"
+    r"|\bnot\s+true\b"
+    r"|\bmai(?:n)?\s+(?:nhi|nahi|nahin)\b"          # "a chat message"
+    r"|\bnhi\s+(?:khelta|karta|hai)\b"
+    r"|\bkabhi\s+nahi\b"
+    r"|\bgalat\s+hai\b"
+    r")", re.I)
+
+# Words too common to identify which fact is meant.
+_STOP = {
+    "owner", "zara", "kuch", "bhi", "even", "sundays", "sunday", "monday",
+    "that", "this", "there", "their", "about", "with", "from", "have", "has",
+    "does", "doesn", "don", "not", "never", "play", "plays", "khelta", "karta",
+    "aur", "haan", "nahi", "nhi", "mai", "main", "toh", "hai", "the", "and",
+    "you", "your", "yours", "what", "when", "where", "which", "would", "wrong",
+    "true", "false", "right", "anything", "nothing", "really", "actually",
+}
+
+_MIN_WORD = 4
+
+# A fact line that is ALREADY a retraction. Denying "a hobby" a third time
+# must not match the very line recording that Owner denied it -- that would
+# delete his own correction and let the next consolidation re-derive the
+# original invented fact. Case-insensitive on purpose: the recorded negative
+# reads "not true", not "NOT".
+_IS_NEGATIVE_RX = re.compile(
+    r"(?:^-\s*CORRECTED\b|\bnot\s+true\b|\bdoes\s+not\b|\bdoesn'?t\b"
+    r"|\bdo\s+not\b|\bdon'?t\b|\bnever\b)", re.I)
+
+
+def _tokens(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z]{%d,}" % _MIN_WORD, (text or "").lower())
+            if w not in _STOP}
+
+
+def find_contradicted_fact(user_text: str, facts_block: str) -> Optional[str]:
+    """The single fact line `user_text` denies, or None.
+
+    Requires (a) an explicit denial and (b) a distinctive word shared with
+    exactly the fact being denied. "i don't play a hobby" shares
+    "a hobby" with the a hobby fact and nothing with the a sports team one.
+    """
+    if not user_text or not facts_block:
+        return None
+    if not _DENIAL_RX.search(user_text):
+        return None
+
+    said = _tokens(user_text)
+    if not said:
+        return None
+
+    scored: list[tuple[int, str]] = []
+    for line in facts_block.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("- "):
+            continue
+        # Do not re-retract a fact already written as a negative, or the
+        # denial "i don't play a hobby" would match the very line added to
+        # record it and delete Owner's own correction.
+        if _IS_NEGATIVE_RX.search(stripped):
+            continue
+        overlap = said & _tokens(stripped)
+        if overlap:
+            scored.append((len(overlap), stripped))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda t: -t[0])
+    # Ambiguity is not a licence to guess: if two facts match equally well,
+    # retracting the wrong one destroys something true.
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        logger.info("memory correction: %d facts match equally, not guessing",
+                    len(scored))
+        return None
+    return scored[0][1]
+
+
+def apply_correction(user_text: str, bootstrap, *, today: str = "") -> Optional[dict]:
+    """Retract the fact Owner just denied. Returns a report dict or None.
+
+    The retracted fact is replaced by an explicit negative rather than just
+    deleted, so the next consolidation pass cannot quietly re-derive it from
+    the same old conversation that produced it the first time.
+    """
+    try:
+        facts = bootstrap.read_file("explicit.md") or ""
+    except Exception:
+        logger.warning("memory correction: could not read explicit.md", exc_info=True)
+        return None
+
+    fact = find_contradicted_fact(user_text, facts)
+    if not fact:
+        return None
+
+    when = f" ({today})" if today else ""
+    negative = (f"- CORRECTED{when}: not true — {fact.lstrip('- ').rstrip('.')}. "
+                f"Owner said so himself; do not assert this again.")
+    try:
+        ok = bootstrap.update_file("explicit.md", "replace", fact, negative)
+    except Exception:
+        logger.exception("memory correction: retraction failed")
+        return None
+    if not ok:
+        logger.warning("memory correction: update_file refused the retraction")
+        return None
+
+    logger.info("memory correction: retracted %r", fact)
+    return {"retracted": fact, "replacement": negative}
