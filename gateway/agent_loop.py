@@ -776,6 +776,15 @@ class AgentLoop:
 _ERROR_PREFIXES = ("[error]", "❌", "⚠️", "⚠")
 
 
+# Bare-string error leads tools fall back to when they don't use an emoji
+# prefix. Case-folded before the startswith test. Kept short and specific
+# (a verb + colon/space) so a legitimate result whose first words happen
+# to be one of these -- rare -- doesn't trip it. The emoji prefixes above
+# remain the primary signal; this only catches the long-tail stragglers.
+_ERROR_LEADS = ("error:", "failed:", "timeout:", "unable to ",
+                "could not ", "cannot ", "exception:")
+
+
 def _looks_like_error(result: Any) -> bool:
     """Heuristic: did the tool return an error?
 
@@ -800,11 +809,20 @@ def _looks_like_error(result: Any) -> bool:
     on an indented later line is still correctly treated as a success.
     """
     if isinstance(result, str):
-        return result.lstrip().startswith(_ERROR_PREFIXES)
+        s = result.lstrip()
+        if s.startswith(_ERROR_PREFIXES):
+            return True
+        return s.lower().startswith(_ERROR_LEADS)
     if isinstance(result, dict):
-        if result.get("status") == "error":
+        if result.get("status") in ("error", "failed"):
             return True
         if "error" in result:
+            return True
+        # Tools that signal failure with a boolean flag instead of a key.
+        # `is False` (not `== False`) so 0 / "" / None aren't misread.
+        if result.get("ok") is False or result.get("success") is False:
+            return True
+        if result.get("failed") is True:
             return True
     return False
 
