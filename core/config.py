@@ -197,6 +197,11 @@ VISION_FRAMES       = int(os.environ.get("VISION_FRAMES", "5"))
 # (superseded) 2026-07-29: kimi-k2.5 retires 2026-07-31. glm-5.2:cloud verified live
 # (chat 1.5s, tool call returns correct name + args).
 CODING_MODEL        = os.environ.get("CODING_MODEL", "kimi-k2.6:cloud")
+# Hand-to-frontier bridge: when the free coder (Rhea) genuinely hits her
+# ceiling (empty reply on a big task / round cap / partial with errors),
+# append a paste-ready handoff block so Owner can give the task to a
+# frontier coding agent instead of faking or stalling. "0" to disable.
+CODER_HANDOFF_BRIDGE = os.environ.get("ZARA_CODER_HANDOFF", "1") == "1"
 # Reasoning sub-agent model — for hard non-coding analysis/planning that
 # Zara delegates. Cloud tag = zero phone-RAM cost.
 # SWITCHED 2026-06-12 glm-5.1 → minimax-m2: benchmarked, glm-5.1 returned

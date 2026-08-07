@@ -156,6 +156,59 @@ def _written_paths(result) -> list:
     return out
 
 
+def _maybe_handoff(task, *, model, rounds, max_rounds, written, n_errors,
+                   status, out, repo_path):
+    """Hand-to-frontier bridge (#2).
+
+    Rhea runs on a free-tier model. When she genuinely hits her ceiling --
+    returns nothing / no edits on a big task (the kimi / qwen3-coder
+    "empty on big payload" failure mode), gets stuck at the round cap, or
+    finishes partial WITH tool errors -- return a paste-ready block Owner
+    can lift into Claude Code (or any frontier coding agent) to finish the
+    job. Returns None when the task completed fine, so nothing is appended.
+
+    A *clean* partial (edited, no errors, just nothing to verify) is NOT a
+    ceiling -- the unverified note already tells Owner it's unverified and
+    the work is probably usable; firing a handoff there would be noise.
+    """
+    if not task.strip():
+        return None
+    empty_fail = out.startswith("[error] I returned nothing")
+    round_capped = rounds >= max_rounds
+    ceiling = empty_fail or round_capped or (status == "partial" and n_errors > 0)
+    if not ceiling:
+        return None
+
+    reasons = []
+    if empty_fail:
+        reasons.append("the model returned nothing / hiccupped on a big task")
+    if round_capped:
+        reasons.append(f"hit the round cap ({rounds}/{max_rounds})")
+    if status == "partial" and n_errors > 0:
+        reasons.append(f"edited but {n_errors} tool error(s) left it unverified")
+    why = "; ".join(reasons) or "couldn't complete it"
+    files_line = ", ".join(written) if written else "none"
+    return (
+        "\n\n---\n"
+        "🤖 **Rhea hit her ceiling on this.** She runs on a free-tier model "
+        f"(`{model}`) and {why}.\n"
+        "If you want this done properly, paste the block below into Claude "
+        "Code (or any frontier coding agent):\n\n"
+        "```\n"
+        "TASK (handed off from Zara's coder Rhea — she couldn't finish):\n"
+        f"{task.strip()}\n\n"
+        "WHAT RHEA TRIED:\n"
+        f"- rounds used: {rounds}/{max_rounds}\n"
+        f"- files written/edited: {files_line}\n"
+        f"- tool errors: {n_errors}\n"
+        f"- status: {status}\n\n"
+        f"Repo: {repo_path} (Zara, Owner's personal agent).\n"
+        "Pick up where she left off: complete the task, verify it runs, "
+        "and paste the diff back to Owner if he wants Zara to use it.\n"
+        "```\n"
+    )
+
+
 class CodingAgent(BaseSubAgent):
     name = "coder"
     # How many self-review/verify turns the coder gets after the first
@@ -364,6 +417,22 @@ class CodingAgent(BaseSubAgent):
         # links / native attachments), not just named.
         import os as _os
         files = [p for p in written if _os.path.isfile(_os.path.expanduser(p))]
+        # Hand-to-frontier bridge (#2): when Rhea genuinely hit her ceiling,
+        # append a paste-ready block so Owner can hand the task to a frontier
+        # coding agent instead of accepting unverified/faked work. Gated by
+        # ZARA_CODER_HANDOFF (default on).
+        from core.config import CODER_HANDOFF_BRIDGE
+        if CODER_HANDOFF_BRIDGE:
+            handoff = _maybe_handoff(
+                task, model=self.model, rounds=result.rounds,
+                max_rounds=loop.max_tool_rounds, written=written,
+                n_errors=len(result.errors), status=status, out=out,
+                repo_path=_os.getcwd())
+            if handoff:
+                out += handoff
+                logger.info("coding_agent: emitted hand-to-frontier handoff "
+                            f"(status={status} rounds={result.rounds}/"
+                            f"{loop.max_tool_rounds} errors={len(result.errors)})")
         logger.info(
             f"coding_agent done: rounds={result.rounds} tools={len(result.tool_calls)} "
             f"errors={len(result.errors)} verify_passes={verify_passes} "
