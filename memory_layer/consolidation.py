@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Optional
 from urllib.parse import urljoin
@@ -144,8 +145,21 @@ def _consolidate_unsafe(
     for day in days:
         text = store.read_day(day)
         lines = text.splitlines()
-        # keep only the blockquoted content lines (skip headings)
-        content_lines = [ln for ln in lines if ln.startswith(">")]
+        # Label every line with who said it. This used to keep the blockquoted
+        # lines and DROP the "## HH:MM:SS — user/assistant" headings, so the
+        # extractor received an undifferentiated stream of quotes with no way
+        # to tell Owner's words from Zara's -- and duly attributed hers to him.
+        #
+        # 2026-08-07: the only two times "a sports team" ever appeared in 62 days of
+        # transcripts were Zara's own turns of phrase ("cool skills to add to
+        # my a sports team"). explicit.md ended up asserting "Owner supports
+        # a sports team", which then sat in every system prompt as fact. Zero
+        # mentions of football anywhere in the history.
+        #
+        # Zara's lines are kept, because dropping them loses the context that
+        # makes his answers legible ("do you like X?" / "yeah"). They are just
+        # no longer anonymous.
+        content_lines = _label_speakers(lines)
         if _redact and filter_lines is not None:
             content_lines, _d = filter_lines(content_lines, _redact)
             _dropped += _d
@@ -226,6 +240,36 @@ def _consolidate_unsafe(
     }
 
 
+_ROLE_HEADING_RX = re.compile(r"^##\s+\d{1,2}:\d{2}:\d{2}\s*[—\-]\s*(\w+)")
+
+
+def _label_speakers(lines: list[str]) -> list[str]:
+    """Blockquoted content lines, each prefixed with who actually said it.
+
+    Day files interleave ``## HH:MM:SS — user`` / ``— assistant`` headings
+    with ``> quoted text``. Returning the quotes alone loses the attribution
+    entirely, which is how Zara's own words became facts about Owner.
+
+    Anything before the first heading is attributed to nobody rather than
+    guessed at -- an unlabelled line is exactly the ambiguity this fixes.
+    """
+    out: list[str] = []
+    role = None
+    for ln in lines:
+        m = _ROLE_HEADING_RX.match(ln)
+        if m:
+            role = m.group(1).strip().lower()
+            continue
+        if not ln.startswith(">"):
+            continue
+        body = ln.lstrip("> ").rstrip()
+        if not body:
+            continue
+        who = {"user": "Owner", "assistant": "Zara"}.get(role or "", "unknown")
+        out.append(f"{who}: {body}")
+    return out
+
+
 def _extract_facts(
     transcript: str,
     bootstrap,
@@ -263,6 +307,12 @@ def _extract_facts(
 
     prompt = (
         "Below are recent conversation transcripts between Owner and Zara. "
+        "EVERY line is labelled with who said it: 'Owner:' or 'Zara:'.\n"
+        "A fact about Owner may come ONLY from a line Owner said. Zara's "
+        "lines are there for context -- to make his replies legible -- and "
+        "are NEVER evidence about him. She is an AI: her figures of speech, "
+        "her guesses about him, and things she merely suggested are not "
+        "facts. If only a 'Zara:' line supports a fact, do not record it.\n"
         "Extract durable facts, observations, and project updates. "
         "Return ONLY a JSON array. Each item must have:\n"
         f"  file: one of [{', '.join(_CONSOLIDATION_TARGETS)}]\n"
