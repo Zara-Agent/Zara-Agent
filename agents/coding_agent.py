@@ -219,6 +219,26 @@ def _maybe_handoff(task, *, model, rounds, max_rounds, written, n_errors,
     )
 
 
+def _ceiling_hit(result, max_rounds, written):
+    """Row 5 honest self-repair: was a genuine ceiling reached? Mirrors the
+    handoff bridge's conditions but on the raw result, BEFORE status/out are
+    computed -- used to decide whether to spend one reframe turn. Returns a
+    short reason ("empty" / "round-cap" / "partial-errors") or None.
+
+    A clean partial (edited, no errors, just not verified) is NOT a ceiling
+    -- the unverified note already covers it, same as in the handoff."""
+    text = (getattr(result, "assistant_text", "") or "").strip()
+    if not text and not written:
+        return "empty"
+    if getattr(result, "rounds", 0) >= max_rounds:
+        return "round-cap"
+    n_err = len(getattr(result, "errors", []) or [])
+    edited = _made_edits(result) or bool(written)
+    if edited and n_err > 0:
+        return "partial-errors"
+    return None
+
+
 class CodingAgent(BaseSubAgent):
     name = "coder"
     # How many self-review/verify turns the coder gets after the first
@@ -397,6 +417,38 @@ class CodingAgent(BaseSubAgent):
             if result2.assistant_text:
                 result = result2
             edited = edited or _made_edits(result2) or bool(written)
+
+        # Row 5 honest self-repair: if the coder genuinely hit a ceiling
+        # (empty reply / round cap / partial-with-errors), spend ONE reframe
+        # turn in the same session -- "step back, do only the smallest first
+        # step, verify it" -- before the human handoff fires. This recovers the
+        # kimi "empty on big payload" failure mode (decompose -> first step)
+        # and a stuck round-cap, honestly, with the same capable model -- no
+        # fabricating fallback. Bounded to one pass; gated by
+        # ZARA_CODER_SELF_REPAIR (default on).
+        from core.config import CODER_SELF_REPAIR
+        if CODER_SELF_REPAIR:
+            why = _ceiling_hit(result, loop.max_tool_rounds, written)
+            if why:
+                logger.info(f"coding_agent: self-repair reframe (why={why})")
+                reframe = (
+                    "Your last attempt didn't complete. Step back and do ONLY "
+                    "the smallest first step that makes real progress on the "
+                    "original task, then verify it with run_command (it must "
+                    "exit 0) and report. Don't try to do everything at once "
+                    "-- one concrete step, verified.")
+                try:
+                    result2 = await loop.run_turn(session, reframe, ctx=ctx)
+                except Exception:
+                    logger.exception("coding_agent self-repair failed")
+                    result2 = None
+                if result2 is not None:
+                    for p in _written_paths(result2):
+                        if p not in written:
+                            written.append(p)
+                    if result2.assistant_text:
+                        result = result2
+                    edited = edited or _made_edits(result2) or bool(written)
 
         verified = _ran_verification(result) and not result.errors
         out = (result.assistant_text or "").strip()

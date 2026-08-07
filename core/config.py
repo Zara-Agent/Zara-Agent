@@ -202,6 +202,12 @@ CODING_MODEL        = os.environ.get("CODING_MODEL", "kimi-k2.6:cloud")
 # append a paste-ready handoff block so Owner can give the task to a
 # frontier coding agent instead of faking or stalling. "0" to disable.
 CODER_HANDOFF_BRIDGE = os.environ.get("ZARA_CODER_HANDOFF", "1") == "1"
+# Row 5 honest self-repair: when the coder hits a genuine ceiling (empty
+# reply on a big task / round cap / partial-with-errors), spend one reframe
+# turn ("do only the smallest first step, verify it") in the same session
+# before the human handoff fires. Same capable model, no fabricating fallback,
+# bounded to one pass. "0" to disable.
+CODER_SELF_REPAIR = os.environ.get("ZARA_CODER_SELF_REPAIR", "1") == "1"
 # Reasoning sub-agent model — for hard non-coding analysis/planning that
 # Zara delegates. Cloud tag = zero phone-RAM cost.
 # SWITCHED 2026-06-12 glm-5.1 → minimax-m2: benchmarked, glm-5.1 returned
