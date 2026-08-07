@@ -477,6 +477,24 @@ class AgentLoop:
                             tc["status"] = "error"
                             tc["error"] = err_text
                             break
+                # Row 2 verify-gate: record run_command's exit code on the
+                # tool_call record so coding_agent._ran_verification can tell a
+                # PASSING run (exit 0) from a FAILING one (exit != 0). Without
+                # this a failing test had status "ok" and counted as verified.
+                # Additive only -- status/error logic above is unchanged.
+                elif ok and call.name == "run_command" and isinstance(content, str) \
+                        and content.startswith("exit_code="):
+                    try:
+                        _ec = int(content.split("=", 1)[1].split("\n", 1)[0].strip())
+                    except (ValueError, IndexError):
+                        _ec = None
+                    if _ec is not None:
+                        for tc in all_tool_calls:
+                            if (tc.get("name") == "run_command"
+                                    and tc.get("args") is call.arguments
+                                    and "exit_code" not in tc):
+                                tc["exit_code"] = _ec
+                                break
                 # Debug: log the actual tool result content so we can
                 # diagnose "zara says it sent but the file didn't
                 # arrive" reports.  Truncated to keep log size sane.

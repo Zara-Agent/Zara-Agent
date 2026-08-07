@@ -122,13 +122,23 @@ _EDIT_TOOLS = ("edit_file", "write_file")
 
 def _ran_verification(result) -> bool:
     """True if this turn ran a verification command (run_command) that
-    did not itself error. This is the proof that 'it works' is backed by
-    a real execution, not the model's say-so."""
+    PASSED (exit code 0), not merely one that ran. The old check returned
+    True whenever the command didn't crash the tool -- so a FAILING test
+    (pytest exit 1) still had status "ok" and counted as "verified",
+    letting the coder claim success on broken tests. The loop now records
+    run_command exit codes on the tool_call record; we require 0 here.
+    If exit_code wasn't recorded (None, e.g. an older/non-run path), fall
+    back to the old lenient behavior so read-only turns don't regress."""
     for tc in getattr(result, "tool_calls", []) or []:
         name = _tc_field(tc, "name")
         status = _tc_field(tc, "status", "ok")
         if name in _VERIFY_CMDS and status not in ("error", "invalid"):
-            return True
+            exit_code = _tc_field(tc, "exit_code")
+            if exit_code is None:
+                return True            # not recorded -- old behavior
+            if exit_code == 0:
+                return True            # passed -- verified
+            continue                   # non-zero exit -- not a pass, keep looking
     return False
 
 
