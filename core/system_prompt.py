@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import requests
 
-from core.config import ZARA_URL, DATA_DIR
+from core.config import ZARA_URL, DATA_DIR, ORCH_PLANNING
 
 # ── Zara mode cache ───────────────────────────────────────────────────────────
 _zara_mode_cache = {"mode": "casual", "ts": 0}
@@ -267,8 +267,33 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
     ecc_rules = load_ecc_rules()
 
     recent_updates = load_recent_updates()
-    return base_replaced + "\n\n" + overlay_replaced + base_caps + recent_updates + ecc_rules + german_replaced + _honesty_rules()
+    return base_replaced + "\n\n" + overlay_replaced + base_caps + recent_updates + ecc_rules + german_replaced + _honesty_rules() + _orch_planning_rules()
 
+
+
+def _orch_planning_rules() -> str:
+    """Row 3 multi-step orchestration: the orchestrator's planning procedure.
+    The 8-round cap is intentional (8->20 tried+rejected 2026-08-05); this adds
+    a plan, not rounds. Gated by ZARA_ORCH_PLANNING (default on)."""
+    if not ORCH_PLANNING:
+        return ""
+    return (
+        "\n\nORCHESTRATE MULTI-STEP WORK:\n"
+        "- If a request has 2+ distinct steps, open with a SHORT numbered plan "
+        "(2-5 concrete steps) before acting, then execute step by step, ticking "
+        "each off as you go. No plan for one-shot asks.\n"
+        "- For work you do YOURSELF (a few tool calls -- search, summarize, save "
+        "a note): execute the plan within the turn. If you approach the "
+        "tool-round limit, STOP and tell Owner exactly which steps are done and "
+        "which remain -- never silently truncate to 'done'.\n"
+        "- For HEAVY work you delegate: DECOMPOSE it into a plan of sub-agent "
+        "tasks and spawn them with run_agent, using the `after` field to express "
+        "dependencies (e.g. 'draft' runs after 'research' and receives its "
+        "result). Don't hand off one monolithic blob when the job has independent "
+        "or composable parts -- orchestrating the agents IS the job.\n"
+        "- Keep the plan real: concrete steps, not headings that restate the "
+        "request."
+    )
 
 
 def _honesty_rules() -> str:

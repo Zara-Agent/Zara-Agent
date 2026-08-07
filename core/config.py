@@ -208,6 +208,14 @@ CODER_HANDOFF_BRIDGE = os.environ.get("ZARA_CODER_HANDOFF", "1") == "1"
 # before the human handoff fires. Same capable model, no fabricating fallback,
 # bounded to one pass. "0" to disable.
 CODER_SELF_REPAIR = os.environ.get("ZARA_CODER_SELF_REPAIR", "1") == "1"
+
+# Row 3 multi-step orchestration: teach the orchestrator a planning procedure
+# -- a numbered plan + step-tick for work it handles itself, and DECOMPOSITION
+# into dependent run_agent tasks (using the `after` field) for heavy work
+# instead of one monolithic handoff. The 8-round orchestrator cap is
+# INTENTIONAL (8->20 was tried+rejected 2026-08-05 -- a slower failure); this
+# adds structure, not rounds. Prompt-only, no loop change. "0" to disable.
+ORCH_PLANNING = os.environ.get("ZARA_ORCH_PLANNING", "1") == "1"
 # Reasoning sub-agent model — for hard non-coding analysis/planning that
 # Zara delegates. Cloud tag = zero phone-RAM cost.
 # SWITCHED 2026-06-12 glm-5.1 → minimax-m2: benchmarked, glm-5.1 returned
