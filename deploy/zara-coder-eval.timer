@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Zara coder eval daily (Row 11)
+
+[Timer]
+OnCalendar=*-*-* 04:17:00
+Persistent=true
+Unit=zara-coder-eval.service
+
+[Install]
+WantedBy=timers.target

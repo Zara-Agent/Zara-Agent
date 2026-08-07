@@ -1,0 +1,14 @@
+[Unit]
+Description=Zara continuous coder eval (Row 11)
+
+[Service]
+Type=oneshot
+User=youruser
+Group=youruser
+WorkingDirectory=/opt/zara
+ExecStart=/usr/local/bin/zara-coder-eval.sh
+# Row 11: scores the live coder daily. Exits 1 on a tool-call collapse or any
+# fabrication (bench or production silent-success). Wire OnFailure= to a
+# n8n/Telegram alert once the bot cred is set (see memory zara-watchdog).
+# Runs as the same user as zara-telegram so the scratch fix-and-verify file it
+# creates (REPO/_coder_eval/bug.py) is writable by the live coder process.
