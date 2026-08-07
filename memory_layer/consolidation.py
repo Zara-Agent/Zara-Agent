@@ -222,6 +222,18 @@ def _consolidate_unsafe(
         if operation == "add" and "as of " not in text.lower():
             import datetime as _d
             text = f"{text} (as of {_d.date.today().isoformat()})"
+        # Provenance. A fact about Owner should be traceable to a line OWNER
+        # said; when it isn't, say so in the file itself rather than letting
+        # it pass as established. "a chat message" survived for weeks
+        # because nothing recorded where it came from, and the only way to
+        # catch it was to go digging through 62 days of transcripts by hand.
+        #
+        # Marked, not dropped: a fact can legitimately come from several lines
+        # at once, or from something he said before the transcripts begin, and
+        # silently discarding those would trade one kind of wrong for another.
+        if operation == "add" and target == "explicit.md":
+            src = _best_source_line(text, transcript)
+            text = f"{text} {src}" if src else f"{text} [UNVERIFIED: no line from Owner supports this]"
         ok = bootstrap.update_file(target, operation, old_text, text)
         if ok:
             applied += 1
@@ -241,6 +253,31 @@ def _consolidate_unsafe(
 
 
 _ROLE_HEADING_RX = re.compile(r"^##\s+\d{1,2}:\d{2}:\d{2}\s*[—\-]\s*(\w+)")
+
+
+def _best_source_line(fact: str, transcript: str) -> str:
+    """A short ``[src: "..."]`` tag naming the line of Owner's it came from.
+
+    Only ``Owner:`` lines are candidates -- the whole point is that Zara's
+    own words are not evidence about him. Returns "" when nothing supports
+    the fact, which the caller marks UNVERIFIED rather than hiding.
+    """
+    try:
+        from .fact_audit import _score
+    except Exception:  # pragma: no cover - audit module is optional
+        return ""
+    best, best_score = "", 0
+    for line in (transcript or "").splitlines():
+        if not line.startswith("Owner: "):
+            continue
+        body = line[len("Owner: "):].strip()
+        s = _score(fact, body)
+        if s > best_score:
+            best, best_score = body, s
+    if best_score < 2 or not best:
+        return ""
+    quote = best[:90].replace('"', "'").rstrip()
+    return f'[src: "{quote}"]'
 
 
 def _label_speakers(lines: list[str]) -> list[str]:
