@@ -220,7 +220,7 @@ async def _run_and_deliver(item: dict) -> None:
         # quiet=True: a scheduled briefing delivers the final report only,
         # not per-query progress spam (researcher honours this flag).
         result = await SubAgentRunner.run(
-            agent, task, {"gateway": gateway, "quiet": True}, chat_id)
+            agent, task, {"gateway": gateway, "quiet": True, "no_chat_context": True}, chat_id)
 
         # One retry when the run can't be trusted. SubAgentRunner.run already
         # walks a fallback MODEL ladder, but only when _looks_empty() fires --
@@ -235,7 +235,7 @@ async def _run_and_deliver(item: dict) -> None:
                 "(task %s)", agent, _why, item.get("id"))
             await asyncio.sleep(20)
             result = await SubAgentRunner.run(
-                agent, task, {"gateway": gateway, "quiet": True}, chat_id)
+                agent, task, {"gateway": gateway, "quiet": True, "no_chat_context": True}, chat_id)
     except Exception as e:
         logger.exception(f"scheduled_agents: run failed for {item.get('id')}")
         result = type("R", (), {"output": f"the run failed: {e}",

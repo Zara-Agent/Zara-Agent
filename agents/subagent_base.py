@@ -502,7 +502,16 @@ def build_delegation_brief(canonical: str, task: str, context, chat_id) -> str:
             limit = int(os.environ.get("ZARA_SUBAGENT_CONTEXT_TURNS", "14"))
         except ValueError:
             limit = 14
-        convo = _recent_conversation(gateway, limit) if gateway is not None else ""
+        # A scheduled run has no conversational referent: nobody just said
+        # "it" or "her", and there is no thread to reply in. Injecting the
+        # last 14 chat turns there is not enrichment, it is misdirection --
+        # on 2026-08-06 10:04 the transcript still held a manhwa conversation,
+        # and ml_intern, asked for ML/AI research news, searched
+        # "The Good Student manhwa English release date chapters" instead and
+        # filed the manga results as its briefing.
+        no_chat = bool(ctx.get("no_chat_context")) if isinstance(ctx, dict) else False
+        convo = ("" if (no_chat or gateway is None)
+                 else _recent_conversation(gateway, limit))
         pet = pet_name(canonical)
 
         parts = [
