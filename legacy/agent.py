@@ -23,6 +23,9 @@ from typing import Dict, List, Optional
 
 import requests
 
+from ollama_auth import signout as _ollama_signout, \
+    signin_capture_url as _ollama_signin_capture_url  # 2026-08-08 non-blocking re-auth
+
 import proactive as _proactive_mod
 import utils.stickers as _stickers_mod
 from core.config import (
@@ -1996,27 +1999,40 @@ register(_agent_instance)
                 except Exception:
                     pass
             
-            # Execute signout using absolute path
-            subprocess.run("/usr/local/bin/ollama signout", shell=True, capture_output=True, text=True)
-            
-            # Execute signin using absolute path
-            res = subprocess.run("/usr/local/bin/ollama signin", shell=True, capture_output=True, text=True)
-            output = res.stdout + "\n" + res.stderr
-            
-            # Extract connect URL
-            urls = re.findall(r"https?://(?:www\.)?ollama\.com/connect\S*", output)
-            if urls:
-                login_url = urls[0]
+            # 2026-08-08: non-blocking Ollama cloud re-auth.
+            # OLD bug: blocking `subprocess.run("ollama signin", ...)` with
+            # no timeout froze the whole bot while signin polled ollama.com
+            # for the browser auth, and the link arrived (often expired)
+            # only after ollama's internal timeout. When the device was
+            # still locally "signed in", signin printed "You are already
+            # signed in" with NO url -> "Failed to generate".
+            # NEW: sign out the stale session, then run signin NON-BLOCKING,
+            # grab the connect URL from its early output, send it at once,
+            # and leave the signin process detached so it writes the fresh
+            # key when Owner authorizes (we must NOT block or kill it --
+            # killing it discards the key write, so re-login wouldn't stick).
+            _ollama_signout()
+            login_url, already_in = _ollama_signin_capture_url()
+            # signout didn't clear the local "signed in" state -> force + retry
+            if not login_url and already_in:
+                _ollama_signout()
+                login_url, already_in = _ollama_signin_capture_url()
+            if login_url:
                 msg = (
-                    "⚠️ **Ollama Model Quota Exceeded!**\n\n"
-                    "Please sign in again to renew your Ollama quota by opening this link:\n"
+                    "⚠️ **Ollama cloud quota/auth expired!**\n\n"
+                    "I've logged out the stale session. Re-authorize by "
+                    "opening this link in your browser (valid a few minutes):\n"
                     f"👉 {login_url}\n\n"
-                    "Once you authenticate in your browser, try your prompt again! 🚀"
+                    "After you authorize, cloud models work again — retry "
+                    "your prompt. The bot stays responsive while you do this. 🚀"
                 )
             else:
+                extra = " (it still says 'already signed in')" if already_in else ""
                 msg = (
-                    "⚠️ **Ollama Model Quota Exceeded!**\n\n"
-                    "Failed to generate a sign-in URL automatically. Please run `/usr/local/bin/ollama signin` manually."
+                    "⚠️ **Ollama cloud quota/auth expired!**\n\n"
+                    f"I logged out but couldn't auto-generate a re-auth link{extra}.\n"
+                    "Run this in a terminal to get one:\n"
+                    "`/usr/local/bin/ollama signout && /usr/local/bin/ollama signin`"
                 )
             
             if status_msg:
