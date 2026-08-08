@@ -418,6 +418,28 @@ def _is_neg(s: str) -> bool:
         "no", "nope", "nah", "dont", "skip", "nahi", "mat", "cancel", "leave"})
 
 
+def _is_save_intent(text: str) -> bool:
+    """True if the text asks to SAVE/KEEP a media item (not analyze it).
+
+    Hinglish + English. Only meaningful when a video/photo is present in
+    context -- so "save this video" / "rakh do" / "keep it" save the clip
+    instead of running vision on it. "save battery" / "save power" are
+    filtered (not a media save). Called only from the video save branches.
+    """
+    import re as _re
+    s = (text or "").strip().lower()
+    if not s or len(s) > 200:
+        return False
+    toks = set(_re.findall(r"[a-z]+", s))
+    if toks & {"battery", "power", "energy"}:
+        return False  # "save battery" -- not a media save
+    if toks & {"save", "rakh", "store"}:
+        return True
+    if "keep" in toks and (toks & {"this", "it", "the", "video", "clip", "ye", "vo"}):
+        return True
+    return False
+
+
 def _build_photo_prompt(desc: str, ocr: str, caption: str) -> str:
     """Turn what we saw in a photo into the text the gateway gets.
 
@@ -952,6 +974,25 @@ async def run():
         except Exception:
             _is_rvid = False
         if _is_rvid:
+            # 2026-08-08: SAVE intent on a replied-to video -> persist it,
+            # don't vision+delete. He said "save this video", not "what's in it".
+            if _is_save_intent(text):
+                try:
+                    import os as _os
+                    _sd = _os.path.join(_os.path.expanduser("~"),
+                                        "zara_downloads", "saved_clips")
+                    _os.makedirs(_sd, exist_ok=True)
+                    _vp = await replied.download_media(file=_sd)
+                    if _vp:
+                        return (f"[The user wants to SAVE the video clip they're "
+                                f"replying to. It has been saved to {_vp}. Confirm "
+                                f"briefly, in your natural voice, that it's saved "
+                                f"and the filename "
+                                f"({_os.path.basename(_vp)}).]\n\n{text}",
+                                "[video: saved]")
+                    logger.warning("reply-to-video save download failed; vision fallback")
+                except Exception as e:
+                    logger.warning(f"reply-to-video save failed: {e}")
             try:
                 import tempfile, os as _os
                 from tools.video_tools import analyze_local_video
@@ -1520,6 +1561,27 @@ async def run():
         try:
             import tempfile, os as _os
             from tools.video_tools import analyze_local_video
+            # 2026-08-08: SAVE intent -> persist to saved_clips, skip vision+delete.
+            _cap = (event.message.message or "").strip()
+            if _is_save_intent(_cap):
+                async with event.client.action(event.chat_id, "record-video"):
+                    _sd = _os.path.join(_os.path.expanduser("~"),
+                                        "zara_downloads", "saved_clips")
+                    _os.makedirs(_sd, exist_ok=True)
+                    _vp = await event.message.download_media(file=_sd)
+                if not _vp:
+                    await event.respond("[video] couldn't download that clip to save.")
+                    return
+                prompt = (f"[Owner asked to SAVE this video. It has been saved to "
+                          f"{_vp}. Confirm briefly, in your natural voice, that "
+                          f"it's saved and the filename "
+                          f"({_os.path.basename(_vp)}).]\n\n{_cap or ''}")
+                result = await gw.handle_user_message(
+                    event.chat_id, prompt, suppress_delegation=True)
+                reply = _strip_reply_prefix(result.assistant_text)
+                await event.respond(reply)
+                logger.info(f"v2 video: saved clip for chat {event.chat_id} -> {_vp}")
+                return
             async with event.client.action(event.chat_id, "record-video"):
                 d = tempfile.mkdtemp(prefix="vmsg_")
                 path = await event.message.download_media(file=d)
