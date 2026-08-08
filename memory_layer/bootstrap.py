@@ -1,4 +1,6 @@
 """memory_layer/bootstrap.py — structured bootstrap memory files.
+# Row 4 D1 fuzzy replace/remove
+# fuzzy replace/remove so a paraphrased consolidator old_text still lands.
 
 Bootstrap files are small, human-editable markdown files that are injected
 into every system prompt. They give the agent persistent context across
@@ -204,6 +206,56 @@ def _already_present(current: str, new_text: str, threshold: float = 0.88) -> bo
     return False
 
 
+def _fuzzy_find_block(current: str, target: str, threshold: float = 0.6) -> Optional[str]:
+    """Find the line or paragraph in ``current`` that best matches ``target``,
+    returning the EXACT original substring (so a caller can replace or remove
+    it). Returns ``None`` when nothing clears ``threshold`` or the best match
+    is ambiguous (too close to the runner-up).
+
+    Lets the consolidator's ``replace``/``remove`` land even when its
+    ``old_text`` is a paraphrase the model produced from memory rather than a
+    verbatim copy of the stored line. Without it a correction whose old_text
+    doesn't exactly substring-match falls through to a dropped write, and the
+    dream cycle later emits the correction as a fresh ``add`` with a
+    'CORRECTED: not true' prefix -- leaving both the original line and its
+    correction coexisting in the prompt (the explicit.md manga / a sports team
+    contradictions). Row 4 D1.
+    """
+    from difflib import SequenceMatcher
+    t = _norm_fact(target)
+    if not t:
+        return None
+    # candidate blocks: paragraphs first, then individual lines, so a
+    # multi-line block is matched as one unit and never line-by-line.
+    candidates: list[str] = []
+    for blk in current.split("\n\n"):
+        blk = blk.rstrip("\n")
+        if not blk.strip() or blk.lstrip().startswith("#"):
+            continue
+        candidates.append(blk)
+    for ln in current.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if ln not in candidates:
+            candidates.append(ln)
+    best, best_r, second = None, 0.0, 0.0
+    for c in candidates:
+        r = SequenceMatcher(None, t, _norm_fact(c)).ratio()
+        if r > best_r:
+            second = best_r
+            best, best_r = c, r
+        elif r > second:
+            second = r
+    if best_r < threshold:
+        return None
+    # ambiguous: the top two are too close to choose safely -- refuse rather
+    # than risk mutating the wrong line.
+    if second >= threshold and (best_r - second) < 0.08:
+        return None
+    return best
+
+
 class BootstrapStore:
     """Manages the ``~/.memory/bootstrap/`` files.
 
@@ -309,20 +361,34 @@ class BootstrapStore:
             updated += new_text + "\n"
 
         elif operation == "replace":
-            if old_text not in current:
+            # Row 4 D1: the consolidator's old_text is often a paraphrase,
+            # not a verbatim copy of the stored line -- a literal substring
+            # check drops the correction and leaves the stale line in place.
+            # Fall back to a fuzzy line/paragraph match before giving up.
+            if old_text and old_text in current:
+                target_block = old_text
+            else:
+                target_block = _fuzzy_find_block(current, old_text) or ""
+            if not target_block:
                 logger.debug(
                     "bootstrap replace: old_text not found in %s", name
                 )
                 return False
-            updated = current.replace(old_text, new_text, 1)
+            updated = current.replace(target_block, new_text, 1)
 
         elif operation == "remove":
-            # remove the line/paragraph containing old_text
-            updated = _remove_containing_block(current, old_text)
-            if updated is None:
+            # remove the line/paragraph containing old_text. Row 4 D1: same
+            # fuzzy fallback as replace -- a paraphrase old_text must still
+            # retire the line it refers to.
+            target_block = (old_text if (old_text and old_text in current)
+                            else (_fuzzy_find_block(current, old_text) or ""))
+            if not target_block:
                 logger.debug(
                     "bootstrap remove: old_text not found in %s", name
                 )
+                return False
+            updated = _remove_containing_block(current, target_block)
+            if updated is None:
                 return False
         else:
             return False

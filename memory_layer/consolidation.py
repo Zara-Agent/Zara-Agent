@@ -1,4 +1,5 @@
 """memory_layer/consolidation.py — sleep/dream memory consolidation.
+# Row 4 C-boot: consolidator remove + facts decay
 
 Runs during quiet hours (the "dream" cycle) to:
 
@@ -58,6 +59,7 @@ def consolidate(
     # because most of the day never reached the model.
     max_lines_per_day: int = 800,
     timeout_seconds: float = 60.0,
+    memory=None,  # Row 4 C: optional ConversationMemory for the facts decay sweep
 ) -> dict:
     """Run one consolidation pass.
 
@@ -88,6 +90,7 @@ def consolidate(
             max_lines_per_day=max_lines_per_day,
             timeout_seconds=timeout_seconds,
             t0=t0,
+            memory=memory,
         )
     except Exception as e:
         logger.exception("consolidation failed")
@@ -115,6 +118,7 @@ def _consolidate_unsafe(
     max_lines_per_day: int,
     timeout_seconds: float,
     t0: float,
+    memory=None,
 ) -> dict:
     # 1. gather recent days
     days = list(store.iter_days(descending=True))[:days_back]
@@ -213,11 +217,25 @@ def _consolidate_unsafe(
         # of her prompt; the dream cycle has no business editing it.
         if target not in _CONSOLIDATION_TARGETS:
             target = "explicit.md"
-        text = fact.get("text", "").strip()
-        if not text:
-            continue
         operation = fact.get("operation", "add")
         old_text = fact.get("old_text", "")
+        text = fact.get("text", "").strip()
+        # Row 4 C-boot: retire a stale/superseded fact the transcript shows is
+        # no longer true (a resolved transient like 'recently busy', a
+        # superseded dated value). old_text is the existing line -- a close
+        # paraphrase is fine, D1's fuzzy remove finds it. text is empty.
+        if operation == "remove":
+            if not old_text:
+                blocked += 1
+                continue
+            ok = bootstrap.update_file(target, "remove", old_text, "")
+            if ok:
+                applied += 1
+            else:
+                blocked += 1
+            continue
+        if not text:
+            continue
         # Date what the dream cycle writes. "Owner was busy this week" sat undated in user.md reading as present tense forever.
         if operation == "add" and "as of " not in text.lower():
             import datetime as _d
@@ -240,12 +258,23 @@ def _consolidate_unsafe(
         else:
             blocked += 1
 
+    # Row 4 C: retire stale auto-extracted facts from memory.db. Runs once
+    # per day (decay_facts is idempotent via a meta sentinel); never touches
+    # user-saved (agent/manual) facts.
+    decayed = {"pruned": 0}
+    if memory is not None:
+        try:
+            decayed = memory.decay_facts()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("consolidation: fact decay failed: %s", e)
+            decayed = {"pruned": 0, "error": str(e)}
     return {
         "duration_ms": int((time.perf_counter() - t0) * 1000),
         "days_scanned": len(days),
         "facts_extracted": len(facts),
         "updates_applied": applied,
         "updates_blocked": blocked,
+        "facts_decayed": decayed.get("pruned", 0),
         # Visible on purpose: a silently-active filter is how you end up
         # wondering why she never remembers something.
         "lines_redacted": _dropped,
@@ -353,9 +382,10 @@ def _extract_facts(
         "Extract durable facts, observations, and project updates. "
         "Return ONLY a JSON array. Each item must have:\n"
         f"  file: one of [{', '.join(_CONSOLIDATION_TARGETS)}]\n"
-        "  operation: 'add' or 'replace'\n"
-        "  text: the text to add or replace with\n"
-        "  old_text: (only for replace) the substring to find\n\n"
+        "  operation: 'add', 'replace', or 'remove'\n"
+        "  text: the text to add or replace with (empty for remove)\n"
+        "  old_text: (for replace/remove) the existing line to find -- a\n"
+        "    close paraphrase is fine, the matcher is fuzzy\n\n"
         "Only extract things that are true and unlikely to change. "
         "Do not include greetings, small talk, or ephemeral details.\n\n"
         "A normal active day contains several worth recording: what he is "
@@ -369,9 +399,13 @@ def _extract_facts(
         "1. If a fact is ALREADY in the file above, in any wording, do NOT "
         "emit it again. Say nothing rather than restate.\n"
         "2. If the transcript shows an existing line is now WRONG or out of "
-        "date, emit operation='replace' with old_text set to the exact "
-        "existing line and text set to the corrected one. Do NOT add a "
-        "contradicting line and leave the old one in place.\n"
+        "date, emit operation='replace' with old_text set to the existing "
+        "line (a close paraphrase is fine -- the matcher is fuzzy) and text "
+        "set to the corrected one. If the line is simply no longer true and "
+        "has no replacement (a resolved transient like 'recently busy', a "
+        "superseded dated value), emit operation='remove' with old_text set "
+        "to the existing line and text empty. Do NOT add a contradicting "
+        "line and leave the old one in place.\n"
         "3. Only use operation='add' for something genuinely new.\n"
         "4. Never record a question, an instruction Owner gave, or something "
         "you are unsure of. Facts only.\n\n"

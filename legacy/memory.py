@@ -17,6 +17,24 @@ import requests
 
 from core.config import DATA_DIR, MEMORY_DIR, OLLAMA_URL, MODEL
 
+# Row 4 A/B/C facts: dedup-on-write, ranked recall, decay. Reuses the proven
+# bootstrap dedup guard + the store.relevance_search score formula.
+from memory_layer.bootstrap import _already_present
+from memory_layer.store import _tokenize_query as _facts_tokenize
+
+
+def _facts_ts_to_epoch(ts: str) -> float:
+    """Parse a 'YYYY-MM-DD HH:MM:SS' facts.ts to epoch seconds (UTC)."""
+    from datetime import datetime, timezone
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+        try:
+            dt = datetime.strptime(ts, fmt)
+            return dt.replace(tzinfo=timezone.utc).timestamp()
+        except (ValueError, TypeError):
+            continue
+    return 0.0
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -315,6 +333,30 @@ class ConversationMemory:
         if not key or not value:
             return
         with self._lock:
+            # Row 4 A: dedup by VALUE, not just key. Key is model-chosen
+            # free-form, so key drift across the three writers (this tool,
+            # _bg_extract_facts every 8 msgs, the dream loop) let the same
+            # fact coexist under different keys. If a near-duplicate VALUE
+            # already exists under another key, skip the insert and just
+            # refresh its ts so it doesn't decay out. Same key still replaces
+            # -- a real correction to the same key lands.
+            dup_key = None
+            rows = self._conn.execute(
+                "SELECT key, value FROM facts WHERE chat_id=?", (chat_id,)
+            ).fetchall()
+            for k, v in rows:
+                if k == key:
+                    continue
+                if _already_present(v, value):
+                    dup_key = k
+                    break
+            if dup_key is not None:
+                self._conn.execute(
+                    "UPDATE facts SET ts=CURRENT_TIMESTAMP WHERE chat_id=? AND key=?",
+                    (chat_id, dup_key))
+                self._conn.commit()
+                self._backup_db()
+                return
             self._conn.execute(
                 "INSERT OR REPLACE INTO facts (chat_id, key, value, source) VALUES (?,?,?,?)",
                 (chat_id, key, value, source)
@@ -337,6 +379,58 @@ class ConversationMemory:
                 (chat_id,)
             ).fetchall()
         return {r[0]: r[1] for r in rows}
+
+    def get_facts_ranked(self, chat_id: int, query: str, limit: int = 20) -> list:
+        """Row 4 B: relevance-ranked facts. Mirrors store.relevance_search:
+        3*coverage + recency(14-day half-life). The facts table has no FTS, so
+        coverage is pure-python token matching and there is no bm25 term.
+        Facts per chat are few -> ms. A no-match query returns all by recency
+        (coverage is 0 for every fact, recency orders them)."""
+        import time as _time
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, value, source, ts FROM facts WHERE chat_id=?",
+                (chat_id,)
+            ).fetchall()
+        if not rows:
+            return []
+        tokens = _facts_tokenize(query or "")
+        now = _time.time()
+        scored = []
+        for key, value, source, ts in rows:
+            text = f"{key} {value}".lower()
+            coverage = (sum(1 for t in tokens if t in text) / len(tokens)) if tokens else 0.0
+            age_days = max(0.0, (now - _facts_ts_to_epoch(ts)) / 86400.0)
+            recency = 0.5 ** (age_days / 14.0)
+            score = 3.0 * coverage + 1.0 * recency
+            scored.append((score, key, value, source, ts))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [{"key": k, "value": v, "source": s, "ts": t}
+                for _, k, v, s, t in scored[:limit]]
+
+    def decay_facts(self, *, max_age_days: int = 60) -> dict:
+        """Row 4 C: retire stale AUTO-extracted facts. NEVER touches
+        source='agent'/'manual' (user-saved facts are precious). Gated by
+        ZARA_FACT_DECAY (default "1" on). Idempotent per calendar day via a
+        global meta sentinel (chat_id=0). Returns {"pruned": n}."""
+        if os.environ.get("ZARA_FACT_DECAY", "1") != "1":
+            return {"pruned": 0, "skipped": "disabled"}
+        import datetime as _d
+        today = _d.date.today().isoformat()
+        if self._meta_get(0, "last_fact_decay_date", "") == today:
+            return {"pruned": 0, "skipped": "already_run_today"}
+        cutoff = _d.datetime.now() - _d.timedelta(days=max_age_days)
+        cutoff_s = cutoff.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM facts WHERE source='auto' AND ts < ?",
+                (cutoff_s,))
+            n = cur.rowcount
+            self._conn.commit()
+        self._meta_set(0, "last_fact_decay_date", today)
+        if n:
+            self._backup_db()
+        return {"pruned": n}
 
     def _bg_extract_facts(self, chat_id: int):
         try:

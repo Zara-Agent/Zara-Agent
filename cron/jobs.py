@@ -153,7 +153,8 @@ async def _maybe_nightly_consolidation() -> str:
         loop = asyncio.get_event_loop()
         res = await loop.run_in_executor(None, lambda: consolidate(
             Store(), BootstrapStore(),
-            ollama_url=OLLAMA_URL, days_back=2, timeout_seconds=90.0))
+            ollama_url=OLLAMA_URL, days_back=2, timeout_seconds=90.0,
+            memory=mem))  # Row 4 C: facts decay sweep
         logger.info(f"nightly consolidation: {res}")
         if res.get("error"):
             return " consolidation-error"

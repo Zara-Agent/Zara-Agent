@@ -224,6 +224,7 @@ class ProactiveMessenger:
                 ollama_url=OLLAMA_URL,
                 days_back=2,
                 timeout_seconds=60.0,
+                memory=self.memory,  # Row 4 C: facts decay sweep
             )
             logger.info(
                 "dream: done — %d days, %d facts, %d applied, %d blocked, %dms",

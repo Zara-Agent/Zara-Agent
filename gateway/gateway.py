@@ -1311,16 +1311,22 @@ def _builtin_skills() -> list[Skill]:
         return f"[{pet} ({canonical}) - {result.status}]\n{out}"
 
     def recall_facts_fn(args, *, ctx):
-        """Recall facts the agent has stored about the user.
-        Implementation reads from the existing memory store if attached."""
+        """Recall facts the agent has stored about the user. Optional `query`
+        ranks facts by relevance (token-coverage + 14-day recency half-life)
+        instead of blind recency -- so 'what does Owner watch?' surfaces the
+        anime facts, not the N most-recent auto-extracted ones. Row 4 B."""
         mem = getattr(ctx.gateway, "memory", None)
         if mem is None:
             return []
         chat_id = ctx.chat_id
         try:
+            query = (args.get("query") or "").strip()
+            limit = int(args.get("limit", 20))
+            if query and hasattr(mem, "get_facts_ranked"):
+                return mem.get_facts_ranked(chat_id, query, limit)
             facts = mem._conn.execute(
                 "SELECT key, value, source, ts FROM facts WHERE chat_id=? ORDER BY ts DESC LIMIT ?",
-                (chat_id, args.get("limit", 20)),
+                (chat_id, limit),
             ).fetchall()
             return [{"key": r[0], "value": r[1], "source": r[2], "ts": r[3]} for r in facts]
         except Exception as e:
@@ -2254,8 +2260,8 @@ def _builtin_skills() -> list[Skill]:
         Skill("session_stats", "Show statistics about the current conversation session.",
               {"properties": {}, "required": []},
               session_stats_fn, category="meta", tags=["debug", "session"]),
-        Skill("recall_facts", "Recall facts the agent has previously stored about the current user.",
-              {"properties": {"limit": {"type": "integer", "default": 20}}, "required": []},
+        Skill("recall_facts", "Recall facts the agent has previously stored about the current user. Pass a `query` to rank by relevance (e.g. query='what anime has Owner watched' surfaces anime facts over unrelated recent ones); without a query returns the most recent facts.",
+              {"properties": {"query": {"type": "string", "description": "optional relevance query -- pass the topic you want facts about"}, "limit": {"type": "integer", "default": 20}}, "required": []},
               recall_facts_fn, category="memory", always_on=True, tags=["memory", "recall"]),
         Skill("save_fact", "Persist a fact about the current user. Key is normalized to lowercase, max 60 chars. Value max 300 chars.",
               {"properties": {"key": {"type": "string"}, "value": {"type": "string"}, "source": {"type": "string", "default": "agent"}}, "required": ["key", "value"]},
