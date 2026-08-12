@@ -142,6 +142,20 @@ class Session:
                 cur.assistant_ts = 0.0
         return added
 
+    def note_assistant(self, text: str) -> None:
+        """Append an assistant-side note turn with no matching user
+        message — for out-of-band events the orchestrator must see in
+        its history window but that did not arrive as a normal user
+        turn (e.g. a sub-agent completing in the background). Without
+        this, a warm session only ever holds the earlier "Started
+        <agent>... running" turn and the model correctly infers the
+        agent is STILL running, reporting a finished task as
+        in-progress. The deque maxlen trims automatically."""
+        if not text:
+            return
+        self._turns.append(BufferedTurn(
+            user_text="", user_ts=0.0, assistant_text=text))
+
     def last_turn(self) -> Optional[BufferedTurn]:
         return self._turns[-1] if self._turns else None
 

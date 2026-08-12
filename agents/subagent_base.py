@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import requests
 import asyncio
 import tempfile
@@ -224,10 +225,12 @@ def format_agent_delivery(canonical: str, output: str,
 
 
 # A successful result longer than this many chars is delivered as a .md
-# FILE attachment instead of a wall of chunked messages — so Owner isn't
-# scrolling forever to get to the top of Nova's news brief (his call
-# 2026-06-15). Shorter results, and all errors, stay inline.
-_FILE_DELIVERY_THRESHOLD = 1500
+# FILE attachment instead of chunked messages. Raised 1500 -> 4000 on
+# 2026-08-12 (Owner's call) so most results — incl. research roundups —
+# read inline in chat and the key answer isn't buried in a file you have
+# to open; the file attachment is reserved for truly huge briefs
+# (>4000 chars). All errors stay inline (honest one-liner, never a file).
+_FILE_DELIVERY_THRESHOLD = 4000
 
 _AGENT_REPORT_TITLES = {
     "coder": "{pet}'s Work",
@@ -261,15 +264,76 @@ def _chunks(text: str, limit: int = 3900) -> List[str]:
         return [text[i:i + limit] for i in range(0, len(text), limit)] or [text]
 
 
+_SUMMARY_HEADERS = re.compile(
+    r"^#{1,6}\s*(?:executive summary|summary|tl;?dr|overview|key "
+    r"findings|brief|abstract)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_CITATION = re.compile(r"\[\d+\](?:\[\d+\])*")
+_NEXT_HEADER = re.compile(r"^#{1,6}\s+\S", re.MULTILINE)
+
+
+def _tldr(body: str, max_chars: int = 700) -> str:
+    """Pull a short inline-readable summary out of a long sub-agent
+    report. Prefers a named section (Executive Summary / Summary /
+    TL;DR / Key Findings / Overview / Brief / Abstract); falls back to
+    the first prose block after leading headers/metadata. Trimmed to a
+    sentence boundary; citation markers like [2][3] are stripped (the
+    sources live in the attached file, so they are noise inline).
+    Empty string if nothing usable."""
+    b = (body or "").strip()
+    if not b:
+        return ""
+    m = _SUMMARY_HEADERS.search(b)
+    if m:
+        start = m.end()
+        nxt = _NEXT_HEADER.search(b, start)
+        seg = b[start: nxt.start() if nxt else len(b)].strip()
+        if seg:
+            b = seg
+    else:
+        kept: List[str] = []
+        for ln in b.splitlines():
+            s = ln.strip()
+            if not s:
+                if kept:
+                    break
+                continue
+            if s.startswith("#"):
+                continue
+            low = s.lower()
+            if s.startswith("**") and (":**" in s or s.endswith("**")) \
+                    and ("date" in low or "researcher" in low
+                         or "author" in low):
+                continue
+            kept.append(ln)
+        if kept:
+            b = "\n".join(kept)
+    b = _CITATION.sub("", b)
+    b = re.sub(r"\s+([.,;:!?])", r"\1", b)  # tidy space left by citation removal
+    b = " ".join(b.split())
+    if len(b) <= max_chars:
+        return b.strip()
+    cut = b.rfind(". ", 0, max_chars)
+    if cut >= max_chars // 2:
+        return b[:cut + 1].rstrip() + "\u2026"   # keep closing period
+    cut = b.rfind(" ", 0, max_chars)
+    if cut > 0:
+        return b[:cut].rstrip(" ,;:") + "\u2026"
+    return b[:max_chars].rstrip() + "\u2026"
+
+
 async def deliver_agent_result(client, chat_id: int, canonical: str,
                                output: str, status: str = "success") -> None:
     """Deliver a finished sub-agent's text result to Telegram.
 
-    Short results (and any error) go as a normal message. A long, successful
-    result is written to a titled .md file and sent as a DOCUMENT with a
-    short Zara-voice caption — so a big news/research brief is a clean
-    attachment, not an endless scroll. (File-type result attachments, e.g.
-    a generated graph, are sent separately by the caller.)
+    Short and mid-length results (<=4000 chars) and any error go as normal
+    inline messages so the key answer is readable in chat without opening
+    a file. Only a very long successful result (>4000 chars) is written to
+    a titled .md file and sent as a DOCUMENT with a short Zara-voice
+    caption — so a huge news/research brief is a clean attachment, not an
+    endless scroll. (File-type result attachments, e.g. a generated graph,
+    are sent separately by the caller.)
     """
     if client is None or not chat_id:
         return
@@ -284,17 +348,28 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
         pass
     if status == "success" and len(body) > _FILE_DELIVERY_THRESHOLD:
         pet = pet_name(canonical)
-        caption = _AGENT_INTRO_TEMPLATES.get(
-            canonical, "{pet}'s done").format(pet=pet).replace("👇", "📄")
-        if "📄" not in caption:
-            caption = f"{caption} 📄"
+        # Inline TL;DR first so the key answer lands in chat (not
+        # buried in the file), THEN the full report as a .md attachment
+        # for detail + sources. Owner's call 2026-08-12: no result
+        # should make him open a file just to see the answer.
+        tldr = _tldr(body)
+        intro = _AGENT_INTRO_TEMPLATES.get(
+            canonical, "{pet}'s done 👇").format(pet=pet)
+        inline = (f"{intro}\n\n{tldr}\n\n📄 Full report attached "
+                  f"\u2014 tap for all the details + sources."
+                  if tldr else f"{intro}\n\n📄 Full report attached.")
+        for chunk in _chunks(inline):
+            try:
+                await client.send_message(chat_id, chunk)
+            except Exception:
+                logger.warning("deliver_agent_result: TL;DR send failed")
         path = _write_report_md(canonical, body)
         try:
-            await client.send_file(chat_id, path, caption=caption)
+            await client.send_file(chat_id, path, caption=f"📄 {pet}'s full report")
             return
         except Exception:
             logger.warning("deliver_agent_result: file send failed; "
-                           "falling back to text", exc_info=True)
+                           "falling back to full inline", exc_info=True)
         finally:
             try:
                 os.remove(path)

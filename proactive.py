@@ -152,7 +152,7 @@ class ProactiveMessenger:
                                 "a deadline, something he mentioned recently, how a thing he was "
                                 "doing went. Make it obvious you remember and care. If you "
                                 "genuinely have nothing specific, a warm casual check-in is fine, "
-                                "but prefer specificity. No emoji-spam, no 'how can I help'. "
+                                "but prefer specificity. But don't repeat a topic you already pinged him about recently if he didn't reply about it — vary your topics, don't nag. The hardware list in your notes is just what he OWNS, not a project or order — never ask about ordering, fitting, or building it; only reference something he's actively doing right now. If the only specific thing is a one-off he mentioned once and then dropped, a warm generic check-in beats harping on it. No emoji-spam, no 'how can I help'. "
                                 "Keep it warm but PLATONIC — a friend checking in. Never flirty, "
                                 "romantic, spicy, or suggestive, regardless of any mode or stored "
                                 "preferences."

@@ -1234,6 +1234,35 @@ def _builtin_skills() -> list[Skill]:
                     pass
                 saved_rel = _save_agent_result(canonical, task, result)
                 _save_agent_to_memory(gw, canonical, task, result)
+                # Inject an unambiguous completion note into the LIVE
+                # session buffer. store.append_turn above persists the
+                # result for recall, but the orchestrator's per-turn
+                # history reads session.recent_turns() (the in-memory
+                # deque), NOT the store — so without this a warm
+                # session only sees the earlier 'Started <pet>...'
+                # turn and reports a finished task as still running.
+                try:
+                    _st = getattr(result, 'status', 'unknown') or 'unknown'
+                    _snip = ' '.join((getattr(result, 'output', '') or '').split())
+                    _snip = (_snip[:280] + '…') if len(_snip) > 280 else _snip
+                    if _st == 'success':
+                        _note = (f'[{pet} ({canonical}) finished the delegated '
+                                 f'task — DONE. The full result was delivered to '
+                                 f'Owner in this chat. Do NOT report {pet} as still '
+                                 f'running, searching, or in progress; the task is '
+                                 f'complete. Outcome: {_snip}]')
+                    else:
+                        _note = (f'[{pet} ({canonical}) finished the delegated '
+                                 f'task — status: {_st} (NOT still running). Tell '
+                                 f'Owner it did not complete cleanly; do not pretend '
+                                 f'it is still going. Detail: {_snip}]')
+                    _sess = getattr(gw, 'sessions', None)
+                    _cid = int(chat_id) if chat_id else None
+                    if _sess is not None and _cid is not None and _cid in _sess:
+                        _sess[_cid].note_assistant(_note)
+                        logger.info(f'run_agent: injected {canonical} completion note into live session {_cid}')
+                except Exception as _e:
+                    logger.debug('run_agent: completion-note inject skipped: %s', _e)
                 # A non-Telegram surface (e.g. Discord) can override delivery
                 # by setting gw.delegation_sink — so the agent's own bot posts
                 # the result in the right channel instead of the (absent)
@@ -1970,6 +1999,7 @@ def _builtin_skills() -> list[Skill]:
         github_create_repo_fn, github_publish_dir_fn, github_commit_push_fn,
         github_clone_fn, github_list_repos_fn, github_open_pr_fn, github_create_issue_fn,
     )
+    from tools.free_api import SPECS, build_skill
 
     skills.extend([
         Skill("analyze_video", "Analyze/understand ANY video from a link — YouTube, Instagram reels, TikTok, etc. — even ones without captions. Returns the video's title, description, and either its transcript OR (when there are no captions) descriptions of sampled frames from the actual footage. Use this when the user shares a video link and wants you to summarise it, say what's in it, or answer questions about it. After it returns, YOU write the summary/answer.",
@@ -2300,7 +2330,7 @@ def _builtin_skills() -> list[Skill]:
               {"properties": {"path": {"type": "string", "description": "path to the file to make downloadable"}}, "required": ["path"]},
               share_file_fn, category="messaging", always_on=True, tags=["download", "link", "file", "send", "share", "pwa"]),
 
-        Skill("run_agent", "Run a specialist sub-agent, each on the model best suited to it. Agents: 'coder'/Rhea — ANY real software task (read, fix, refactor, write, run, test); 'reasoner'/Sia — hard non-coding analysis, planning, trade-offs, 'think carefully about X'; 'researcher'/Zoya — deep web research; 'ml_intern'/Nova — papers, model cards, fine-tunes, training scripts into finetune/; 'recruiter'/Myra — scores a resume PDF against public GitHub signals into recruiter_reports/ (screening someone OR self-evaluating Owner); 'filesystem'; 'job_hunter'. Delegate instead of answering a hard one yourself, and pass the full task for context. ASYNC: returns IMMEDIATELY with 'Started …'; the real result and files arrive in this chat as a FOLLOW-UP. Do NOT relay it, and NEVER invent a result, status, or guess at what the agent found — the response confirms only that the run STARTED. Just say the agent is on it ('Rhea's on it, I'll bring back what she finds'). If asked before the follow-up lands, say it's still running.",
+        Skill("run_agent", "Run a specialist sub-agent, each on the model best suited to it. Agents: 'coder'/Rhea — ANY real software task (read, fix, refactor, write, run, test); 'reasoner'/Sia — hard non-coding analysis, planning, trade-offs, 'think carefully about X'; 'researcher'/Zoya — deep web research; 'ml_intern'/Nova — papers, model cards, fine-tunes, training scripts into finetune/; 'recruiter'/Myra — scores a resume PDF against public GitHub signals into recruiter_reports/ (screening someone OR self-evaluating Owner); 'filesystem'; 'job_hunter'. Do NOT call this for quick questions, short answers, lookups (weather, time, facts, a single skill call), opinions, or 'what do you think' — handle those YOURSELF with your own skills; routing trivia to a sub-agent is wrong. Call this ONLY for genuinely HEAVY multi-step work (writing/running/debugging real code, building a feature, deep multi-source research, fine-tuning/training, screening a resume). When in doubt, don't delegate — and when you do, pass the full task for context. ASYNC: returns IMMEDIATELY with 'Started …'; the real result and files arrive in this chat as a FOLLOW-UP. Do NOT relay it, and NEVER invent a result, status, or guess at what the agent found — the response confirms only that the run STARTED. Just say the agent is on it ('Rhea's on it, I'll bring back what she finds'). If asked before the follow-up lands, say it's still running.",
               {"properties": {"agent_name": {"type": "string", "description": "snake_case agent name"}, "task": {"type": "string", "description": "the task description to pass to the agent"}, "after": {"type": "array", "items": {"type": "string"}, "description": "agents this one must WAIT for. Use when the task depends on other agents' output (e.g. 'once everyone is done, make a plan'): pass their names and this agent starts only after they finish, WITH their results included. Without it the agent runs immediately and will have nothing to work from."}}, "required": ["agent_name", "task"]},
               run_agent_fn, category="agents", always_on=True, tags=["subagent", "run", "delegate"]),
 
@@ -2531,6 +2561,28 @@ def _builtin_skills() -> list[Skill]:
               job_search_fn, category="jobs", always_on=True,
               tags=["jobs", "job-search", "career", "hiring"]),
     ])
+    # ── free_api: data-driven REST skills (Open-Meteo, Jikan, trace.moe, …) ─
+    # Each API is a descriptor in tools/free_api.py; build_skill() returns
+    # (fn, schema) and the framework owns HTTP/timeout/error/empty handling.
+    try:
+        for _spec in SPECS:
+            _fn, _schema = build_skill(_spec)
+            skills.append(Skill(
+                _spec["name"], _spec["description"], _schema, _fn,
+                category=_spec.get("category", "general"),
+                always_on=_spec.get("always_on", False),
+                tags=_spec.get("tags", [])))
+    except Exception as e:
+        logger.warning("free_api: failed to register specs: %s", e)
+    # ── witr: local process-ancestry CLI (subprocess-backed skill) ─────────
+    # "Why is this running?" — traces who started a process/port/file.
+    # tools/witr_skill.py runs the witr binary at an ABSOLUTE path (the zara
+    # service PATH lacks ~/.local/bin). No sudo exposure; see module docstring.
+    try:
+        from tools.witr_skill import build_skill as _witr_build
+        skills.append(_witr_build())
+    except Exception as e:
+        logger.warning("witr skill: failed to register: %s", e)
     # ── needle (local 26M-param function-calling router) ────────────
     # Only registered when NEEDLE_ROUTER_ENABLED is on. The skill wraps
     # the 8 fine-tuned category needles (in /home/user/needle/checkpoints/finetuned/).
