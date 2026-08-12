@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from typing import Optional
 
 from .job import Job, RetryPolicy, QuietHours
@@ -380,6 +381,41 @@ async def tick_autonomy() -> str:
     return await run_autonomy_tick(_gateway)
 
 
+async def tick_sentinel_reconcile() -> str:
+    """zara-sentinel reconcile sweep — hash the watched roots, diff vs the
+    hash db, and append real changes to the change ledger so the gateway
+    relays them at Owner's next turn. Pi-side stand-in for the n8n Local
+    File Trigger workflow (which adds real-time detection + push paging).
+
+    First run seeds the hashdb silently (records current hashes, appends
+    nothing) so the ledger isn't flooded with one 'created' event per
+    existing file. Kill switch: ZARA_SENTINEL=0. Returns a short status
+    note for the cron log ('' = no-op)."""
+    if os.environ.get("ZARA_SENTINEL", "1") == "0":
+        return ""
+    try:
+        import tools.sentinel_event as se
+        db = os.environ.get("ZARA_SENTINEL_HASHDB", se.DEFAULT_HASHDB)
+        ledger = os.environ.get("ZARA_SENTINEL_LEDGER", se.DEFAULT_LEDGER)
+        first_run = not os.path.exists(db) or os.path.getsize(db) == 0
+        loop = asyncio.get_running_loop()
+        events = await loop.run_in_executor(None, se._reconcile, db)
+        if first_run:
+            logger.info("sentinel reconcile: seeded hashdb (%d files) "
+                        "— no events on first run", len(events))
+            return " sentinel-seeded"
+        if not events:
+            return ""
+        for e in events:
+            se.append_ledger(e, ledger)
+        logger.info("sentinel reconcile: %d change(s) appended to ledger",
+                    len(events))
+        return f" sentinel:{len(events)}changes"
+    except Exception as e:  # noqa: BLE001
+        logger.warning("sentinel reconcile failed: %s", e)
+        return " sentinel-error"
+
+
 # ---------------------------------------------------------------------------
 # Default job factory
 # ---------------------------------------------------------------------------
@@ -403,6 +439,15 @@ def default_jobs() -> list[Job]:
             retry=RetryPolicy(max_attempts=2, backoff_seconds=30.0),
             quiet=QuietHours(start_hour=23, end_hour=8),
             tags=["proactive", "user-facing", "telegram"],
+        ),
+        Job(
+            name="sentinel_reconcile",
+            schedule="@every 3m",
+            callable="cron.jobs:tick_sentinel_reconcile",
+            description="zara-sentinel: scan watched roots for changed files and append to the change ledger (Pi-side stand-in for the n8n real-time trigger)",
+            timeout_seconds=60.0,
+            retry=RetryPolicy(max_attempts=1),
+            tags=["sentinel", "background"],
         ),
         Job(
             name="sensory_autonomy",
