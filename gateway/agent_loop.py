@@ -244,7 +244,18 @@ class AgentLoop:
                 messages.append(UserMessage(content=prev.user_text))
             if prev.assistant_text:
                 messages.append(AssistantMessage(content=prev.assistant_text))
-        messages.append(UserMessage(content=user_text))
+        # zara-sentinel: prepend "this happened" block from the change
+        # ledger. Returns "" on quiet turns / when ZARA_SENTINEL=0 —
+        # zero cost otherwise. The session's stored user_text (from
+        # begin_turn above) stays clean; only the model sees the block.
+        _sentinel_block = ""
+        try:
+            from gateway.sentinel_consume import consume_changes as _consume_changes
+            _sentinel_block = _consume_changes(self.registry)
+        except Exception as _e:
+            logger.warning("sentinel_consume: disabled this turn: %s", _e)
+        messages.append(UserMessage(content=(_sentinel_block + "\n\n" + user_text)
+                                    if _sentinel_block else user_text))
 
         rounds = 0
         all_tool_calls: list[dict[str, Any]] = []
