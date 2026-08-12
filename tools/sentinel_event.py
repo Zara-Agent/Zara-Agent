@@ -104,6 +104,31 @@ def _hash_file(path: str):
         return None
 
 
+def _record_hash(db_path: str, abs_path: str, kind: str) -> None:
+    """Sync one file's hash into the hash db so the next _reconcile
+    doesn't re-emit it as a change. Used by the CLI --path branch (which
+    n8n's Execute Command runs): without this, the @every 3m sweep would
+    re-detect the same file and page a second time (double page). delete
+    drops the key; create/modify writes the current hash; a missing file
+    is treated like delete. Never raises."""
+    try:
+        db = json.load(open(db_path, encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        db = {}
+    if kind == "delete":
+        db.pop(abs_path, None)
+    else:
+        h = _hash_file(abs_path)
+        if h is not None:
+            db[abs_path] = h
+        else:
+            db.pop(abs_path, None)
+    try:
+        json.dump(db, open(db_path, "w", encoding="utf-8"))
+    except OSError:
+        pass
+
+
 def _reconcile(db_path: str) -> list[dict]:
     """Hash all watched files, diff vs the hash db, return ledger entries for
     changes. Updates the db in place. Entries are returned (not appended) —
@@ -254,12 +279,14 @@ def main(argv=None) -> int:
         return 0
 
     ledger = os.environ.get("ZARA_SENTINEL_LEDGER", DEFAULT_LEDGER)
+    hashdb = os.environ.get("ZARA_SENTINEL_HASHDB", DEFAULT_HASHDB)
     if args.upstream:
         entry = _event_to_entry("", "", args.upstream, args.ref, args.type, args.tag)
     else:
         full = os.path.join(_FILES_ROOT, args.path)
         entry = _event_to_entry(full, args.kind, None, None, None, None,
                                 rel_path=args.path)
+        _record_hash(hashdb, full, args.kind)
     append_ledger(entry, ledger)
     if not args.no_page:
         page_events([entry])
