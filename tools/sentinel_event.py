@@ -15,7 +15,7 @@ registry — adoption is the gateway's job (gateway/sentinel_consume.py).
 See ~/docs/superpowers/specs/2026-08-12-zara-sentinel-design.md.
 """
 from __future__ import annotations
-import ast, argparse, hashlib, json, os, pathlib, sys, time, uuid
+import ast, argparse, hashlib, json, os, pathlib, sys, time, uuid, urllib.error, urllib.request
 
 # high-signal classes that page Owner via n8n's Telegram node
 PAGE_CLASSES = {"new_skill", "code_break", "upstream_release"}
@@ -178,6 +178,40 @@ def _event_to_entry(path: str, kind: str, repo: str, ref: str,
     return {"class": cls, "path": store, "report": make_report(cls, store)}
 
 
+# ── paging (Telegram push for high-signal classes) ────────────────────
+_PAGE_API = "https://api.telegram.org/bot{token}/sendMessage"
+
+
+def page_events(events, *, token=None, chat_id=None) -> int:
+    """Push a Telegram alert for each high-signal event (PAGE_CLASSES),
+    reusing the watchdog telemetry bot creds (TELEMETRY_BOT_TOKEN /
+    TELEMETRY_CHAT_ID from the env). stdlib-only (urllib) so it runs under
+    the system python. Never raises; no-op (returns 0) if creds are missing
+    so a mis-config degrades gracefully. Returns the number of pages sent.
+    Used by the cron sweep AND the CLI (which n8n's Execute Command runs)."""
+    token = token or os.environ.get("TELEMETRY_BOT_TOKEN", "")
+    chat_id = chat_id or os.environ.get("TELEMETRY_CHAT_ID", "")
+    if not token or not chat_id:
+        return 0
+    sent = 0
+    for e in events:
+        if e.get("class") not in PAGE_CLASSES:
+            continue
+        text = f"\U0001F4E3 [sentinel] {e.get('class')}: {e.get('report', '')}"
+        try:
+            body = json.dumps({"chat_id": chat_id, "text": text,
+                                "disable_web_page_preview": True}).encode("utf-8")
+            req = urllib.request.Request(_PAGE_API.format(token=token), data=body,
+                                         headers={"Content-Type": "application/json"},
+                                         method="POST")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if 200 <= resp.status < 300:
+                    sent += 1
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass  # never raise on a failed page
+    return sent
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sentinel_event.py")
@@ -189,6 +223,8 @@ def main(argv=None) -> int:
     ap.add_argument("--tag", default="", help="release tag")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--reconcile", action="store_true")
+    ap.add_argument("--no-page", action="store_true",
+                    help="skip the Telegram push for high-signal events")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -207,6 +243,8 @@ def main(argv=None) -> int:
         ledger = os.environ.get("ZARA_SENTINEL_LEDGER", DEFAULT_LEDGER)
         for e in events:
             append_ledger(e, ledger)
+        if not args.no_page:
+            page_events(events)
         print(json.dumps({"page": False, "class": "reconcile",
                           "report": f"reconcile: {len(events)} change(s)"}))
         return 0
@@ -223,6 +261,8 @@ def main(argv=None) -> int:
         entry = _event_to_entry(full, args.kind, None, None, None, None,
                                 rel_path=args.path)
     append_ledger(entry, ledger)
+    if not args.no_page:
+        page_events([entry])
     print(json.dumps({"page": entry["class"] in PAGE_CLASSES,
                       "class": entry["class"], "report": entry["report"]}))
     return 0

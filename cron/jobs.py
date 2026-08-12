@@ -408,8 +408,9 @@ async def tick_sentinel_reconcile() -> str:
             return ""
         for e in events:
             se.append_ledger(e, ledger)
-        logger.info("sentinel reconcile: %d change(s) appended to ledger",
-                    len(events))
+        paged = se.page_events(events)
+        logger.info("sentinel reconcile: %d change(s) appended, %d paged",
+                    len(events), paged)
         return f" sentinel:{len(events)}changes"
     except Exception as e:  # noqa: BLE001
         logger.warning("sentinel reconcile failed: %s", e)
