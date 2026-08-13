@@ -10,6 +10,7 @@ lives here.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -434,6 +435,18 @@ async def _noop_str() -> str:
     return ""
 
 
+#: Max seconds the ml_intern news sub-agent may run before the briefing
+#: omits the section. Without this a hung ml_intern stalls compose_briefing
+#: past the 300s cron tick; the tick cancels the task, CancelledError is a
+#: BaseException so `except Exception` never caught it, and the whole day's
+#: briefing vanished with zero error log (2026-08-13). Override with
+#: ZARA_BRIEFING_NEWS_TIMEOUT_S.
+try:
+    _NEWS_TIMEOUT_S = max(5, int(os.environ.get("ZARA_BRIEFING_NEWS_TIMEOUT_S", "60")))
+except (TypeError, ValueError):
+    _NEWS_TIMEOUT_S = 60
+
+
 async def _ai_news_bullets(gateway=None) -> str:
     """3 short AI/ML news bullets with source links via the ml_intern agent."""
     try:
@@ -443,9 +456,16 @@ async def _ai_news_bullets(gateway=None) -> str:
         except Exception:
             pass
         ctx = {"gateway": gateway} if gateway is not None else {}
-        res = await sab.SubAgentRunner.run(
-            "ml_intern", "Give 3 short bullets of the most important AI/ML news "
-            "from the last day, each with a source link.", ctx, None)
+        try:
+            res = await asyncio.wait_for(
+                sab.SubAgentRunner.run(
+                    "ml_intern", "Give 3 short bullets of the most important AI/ML news "
+                    "from the last day, each with a source link.", ctx, None),
+                timeout=_NEWS_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning("briefing: news section omitted, ml_intern timed out "
+                           "after %ds", _NEWS_TIMEOUT_S)
+            return ""
         out = (getattr(res, "output", "") or "").strip()
         if getattr(res, "status", "") == "error" or out[:6].lower() in ("error:", "[error"):
             # Omitting the section is deliberate — a briefing should never dump a

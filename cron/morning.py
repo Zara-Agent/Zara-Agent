@@ -12,8 +12,9 @@ day at/after ZARA_BRIEFING_TIME (default 08:30):
 
 It piggybacks on the ``proactive_messenger`` cron job (fires every 1m,
 08-23h) via :func:`maybe_send` — no cron.db reseed needed. The
-sent-today marker is written to ConversationMemory.meta *before* the
-send so a failing morning can never spam retries every minute.
+sent-today marker is written AFTER a confirmed send (mark-after-send);
+a hung/failed attempt records only an attempt timestamp so it retries
+within the window without spamming every tick.
 """
 from __future__ import annotations
 
@@ -38,6 +39,16 @@ try:
 except (TypeError, ValueError):
     _BRIEFING_WINDOW_H = 4
 _OVERNIGHT_LOOKBACK_H = 16
+#: Throttle for retrying a hung/failed briefing within the day's window.
+#: A failed attempt records `last_briefing_attempt_ts` (NOT the day marker),
+#: so we retry after this long rather than every tick. Paired with
+#: mark-after-send so a hang can never silently lose the whole day.
+try:
+    _ATTEMPT_THROTTLE_S = max(60, int(os.environ.get(
+        "ZARA_BRIEFING_ATTEMPT_THROTTLE_S", "600")))
+except (TypeError, ValueError):
+    _ATTEMPT_THROTTLE_S = 600
+_ATTEMPT_KEY = "last_briefing_attempt_ts"
 _MARKER = "finished a delegated task"
 
 
@@ -245,11 +256,24 @@ async def maybe_send(memory) -> str:
         if not ALLOWED_CHAT_IDS:
             return ""
         chat_id = ALLOWED_CHAT_IDS[0]
+        # Throttle retries: a hung/failed compose records only the attempt
+        # ts (set below), so we retry after _ATTEMPT_THROTTLE_S, not every
+        # tick. The old code marked the DAY done right here -- a hang/cancel
+        # between this point and the send silently lost the briefing for the
+        # whole day (2026-08-13). The day marker is now written ONLY after a
+        # confirmed send, at the bottom.
+        try:
+            last_attempt = float(memory._meta_get(0, _ATTEMPT_KEY, "0") or 0)
+        except Exception:
+            last_attempt = 0.0
+        if now.timestamp() - last_attempt < _ATTEMPT_THROTTLE_S:
+            return ""  # recent attempt - wait for the throttle to elapse
         client = _get_client()
         if client is None:
-            return ""  # not marked done — retry next tick once client is up
-        # mark first: a failure below must not retry every minute
-        memory._meta_set(0, _META_KEY, today)
+            return ""  # not marked - retry next tick once client is up
+        # Record the attempt BEFORE composing (a hang here throttles the next
+        # tick), but do NOT mark the day done -- that happens only on success.
+        memory._meta_set(0, _ATTEMPT_KEY, str(now.timestamp()))
 
         reflection = ""
         try:
@@ -273,6 +297,9 @@ async def maybe_send(memory) -> str:
             memory.add(chat_id, "assistant", f"[Morning briefing] {text}")
         except Exception:
             pass
+        # Mark the day done ONLY now, after the send succeeded. A hang or
+        # failure above must not mark the day (mark-after-send).
+        memory._meta_set(0, _META_KEY, today)
         logger.info(f"morning: briefing sent to {chat_id} ({len(msg)} chars)")
         return " briefing-sent"
     except Exception as e:
