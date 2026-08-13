@@ -78,7 +78,7 @@ class LLMResponse:
 
 
 # Callable shape: async (request) -> LLMResponse
-LLMCallable = Callable[[LLMRequest], Awaitable[LLMResponse]]
+LLMCallable = Callable[..., Awaitable[LLMResponse]]
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +222,7 @@ class AgentLoop:
         user_text: str,
         *,
         ctx: Optional[CallContext] = None,
+        on_token: Optional[Callable[[Optional[str]], Awaitable[None]]] = None,
     ) -> TurnResult:
         """Run one conversational turn.  Returns the final assistant text
         and metadata about what happened."""
@@ -300,8 +301,12 @@ class AgentLoop:
                     "num_ctx": self.num_ctx,
                 },
             )
+            _round_streams = bool(on_token) and rounds == 1
             try:
-                resp = await self.llm(req)
+                if _round_streams:
+                    resp = await self.llm(req, on_token=on_token)
+                else:
+                    resp = await self.llm(req)
             except Exception as e:
                 err = f"llm call failed: {type(e).__name__}: {e}"
                 logger.exception("llm call failed")
@@ -350,6 +355,16 @@ class AgentLoop:
                         final_text, _failed, messages, session)
                 break
 
+            # Round 1 streamed tokens to the writer; now that tools are
+            # about to run, tell the writer to switch to the "working"
+            # indicator and stop streaming (later rounds buffer). The
+            # on_token(None) sentinel also clears partial text on the
+            # cloud->local fallback — single writer contract.
+            if _round_streams:
+                try:
+                    await on_token(None)
+                except Exception:
+                    pass
             # Record the assistant turn with tool_calls (raw text)
             messages.append(AssistantMessage(content=assistant_text))
 
@@ -972,7 +987,7 @@ def make_mock_llm(responses: list[LLMResponse]) -> LLMCallable:
     queue = list(responses)
     idx = {"i": 0}
 
-    async def call(req: LLMRequest) -> LLMResponse:
+    async def call(req: LLMRequest, on_token=None) -> LLMResponse:
         if idx["i"] >= len(queue):
             raise RuntimeError(f"mock llm: no more canned responses (called {idx['i']+1})")
         r = queue[idx["i"]]

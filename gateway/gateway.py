@@ -478,7 +478,7 @@ async def ollama_llm(url: str) -> LLMCallable:
         "for those. Never pretend an action happened. Keep it to a couple of lines."
     )
 
-    async def call(req: LLMRequest) -> LLMResponse:
+    async def call(req: LLMRequest, on_token=None) -> LLMResponse:
         async def _post(model: str, messages: list) -> dict:
             payload = {
                 "model": model,
@@ -503,6 +503,91 @@ async def ollama_llm(url: str) -> LLMCallable:
                         raise aiohttp.ClientError(
                             "ollama error body: " + str(data["error"]))
                     return data
+
+        async def _post_stream(model: str, messages: list, cb) -> dict:
+            """Stream Ollama NDJSON (stream:True). Pushes each message.content
+            chunk via `await cb(c)`, accumulates, and captures tool_calls +
+            eval counts from the final `done` chunk. Returns a data-shaped
+            dict so the LLMResponse construction is shared with _post."""
+            payload = {
+                "model": model,
+                "messages": messages,
+                "stream": True,
+                "think": False,
+                "options": req.options,
+            }
+            acc: list[str] = []
+            tool_calls: list = []
+            final: dict = {}
+            async with aiohttp.ClientSession() as s:
+                async with s.post(chat_url, json=payload, timeout=300) as r:
+                    r.raise_for_status()
+                    buf = b""
+                    async for chunk in r.content.iter_any():
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                d = json.loads(line)
+                            except Exception:
+                                continue
+                            if isinstance(d, dict) and d.get("error"):
+                                raise aiohttp.ClientError(
+                                    "ollama error body: " + str(d["error"]))
+                            m = d.get("message") or {}
+                            c = m.get("content")
+                            if c:
+                                acc.append(c)
+                                if cb is not None:
+                                    await cb(c)
+                            if m.get("tool_calls"):
+                                tool_calls = m["tool_calls"]
+                            if d.get("done"):
+                                final = d
+                                break
+                        if final:
+                            break
+            return {
+                "message": {"content": "".join(acc), "tool_calls": tool_calls},
+                "prompt_eval_count": final.get("prompt_eval_count", 0),
+                "eval_count": final.get("eval_count", 0),
+                "total_duration": final.get("total_duration", 0),
+            }
+
+        if on_token is not None:
+            used = req.model
+            try:
+                data = await _post_stream(req.model, req.messages, on_token)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                if not fallback_model or fallback_model == req.model:
+                    raise
+                logger.warning(
+                    "ollama stream failed on %s (%s: %s) — degrading to local %s",
+                    req.model, type(e).__name__, e, fallback_model)
+                # Reset the writer so partial cloud text is cleared before
+                # the degraded reply streams.
+                try:
+                    await on_token(None)
+                except Exception:
+                    pass
+                _convo = [m for m in req.messages
+                          if isinstance(m, dict) and m.get("role") != "system"]
+                degraded = [{"role": "system", "content": _degraded_note},
+                            *_convo[-6:]]
+                data = await _post_stream(fallback_model, degraded, on_token)
+                used = fallback_model
+            msg = data.get("message", {})
+            return LLMResponse(
+                content=msg.get("content", ""),
+                tool_calls_raw=msg.get("tool_calls", []) or [],
+                model=used,
+                prompt_tokens=data.get("prompt_eval_count", 0),
+                completion_tokens=data.get("eval_count", 0),
+                duration_ms=data.get("total_duration", 0) // 1_000_000,
+            )
 
         used = req.model
         try:
@@ -3167,6 +3252,7 @@ class Gateway:
     async def handle_user_message(
         self, chat_id: int, text: str, *, status_q: Optional[asyncio.Queue] = None,
         message_id: Optional[int] = None, suppress_delegation: bool = False,
+        on_token=None,
     ) -> TurnResult:
         """Main entry: a user said something.  Return the agent's reply
         and metadata.
@@ -3285,7 +3371,7 @@ class Gateway:
             # Shadow mode deliberately runs both so their outputs can be
             # diffed. That double-executes tool side effects by design —
             # it is an experiment mode, not something to leave on.
-            legacy_result = await self.loop.run_turn(session, text, ctx=ctx)
+            legacy_result = await self.loop.run_turn(session, text, ctx=ctx, on_token=on_token)
             await _run_langgraph()
             if langgraph_result is not None:
                 self._log_langgraph_shadow_diff(chat_id, legacy_result, langgraph_result)
@@ -3303,10 +3389,10 @@ class Gateway:
                 logger.warning(
                     "langgraph produced no result for chat=%s — falling "
                     "back to the legacy loop", chat_id)
-                legacy_result = await self.loop.run_turn(session, text, ctx=ctx)
+                legacy_result = await self.loop.run_turn(session, text, ctx=ctx, on_token=on_token)
                 result = legacy_result
         else:
-            legacy_result = await self.loop.run_turn(session, text, ctx=ctx)
+            legacy_result = await self.loop.run_turn(session, text, ctx=ctx, on_token=on_token)
             result = legacy_result
 
         if result is None:

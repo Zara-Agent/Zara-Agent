@@ -1308,6 +1308,247 @@ async def run():
             event.chat_id, prompt, suppress_delegation=True)
         await event.respond(_strip_reply_prefix(result.assistant_text))
 
+    def _build_reply(result, event):
+        """Post-process a TurnResult into the final reply string, or
+        None to suppress (double-send duplicate / empty-with-action). Shared
+        by the _with_thinking path and _streamed_reply so the failure-ack,
+        PII, memory-retraction, double-send, empty-reply and truncation
+        rules cannot drift between the two send paths."""
+        reply = _strip_reply_prefix(result.assistant_text)
+        if result.errors:
+            reply = f"[v2 | errs={len(result.errors)} | rounds={result.rounds} tools={len(result.tool_calls)} dur={result.duration_ms}ms]\n\n{reply}"
+        # If the memory layer held back this turn for PII approval,
+        # surface the gate's message to the user (memory_layer
+        # write_gate put it in session.system_extras).
+        sess = gw.sessions.get(event.chat_id)
+        pending_msg = (sess.system_extras.get("memory_pending_pii")
+                       if sess is not None else None)
+        if pending_msg:
+            reply = f"{reply}\n\n{pending_msg}"
+        # ---- anti-hallucination safety net ----
+        # If any send_* tool failed in this turn but the LLM
+        # claimed success, the user needs to know — even if the
+        # model is confidently wrong.  We append a fenced, clearly
+        # bracketed correction that the LLM cannot have written.
+        # 2026-07-28: was `.startswith("send_")`, so a failed download,
+        # write_file or run_terminal_command was never contradicted and
+        # Zara's "done!" stood unchallenged. Now covers every failed tool.
+        failed_sends = [
+            tc for tc in result.tool_calls
+            if tc.get("status") == "error"
+        ]
+        # ...but ONLY when she hasn't already owned the failure herself.
+        # This net exists to catch a FALSE success claim. When the reply
+        # already says it didn't work — "a chat message" — appending "the model may have claimed
+        # success above" repeats the bad news in raw plumbing AND accuses
+        # her of lying when she was straight with him (seen 2026-08-05,
+        # manga_download). Same rule agent_loop._enforce_failure_honesty
+        # already uses, and the same regex, so the two cannot drift.
+        if failed_sends:
+            try:
+                from gateway.agent_loop import AgentLoop as _AL
+                if _AL._FAILURE_ACK.search(reply or ""):
+                    logger.info(
+                        "tool failure already acknowledged in the reply — "
+                        "skipping the correction block (%s)",
+                        ", ".join(tc["name"] for tc in failed_sends))
+                    failed_sends = []
+            except Exception as _e:
+                logger.debug("failure-ack check skipped: %s", _e)
+        if failed_sends:
+            names = ", ".join(tc["name"] for tc in failed_sends)
+            corrections = []
+            for tc in failed_sends:
+                err = tc.get("error", "(unknown error)")
+                if len(err) > 200:
+                    err = err[:200] + "..."
+                corrections.append(f"{tc['name']}: {err}")
+            correction_block = (
+                "\n\n---\n"
+                f"⚠️ **Heads up — {len(failed_sends)} tool(s) failed "
+                f"({names}).** That didn't happen. Why:\n"
+                + "\n".join(f"  • {c}" for c in corrections)
+            )
+            reply = reply + correction_block
+
+        # ---- memory retraction notice ----
+        # A fact was removed because Owner contradicted it. Say so out
+        # loud: a memory that silently rewrites itself is harder to trust
+        # than one that never forgets, and the whole failure this fixes
+        # was Zara *claiming* to have corrected herself while the fact sat
+        # untouched in her prompt (2026-08-07 a hobby).
+        _corr = getattr(gw, "_last_memory_correction", None)
+        if _corr:
+            _gone = _corr.get("retracted", "").lstrip("- ").rstrip(".")
+            reply = reply + (
+                f"\n\n---\n🧠 removed from my memory: _{_gone}_ — "
+                f"won't say that again.")
+            gw._last_memory_correction = None
+        # ---- double-send guard ----
+        # The model sometimes calls send_message("...") to answer the
+        # current chat AND returns the same text as its final reply —
+        # the user gets the message twice.  If a successful
+        # send_message this turn already delivered (roughly) this
+        # text, don't send it again.  Corrections/PII notices above
+        # still go out (reply != the bare duplicate by then).
+        def _norm_txt(s: str) -> str:
+            return " ".join((s or "").lower().split())
+        already_sent = {
+            _norm_txt(str((tc.get("args") or {}).get("text")
+                          or (tc.get("args") or {}).get("message") or ""))
+            for tc in result.tool_calls
+            if tc.get("name") == "send_message" and tc.get("status") == "ok"
+        }
+        already_sent.discard("")
+        nr = _norm_txt(reply)
+        _has_extras = bool(failed_sends) or bool(pending_msg)
+        if (not _has_extras) and nr and any(
+                nr == s or nr in s or s in nr for s in already_sent):
+            logger.info("v2: suppressed duplicate reply (already sent via send_message)")
+            return None
+        # ---- empty-reply guard ----
+        # When Zara REACTS (or sends a sticker/file) instead of texting,
+        # there's no reply text — sending "" raises ValueError. If the
+        # turn produced any visible action (a reaction, a send_*), just
+        # stay silent; only flag truly-empty turns with nothing at all.
+        if not reply.strip():
+            did_something = any(
+                tc.get("status") == "ok" and (
+                    tc.get("name", "").startswith("send_")
+                    or tc.get("name") == "react_to_message")
+                for tc in result.tool_calls
+            )
+            if did_something:
+                logger.info("v2: no text reply (reaction/send only) — staying silent")
+                return None
+            reply = "👍"  # genuinely nothing happened — minimal ack
+        # Truncate if very long
+        if len(reply) > 3500:
+            reply = reply[:3500] + f"\n\n[truncated, full length {len(result.assistant_text):,}]"
+        return reply
+
+    async def _streamed_reply(event, run_coro, mode, status_q=None):
+        """Edit-in-place streaming reply (roadmap §1.3).
+
+        `run_coro` is the coroutine FACTORY `_run` (called as
+        `run_coro(on_token=...)`). mode='full' streams round-1 tokens into
+        the sent message; mode='indicator' sends a static '…' and only
+        finalizes. The on_token(None) sentinel (fired by run_turn when
+        round 1 emits tool calls, or by the cloud->local fallback) switches
+        the message to a working indicator; status_q tool-progress strings
+        then own the message until the turn completes. Telegram edit limits
+        are handled by debouncing token edits >=250ms and swallowing edit
+        errors; >3900-char finals split via gateway._chunk_text."""
+        from gateway.gateway import _chunk_text
+        try:
+            await client.send_read_acknowledge(event.chat_id, event.message)
+        except Exception:
+            logger.debug("read ack failed (non-fatal)")
+        sent = await event.respond("…")
+        logger.info(f"v2: streaming reply (mode={mode}) for chat {event.chat_id}")
+        buf = {"s": ""}
+        phase = {"tools": False}
+        latest = [""]
+        last = {"t": 0.0, "text": "…"}
+        stop = asyncio.Event()
+
+        async def _edit(text):
+            try:
+                await sent.edit(text[:3900])
+                last["text"] = text
+            except Exception:
+                pass  # telethon throttle / missing msg — non-fatal
+
+        async def on_token(chunk):
+            if mode != "full":
+                return
+            if chunk is None:
+                phase["tools"] = True
+                await _edit("⚙ working…")
+                return
+            if phase["tools"]:
+                return  # later rounds buffer; no tokens expected
+            buf["s"] += chunk
+            now = asyncio.get_event_loop().time()
+            if now - last["t"] >= 0.25 and buf["s"] != last["text"]:
+                last["t"] = now
+                await _edit(buf["s"])
+
+        async def _drain():
+            while not stop.is_set():
+                if status_q is not None:
+                    try:
+                        while True:
+                            st = status_q.get_nowait()
+                            if st:
+                                latest[0] = st
+                    except asyncio.QueueEmpty:
+                        pass
+                    # Show tool progress when NOT actively streaming tokens
+                    # (reply-context phase + tools phase). During the
+                    # round-1 token stream on_token owns the message.
+                    if latest[0] and (not buf["s"] or phase["tools"]) \
+                            and latest[0] != last["text"]:
+                        await _edit(f"⚙ {latest[0]}")
+                try:
+                    await client.action(event.chat_id, "typing")
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+
+        drain_task = asyncio.create_task(_drain())
+        try:
+            result = await run_coro(on_token=on_token)
+            stop.set()
+            try:
+                await asyncio.wait_for(drain_task, timeout=1.0)
+            except asyncio.TimeoutError:
+                drain_task.cancel()
+        except Exception as e:
+            stop.set()
+            try:
+                await sent.edit(f"[error] {type(e).__name__}: {e}")
+            except Exception:
+                pass
+            raise
+
+        reply = _build_reply(result, event)
+        if reply is None:
+            try:
+                await sent.delete()
+            except Exception:
+                pass
+            logger.info(f"v2: streamed reply suppressed (mode={mode}) — double-send/empty")
+            return result
+        if len(reply) <= 3900:
+            try:
+                await sent.edit(reply)
+            except Exception:
+                try:
+                    await sent.delete()
+                except Exception:
+                    pass
+                await event.respond(reply)
+        else:
+            try:
+                await sent.delete()
+            except Exception:
+                pass
+            for _ch in _chunk_text(reply, 3900):
+                await event.respond(_ch)
+        logger.info(f"v2: streamed reply (mode={mode}, text len={len(reply)})")
+        # Voice mode (best-effort), same as the old send path.
+        try:
+            if gw.session_for(event.chat_id).voice_mode:
+                from utils.voice_handler import send_voice_reply
+                await send_voice_reply(event, reply)
+        except Exception as e:
+            logger.debug("voice reply skipped: %s", e)
+        return result
+
     @client.on(events.NewMessage(func=_should_handle))
     async def gateway_side_path(event):
         """Side-by-side: run the gateway on this text and send its reply
@@ -1367,7 +1608,7 @@ async def run():
             # "sending photo..." etc.  Each turn gets a fresh queue.
             status_q: asyncio.Queue = asyncio.Queue()
 
-            async def _run():
+            async def _run(on_token=None):
                 # Resolve reply context INSIDE the spinner — vision on a
                 # replied-to photo/video takes seconds, and the user should
                 # see the read receipt + "thinking…" during it, not silence.
@@ -1384,124 +1625,25 @@ async def run():
                 return await gw.handle_user_message(
                     event.chat_id, text, status_q=status_q,
                     message_id=event.id, suppress_delegation=_media_reply,
+                    on_token=on_token,
                 )
 
-            result = await _with_thinking(event, _run(), status_q=status_q)
-            # Strip the [Replying to: '...'] prefix that we injected
-            # into the LLM input — the model sometimes echoes it
-            # back.  It's noise in the final reply.
-            reply = _strip_reply_prefix(result.assistant_text)
-            if result.errors:
-                reply = f"[v2 | errs={len(result.errors)} | rounds={result.rounds} tools={len(result.tool_calls)} dur={result.duration_ms}ms]\n\n{reply}"
-            # If the memory layer held back this turn for PII approval,
-            # surface the gate's message to the user (memory_layer
-            # write_gate put it in session.system_extras).
-            sess = gw.sessions.get(event.chat_id)
-            pending_msg = (sess.system_extras.get("memory_pending_pii")
-                           if sess is not None else None)
-            if pending_msg:
-                reply = f"{reply}\n\n{pending_msg}"
-            # ---- anti-hallucination safety net ----
-            # If any send_* tool failed in this turn but the LLM
-            # claimed success, the user needs to know — even if the
-            # model is confidently wrong.  We append a fenced, clearly
-            # bracketed correction that the LLM cannot have written.
-            # 2026-07-28: was `.startswith("send_")`, so a failed download,
-            # write_file or run_terminal_command was never contradicted and
-            # Zara's "done!" stood unchallenged. Now covers every failed tool.
-            failed_sends = [
-                tc for tc in result.tool_calls
-                if tc.get("status") == "error"
-            ]
-            # ...but ONLY when she hasn't already owned the failure herself.
-            # This net exists to catch a FALSE success claim. When the reply
-            # already says it didn't work — "a chat message" — appending "the model may have claimed
-            # success above" repeats the bad news in raw plumbing AND accuses
-            # her of lying when she was straight with him (seen 2026-08-05,
-            # manga_download). Same rule agent_loop._enforce_failure_honesty
-            # already uses, and the same regex, so the two cannot drift.
-            if failed_sends:
-                try:
-                    from gateway.agent_loop import AgentLoop as _AL
-                    if _AL._FAILURE_ACK.search(reply or ""):
-                        logger.info(
-                            "tool failure already acknowledged in the reply — "
-                            "skipping the correction block (%s)",
-                            ", ".join(tc["name"] for tc in failed_sends))
-                        failed_sends = []
-                except Exception as _e:
-                    logger.debug("failure-ack check skipped: %s", _e)
-            if failed_sends:
-                names = ", ".join(tc["name"] for tc in failed_sends)
-                corrections = []
-                for tc in failed_sends:
-                    err = tc.get("error", "(unknown error)")
-                    if len(err) > 200:
-                        err = err[:200] + "..."
-                    corrections.append(f"{tc['name']}: {err}")
-                correction_block = (
-                    "\n\n---\n"
-                    f"⚠️ **Heads up — {len(failed_sends)} tool(s) failed "
-                    f"({names}).** That didn't happen. Why:\n"
-                    + "\n".join(f"  • {c}" for c in corrections)
-                )
-                reply = reply + correction_block
-
-            # ---- memory retraction notice ----
-            # A fact was removed because Owner contradicted it. Say so out
-            # loud: a memory that silently rewrites itself is harder to trust
-            # than one that never forgets, and the whole failure this fixes
-            # was Zara *claiming* to have corrected herself while the fact sat
-            # untouched in her prompt (2026-08-07 a hobby).
-            _corr = getattr(gw, "_last_memory_correction", None)
-            if _corr:
-                _gone = _corr.get("retracted", "").lstrip("- ").rstrip(".")
-                reply = reply + (
-                    f"\n\n---\n🧠 removed from my memory: _{_gone}_ — "
-                    f"won't say that again.")
-                gw._last_memory_correction = None
-            # ---- double-send guard ----
-            # The model sometimes calls send_message("...") to answer the
-            # current chat AND returns the same text as its final reply —
-            # the user gets the message twice.  If a successful
-            # send_message this turn already delivered (roughly) this
-            # text, don't send it again.  Corrections/PII notices above
-            # still go out (reply != the bare duplicate by then).
-            def _norm_txt(s: str) -> str:
-                return " ".join((s or "").lower().split())
-            already_sent = {
-                _norm_txt(str((tc.get("args") or {}).get("text")
-                              or (tc.get("args") or {}).get("message") or ""))
-                for tc in result.tool_calls
-                if tc.get("name") == "send_message" and tc.get("status") == "ok"
-            }
-            already_sent.discard("")
-            nr = _norm_txt(reply)
-            _has_extras = bool(failed_sends) or bool(pending_msg)
-            if (not _has_extras) and nr and any(
-                    nr == s or nr in s or s in nr for s in already_sent):
-                logger.info("v2: suppressed duplicate reply (already sent via send_message)")
-                return
-            # ---- empty-reply guard ----
-            # When Zara REACTS (or sends a sticker/file) instead of texting,
-            # there's no reply text — sending "" raises ValueError. If the
-            # turn produced any visible action (a reaction, a send_*), just
-            # stay silent; only flag truly-empty turns with nothing at all.
-            if not reply.strip():
-                did_something = any(
-                    tc.get("status") == "ok" and (
-                        tc.get("name", "").startswith("send_")
-                        or tc.get("name") == "react_to_message")
-                    for tc in result.tool_calls
-                )
-                if did_something:
-                    logger.info("v2: no text reply (reaction/send only) — staying silent")
+            _stream_flag = int(_os.environ.get("ZARA_STREAMING_REPLIES", "0") or "0")
+            if _stream_flag == 0:
+                result = await _with_thinking(event, _run(), status_q=status_q)
+                reply = _build_reply(result, event)
+                if reply is None:
                     return
-                reply = "👍"  # genuinely nothing happened — minimal ack
-            # Truncate if very long
-            if len(reply) > 3500:
-                reply = reply[:3500] + f"\n\n[truncated, full length {len(result.assistant_text):,}]"
-            await event.respond(reply)
+                await event.respond(reply)
+            else:
+                # _streamed_reply owns the full send (edit-in-place finalize
+                # + voice mode). Falling through to _build_reply + respond
+                # would double-send, so return here for flag=1/2.
+                await _streamed_reply(
+                    event, _run,
+                    "indicator" if _stream_flag == 2 else "full",
+                    status_q=status_q)
+                return
             # Voice mode: when toggled on for this chat (set_voice_mode skill),
             # also speak the reply. Incoming voice notes already get voice
             # replies; this extends that to text turns. Best-effort.
