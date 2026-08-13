@@ -111,8 +111,13 @@ class MLInternAgent(BaseSubAgent):
     system_prompt = _ML_SYSTEM_PROMPT
 
     def __init__(self):
+        import os
         from core.config import CODING_MODEL
-        self.model = CODING_MODEL
+        # Per-agent override: ml_intern was on CODING_MODEL (kimi), which
+        # hangs when its cloud endpoint degrades (2026-08-11..13 silent
+        # briefing loss). ML_INTERN_MODEL points it at a healthy cloud
+        # model without touching the coder. Defaults to CODING_MODEL.
+        self.model = os.environ.get("ML_INTERN_MODEL") or CODING_MODEL
 
     async def run_task(
         self, task: str, context: Optional[Dict] = None, chat_id: Optional[int] = None

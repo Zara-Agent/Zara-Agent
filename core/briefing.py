@@ -442,42 +442,88 @@ async def _noop_str() -> str:
 #: briefing vanished with zero error log (2026-08-13). Override with
 #: ZARA_BRIEFING_NEWS_TIMEOUT_S.
 try:
-    _NEWS_TIMEOUT_S = max(5, int(os.environ.get("ZARA_BRIEFING_NEWS_TIMEOUT_S", "60")))
+    _NEWS_TIMEOUT_S = max(5, int(os.environ.get("ZARA_BRIEFING_NEWS_TIMEOUT_S", "240")))
 except (TypeError, ValueError):
     _NEWS_TIMEOUT_S = 60
 
 
 async def _ai_news_bullets(gateway=None) -> str:
-    """3 short AI/ML news bullets with source links via the ml_intern agent."""
-    try:
-        import agents.subagent_base as sab
-        try:
-            import agents.ml_intern_agent  # noqa: F401  (ensure it self-registers)
-        except Exception:
-            pass
-        ctx = {"gateway": gateway} if gateway is not None else {}
-        try:
-            res = await asyncio.wait_for(
-                sab.SubAgentRunner.run(
-                    "ml_intern", "Give 3 short bullets of the most important AI/ML news "
-                    "from the last day, each with a source link.", ctx, None),
-                timeout=_NEWS_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            logger.warning("briefing: news section omitted, ml_intern timed out "
-                           "after %ds", _NEWS_TIMEOUT_S)
-            return ""
-        out = (getattr(res, "output", "") or "").strip()
-        if getattr(res, "status", "") == "error" or out[:6].lower() in ("error:", "[error"):
-            # Omitting the section is deliberate — a briefing should never dump a
-            # stack trace at him. But omitting it *silently* is how this went
-            # unnoticed for weeks, so say why in the log.
-            logger.warning("briefing: news section omitted, ml_intern failed: %s",
-                           out[:200] or "empty result")
-            return ""
-        return out
-    except Exception as e:  # noqa: BLE001
-        logger.warning("briefing: news failed: %s", e)
+    """3 short AI/ML news bullets with REAL source links.
+
+    Calls deep_research directly — it ALWAYS runs web_search, so the news is
+    real and cited. ml_intern's agent loop skipped tools on short news tasks
+    (tools=0) and hallucinated URLs from training data (2026-08-10..13), even
+    after the qwen3.5 model switch; a procedural research call fixes that. The
+    full report is trimmed to 3 concise bullets by a second short LLM call. Both
+    calls run on ML_INTERN_MODEL (qwen3.5:cloud), capped by _NEWS_TIMEOUT_S so a
+    hang omits news instead of losing the whole briefing.
+    """
+    import os as _os
+    import requests
+    from core.config import OLLAMA_URL, CODING_MODEL
+    _model = _os.environ.get("ML_INTERN_MODEL") or CODING_MODEL
+
+    async def _llm(messages, temperature=0.5, ctx=16384):
+        payload = {"model": _model, "messages": messages, "think": False,
+                   "stream": False, "temperature": temperature,
+                   "options": {"num_ctx": ctx}}
+        loop = asyncio.get_event_loop()
+        r = await loop.run_in_executor(
+            None, lambda: requests.post(OLLAMA_URL, json=payload, timeout=90))
+        if r.status_code == 200:
+            data = r.json()
+            if "message" in data:
+                return data["message"]["content"]
+            if "choices" in data:
+                return data["choices"][0]["message"]["content"]
         return ""
+
+    try:
+        from agents.deep_research import deep_research
+    except Exception as e:  # noqa: BLE001
+        logger.warning("briefing: news omitted, deep_research unavailable: %s", e)
+        return ""
+
+    topic = "the most important AI / ML / LLM news from the last 24 hours"
+    try:
+        report, _sources = await asyncio.wait_for(
+            deep_research(topic, _llm, rounds=1, queries_per_round=3,
+                          max_fetch=8, ctx=16384),
+            timeout=_NEWS_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        logger.warning("briefing: news section omitted, deep_research timed out "
+                       "after %ds", _NEWS_TIMEOUT_S)
+        return ""
+    except Exception as e:  # noqa: BLE001
+        logger.warning("briefing: news section omitted, deep_research failed: %s", e)
+        return ""
+
+    report = (report or "").strip()
+    if not report or report[:6].lower() in ("error:", "[error"):
+        logger.warning("briefing: news section omitted, deep_research returned: %s",
+                       report[:200] or "empty")
+        return ""
+
+    # Trim the full cited report to 3 terse bullets (each with its source link).
+    trim_prompt = (
+        "Below is a cited research report on recent AI/ML news. Extract the "
+        "3 MOST important items as short bullets. Each bullet: one line, "
+        "ending with the source link in parentheses. Output ONLY the 3 bullets, "
+        "no preamble, no headers.\n\nREPORT:\n" + report[:12000])
+    try:
+        bullets = await asyncio.wait_for(
+            _llm([{"role": "system", "content": "You distil news to 3 terse bullets."},
+                  {"role": "user", "content": trim_prompt}],
+                 temperature=0.3, ctx=4096),
+            timeout=30)
+    except asyncio.TimeoutError:
+        logger.warning("briefing: news trim timed out; using report excerpt")
+        return report[:600]
+    bullets = (bullets or "").strip()
+    if not bullets or bullets[:6].lower() in ("error:", "[error"):
+        logger.warning("briefing: news trim empty; using report excerpt")
+        return report[:600]
+    return bullets
 
 
 async def compose_briefing(*, gateway=None, reflection: str = "",
