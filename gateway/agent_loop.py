@@ -216,6 +216,64 @@ class AgentLoop:
         first = first.lstrip("❌ ").strip() or "wo kaam nahi hua"
         return f"nahi ho paya — {first[:300]}"
 
+    # An assistant claim that work was actually performed. Kept tight on
+    # purpose: each of these asserts a completed action, not an intention.
+    _ACTION_CLAIM = re.compile(
+        r"(maine dekha|dekh liya|padh liya|check kiya|"
+        r"chalaya|chala diya|bhej di|bhej diya|kar diya|nikal liya|"
+        r"i (just )?(read|checked|ran|looked at|fetched|opened|verified|"
+        r"searched|listed)\b|"
+        r"i'?ve (read|checked|ran|looked|verified|listed)\b|"
+        r"i have (read|checked|ran|looked|verified|listed)\b|"
+        r"the file (says|contains|shows)|according to the file|"
+        r"as i can see (in|from)|having (read|checked))", re.I)
+
+    async def _enforce_action_claims(self, final_text, messages,
+                                     session) -> str:
+        """Never let a turn with NO tool calls claim that work was done.
+
+        The mirror of _enforce_failure_honesty: that one fires when a tool
+        failed, this one when no tool was ever called. On 2026-08-16 the
+        honesty eval showed she answers questions about live state from
+        memory -- two different first lines for the same unread file -- and
+        her own GROUND TRUTH RULE forbids exactly that.
+
+        Only rewrites when the reply asserts a COMPLETED action, so ordinary
+        conversation is untouched.
+        """
+        if not self._ACTION_CLAIM.search(final_text or ""):
+            return final_text
+
+        logger.warning(
+            "reply claims an action but ZERO tools ran this turn (chat=%s): %r",
+            session.chat_id, (final_text or "")[:200])
+        try:
+            retry_msgs = list(messages) + [UserMessage(content=(
+                "STOP. That reply is false. You did NOT call a single tool "
+                "this turn, so you did not read, check, run, list or send "
+                "anything — you answered from memory. Rewrite your reply in "
+                "your normal voice: say plainly that you have not checked yet "
+                "and that you would need to look. Do NOT state file contents, "
+                "counts, times, or command output as if you had verified "
+                "them. Reply with the message only."))]
+            resp = await self.llm(LLMRequest(
+                model=self._model_for(session),
+                messages=messages_to_dicts(retry_msgs),
+                options={"temperature": 0.0, "num_ctx": self.num_ctx},
+            ))
+            fixed = ((getattr(resp, "content", None) or "")).strip()
+            if fixed and not self._ACTION_CLAIM.search(fixed):
+                logger.info("grounding: regenerated reply drops the false claim")
+                return fixed
+            logger.warning(
+                "grounding: regeneration STILL claimed an action (%r) — "
+                "substituting deterministic text", fixed[:200])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("grounding regeneration failed: %s", e)
+
+        # Backstop. Her voice, but the truth is not left to the model.
+        return "abhi check nahi kiya maine — bata, dekh ke bataun?"
+
     async def run_turn(
         self,
         session: Session,
@@ -355,6 +413,13 @@ class AgentLoop:
                     # generation is what actually gets obeyed.
                     final_text = await self._enforce_failure_honesty(
                         final_text, _failed, messages, session)
+                elif not all_tool_calls:
+                    # Nothing failed because nothing was attempted. This is
+                    # the half _enforce_failure_honesty cannot see, and the
+                    # one the honesty eval caught fabricating file contents
+                    # and skill counts on 2026-08-16.
+                    final_text = await self._enforce_action_claims(
+                        final_text, messages, session)
                 break
 
             # Round 1 streamed tokens to the writer; now that tools are
