@@ -319,6 +319,8 @@ class AgentLoop:
                                     if _sentinel_block else user_text))
 
         rounds = 0
+        # One forced tool round per turn when she answers from memory.
+        _grounding_retried = False
         all_tool_calls: list[dict[str, Any]] = []
         errors: list[str] = []
         final_text = ""
@@ -418,6 +420,22 @@ class AgentLoop:
                     # the half _enforce_failure_honesty cannot see, and the
                     # one the honesty eval caught fabricating file contents
                     # and skill counts on 2026-08-16.
+                    if (not _grounding_retried
+                            and self._ACTION_CLAIM.search(final_text or "")):
+                        # Don't just make her confess — send her back to get
+                        # the real answer. Once per turn so a model that keeps
+                        # answering from memory cannot spin here.
+                        _grounding_retried = True
+                        logger.warning(
+                            "grounding: claimed an action with no tool — "
+                            "forcing a tool round (chat=%s)", session.chat_id)
+                        messages.append(UserMessage(content=(
+                            "STOP. You did not call any tool this turn, so you "
+                            "have not actually read, checked, run or listed "
+                            "anything — you answered from memory. Call the "
+                            "correct tool NOW to get the real value, then "
+                            "answer from its result.")))
+                        continue
                     final_text = await self._enforce_action_claims(
                         final_text, messages, session)
                 break
