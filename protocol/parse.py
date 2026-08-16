@@ -415,6 +415,62 @@ def _try_parse_function_xml(text: str, calls: list[ToolCall]) -> str:
 # Public entry point
 # ---------------------------------------------------------------------------
 
+# --- flat "name {json}" shape ---------------------------------------------
+# Some models drop the wrapper entirely and emit the tool name followed by
+# its arguments. Seen from nemotron-3-super on 2026-08-16, where it reached
+# the user as the literal reply text because nothing parsed it.
+_FLAT_CALL_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(\{.*)$", re.S)
+
+# An argument-less call: the whole reply is one snake_case identifier. The
+# underscore is load-bearing — it keeps "ok" / "haan" / "yes" from being
+# read as calls.
+_FLAT_BARE_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]*)\s*$")
+
+
+def _try_parse_flat_call(text: str, calls: list[ToolCall]) -> str:
+    """Last-resort: `name{...}`, `name\n{...}`, or a lone `snake_case` name."""
+    m = _FLAT_BARE_RE.match(text or "")
+    if m:
+        calls.append(ToolCall(name=m.group(1), arguments={}, raw=text))
+        return ""
+
+    m = _FLAT_CALL_RE.match(text or "")
+    if not m:
+        return text
+    name, body = m.group(1), m.group(2)
+    call = _try_parse_call_body(body)
+    if call is not None and call.ok:
+        # _try_parse_call_body found a {"name":...} envelope; trust that.
+        calls.append(call)
+        return ""
+    args, err = None, None
+    try:
+        args = json.loads(body)
+    except Exception:
+        # tolerate trailing prose after the object
+        depth, end = 0, None
+        for i, ch in enumerate(body):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end:
+            try:
+                args = json.loads(body[:end])
+            except Exception:
+                args = None
+    if not isinstance(args, dict):
+        return text
+    coerced, err = _coerce_args(args)
+    calls.append(ToolCall(name=name, arguments=coerced, raw=text,
+                          ok=err is None, error=err))
+    return ""
+
+
 def parse(raw: str) -> ParseResult:
     """Extract tool calls from raw model output.
 
@@ -442,6 +498,9 @@ def parse(raw: str) -> ParseResult:
         _try_parse_function_xml,
         _try_parse_portable_body,
         _try_parse_bare_json,
+        # last: never shadows a real format, only rescues output that would
+        # otherwise be handed to the user as raw text
+        _try_parse_flat_call,
     ):
         leftover = extractor(leftover, calls)
         if calls:
