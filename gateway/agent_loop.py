@@ -242,9 +242,11 @@ class AgentLoop:
         # Prior turns (user + assistant) as chat history
         for prev in session.recent_turns()[:-1]:  # exclude the one we just started
             if prev.user_text:
-                messages.append(UserMessage(content=prev.user_text))
+                messages.append(UserMessage(
+                    content=_with_age(prev.user_text, prev.user_ts)))
             if prev.assistant_text:
-                messages.append(AssistantMessage(content=prev.assistant_text))
+                messages.append(AssistantMessage(
+                    content=_with_age(prev.assistant_text, prev.assistant_ts)))
         # zara-sentinel: prepend "this happened" block from the change
         # ledger. Returns "" on quiet turns / when ZARA_SENTINEL=0 —
         # zero cost otherwise. The session's stored user_text (from
@@ -994,3 +996,41 @@ def make_mock_llm(responses: list[LLMResponse]) -> LLMCallable:
         idx["i"] += 1
         return r
     return call
+
+
+def _humanise_age(seconds: float) -> str:
+    """Compact age label: '4h ago', '3 days ago'."""
+    if seconds < 5400:
+        return f"{max(1, int(seconds // 60))} min ago"
+    if seconds < 172800:
+        return f"{int(seconds // 3600)}h ago"
+    return f"{int(seconds // 86400)} days ago"
+
+
+def _with_age(text: str, ts: float) -> str:
+    """Prefix a past turn with when it was said.
+
+    Rehydrated history used to arrive with no timestamp at all, so the model
+    treated a three-day-old turn as current — it answered "a chat message" by
+    copying a stale "a chat message" instead of reading the correct
+    "a chat message" line in its own system prompt, and parroted that turn's
+    wording back verbatim.
+
+    Only genuinely stale turns are marked, so ordinary live conversation is
+    rendered exactly as before. ts == 0 means the age is unknown (an older
+    store, or a note turn) and is left alone rather than guessed at.
+    """
+    import os
+    if os.environ.get("ZARA_TURN_TIMESTAMPS", "1") != "1":
+        return text
+    if not ts:
+        return text
+    try:
+        stale_after = int(os.environ.get("ZARA_TURN_STALE_SECS", "1800"))
+    except ValueError:
+        stale_after = 1800
+    age = time.time() - ts
+    if age < stale_after:
+        return text
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+    return f"[{stamp} \u2014 {_humanise_age(age)}] {text}"

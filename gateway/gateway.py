@@ -3153,7 +3153,12 @@ class Gateway:
             # the recent conversation flow, not just the last couple days.
             # The buffer's deque caps at Session.max_turns (20), so this
             # fills it; deeper/older history still comes via recall.
-            pairs = store.recent_turn_pairs(max_days=10, limit=limit, max_chars=400)  # 2026-07-28: widened so the window reaches past the qwen3-4b day
+            # Prefer the timestamped form so agent_loop can mark stale turns;
+            # fall back to pairs for stores that predate it.
+            if hasattr(store, "recent_turn_triples"):
+                pairs = store.recent_turn_triples(max_days=10, limit=limit, max_chars=400)
+            else:
+                pairs = store.recent_turn_pairs(max_days=10, limit=limit, max_chars=400)  # 2026-07-28: widened so the window reaches past the qwen3-4b day
             if pairs:
                 n = session.rehydrate(pairs)
                 logger.info(

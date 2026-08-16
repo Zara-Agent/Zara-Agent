@@ -282,9 +282,10 @@ class Store:
                 (day, ts_iso, role)).fetchone()
         return row[0] if row else ""
 
-    def recent_turn_pairs(self, *, max_days: int = 2, limit: int = 12,
-                          max_chars: int = 200) -> list[tuple[str, str]]:
-        """Recent turns as structured ``(role, content)`` pairs, newest
+    def _recent_turn_rows(self, *, max_days: int = 2, limit: int = 12,
+                          max_chars: int = 200) -> list[tuple[str, str, str]]:
+        """Shared gather+filter behind ``recent_turn_pairs`` and
+        ``recent_turn_triples``. Returns ``(role, content, ts_iso)``, newest
         last.
 
         Same gather + filter as ``recent_context`` (last ``max_days``
@@ -309,7 +310,7 @@ class Store:
                 break  # descending order → everything older is past the window
             entries.extend(self.iter_entries(day))
         entries.sort(key=lambda e: (e.day, e.ts_iso))
-        pairs: list[tuple[str, str]] = []
+        rows: list[tuple[str, str, str]] = []
         for e in entries:
             content = self.get_content(e.day, e.ts_iso, e.role) or e.preview
             content = " ".join(content.split())  # collapse whitespace/newlines
@@ -321,8 +322,42 @@ class Store:
             if ("<tool_response>" in low or "<tool_call>" in low
                     or low.startswith('{"ok"')):
                 continue
-            pairs.append((e.role, content[:max_chars]))
-        return pairs[-limit:]
+            rows.append((e.role, content[:max_chars], e.ts_iso))
+        return rows[-limit:]
+
+    def recent_turn_pairs(self, *, max_days: int = 2, limit: int = 12,
+                          max_chars: int = 200) -> list[tuple[str, str]]:
+        """Recent turns as ``(role, content)``, newest last. Unchanged for
+        existing callers; see ``recent_turn_triples`` when age matters."""
+        return [(r, c) for r, c, _ in self._recent_turn_rows(
+            max_days=max_days, limit=limit, max_chars=max_chars)]
+
+    def recent_turn_triples(self, *, max_days: int = 2, limit: int = 12,
+                            max_chars: int = 200) -> list[tuple[str, str, float]]:
+        """``recent_turn_pairs`` plus a unix timestamp per turn.
+
+        Rehydration used the pairs form and therefore had no idea how old
+        any turn was, so a three-day-old message was replayed to the model
+        as if it had just been said. Callers that need to convey age should
+        use this; ``recent_turn_pairs`` is kept unchanged for callers that
+        do not.
+
+        ``ts`` is 0.0 when the stored ts_iso cannot be parsed, which callers
+        must treat as "age unknown" rather than "just now".
+        """
+        from datetime import datetime as _dt
+        out: list[tuple[str, str, float]] = []
+        for role, content, ts_iso in self._recent_turn_rows(
+                max_days=max_days, limit=limit, max_chars=max_chars):
+            ts = 0.0
+            for cand in (ts_iso, ts_iso.replace(" ", "T")):
+                try:
+                    ts = _dt.fromisoformat(cand).timestamp()
+                    break
+                except (ValueError, TypeError):
+                    continue
+            out.append((role, content, ts))
+        return out
 
     def recent_context(self, *, max_days: int = 2, limit: int = 12,
                        max_chars: int = 200) -> str:

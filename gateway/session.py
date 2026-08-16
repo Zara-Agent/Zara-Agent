@@ -126,20 +126,27 @@ class Session:
         """
         cur: Optional[BufferedTurn] = None
         added = 0
-        for role, content in pairs:
+        for item in pairs:
+            # Accepts (role, content) for back-compat and (role, content, ts).
+            # Without a real ts every rehydrated turn looked like it had just
+            # been said, so the model replayed days-old context as current.
+            if len(item) >= 3:
+                role, content, ts = item[0], item[1], float(item[2] or 0.0)
+            else:
+                role, content, ts = item[0], item[1], 0.0
             if not content:
                 continue
             if role == "user":
-                cur = BufferedTurn(user_text=content, user_ts=0.0)
+                cur = BufferedTurn(user_text=content, user_ts=ts)
                 self._turns.append(cur)
                 added += 1
             else:  # assistant (or anything non-user)
                 if cur is None or cur.assistant_text:
-                    cur = BufferedTurn(user_text="", user_ts=0.0)
+                    cur = BufferedTurn(user_text="", user_ts=ts)
                     self._turns.append(cur)
                     added += 1
                 cur.assistant_text = content
-                cur.assistant_ts = 0.0
+                cur.assistant_ts = ts
         return added
 
     def note_assistant(self, text: str) -> None:
