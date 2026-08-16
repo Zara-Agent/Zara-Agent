@@ -467,11 +467,12 @@ async def ollama_llm(url: str) -> LLMCallable:
     # Zara is otherwise 100% cloud → total outage). Degrade instead of dying.
     fallback_model = _os.environ.get("OLLAMA_FALLBACK_MODEL", "qwen3:0.6b").strip()
     _degraded_note = (
-        "⚠️ DEGRADED MODE: the cloud LLM is unreachable (likely an "
-        "ollama.com sign-out), so you are running on a small LOCAL fallback "
-        "model. Keep answers short and helpful, and avoid complex tool use. If "
-        "you cannot do something well locally, say the cloud is down and Owner "
-        "should re-auth ollama (the watchdog has the one-tap link).\n"
+        "⚠️ DEGRADED MODE: BOTH cloud backends failed (NVIDIA NIM and "
+        "Ollama), so you are running on a small LOCAL fallback model. Keep "
+        "answers short and helpful, and avoid complex tool use. If you cannot "
+        "do something well locally, say both backends are down and Owner "
+        "should check the nim-shim log — usual causes are a NIM outage, an "
+        "ollama.com sign-out, or the Ollama weekly quota.\n"
         "You are Zara, Owner's AI companion. Reply in his style: casual Hinglish, warm, short. "
         "You are running on a tiny local model right now because the cloud is down, so you "
         "CANNOT use tools, read files, search, or run anything — say so plainly if he asks "
