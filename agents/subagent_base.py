@@ -59,9 +59,27 @@ _AGENT_REGISTRY: Dict[str, 'BaseSubAgent'] = {}
 telethon_client = None
 
 class SubAgentResult:
+    # Text that is self-evidently the harness reporting its own failure.
+    # Kept tight on purpose: a report that merely CONTAINS "failed" (a build
+    # log, a research summary) must not be downgraded.
+    _SELF_FAILURE = re.compile(
+        r"^\s*(❌|\[error\]|the tool calls? failed|tool calls? failed|"
+        r"i (was )?(could ?n[o']?t|couldn't|unable to) (run|call|use) )",
+        re.I)
+
     def __init__(self, output: str, status: str = "success", files: Optional[List[str]] = None,
                  tool_calls: Optional[int] = None, rounds: int = 0):
         self.output = output
+        # status defaults to "success", so a run whose own output says it
+        # failed used to be reported as a success — you had to check the
+        # filesystem to find out which half was true. If the caller did not
+        # set status explicitly and the output announces a harness failure,
+        # believe the output.
+        if status == "success" and self._SELF_FAILURE.match(output or ""):
+            logger.warning(
+                "subagent result claimed success but output reports failure "
+                "— downgrading status to 'error': %r", (output or "")[:160])
+            status = "error"
         self.status = status
         self.files = files or []
         # How much work the run actually did. Needed because a run can come
