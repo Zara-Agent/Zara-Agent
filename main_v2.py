@@ -1524,14 +1524,27 @@ async def run():
             logger.info(f"v2: streamed reply suppressed (mode={mode}) — double-send/empty")
             return result
         if len(reply) <= 3900:
-            try:
-                await sent.edit(reply)
-            except Exception:
+            if reply == last["text"]:
+                # Streaming already put exactly this text on screen. Editing
+                # a message to identical content raises MessageNotModified,
+                # which used to fall through to delete+resend and made the
+                # reply visibly blink out and come back.
+                logger.debug("v2: final text already on screen — no edit needed")
+            else:
                 try:
-                    await sent.delete()
-                except Exception:
-                    pass
-                await event.respond(reply)
+                    await sent.edit(reply)
+                except Exception as _e:
+                    if "not modified" in str(_e).lower():
+                        pass  # already correct on screen; nothing to do
+                    else:
+                        logger.warning(
+                            "v2: final edit failed (%s: %s) — falling back to "
+                            "delete+resend", type(_e).__name__, _e)
+                        try:
+                            await sent.delete()
+                        except Exception:
+                            pass
+                        await event.respond(reply)
         else:
             try:
                 await sent.delete()
