@@ -267,6 +267,28 @@ class CodingAgent(BaseSubAgent):
     async def run_task(
         self, task: str, context: Optional[Dict] = None, chat_id: Optional[int] = None
     ) -> SubAgentResult:
+        # Claude Code backend (ZARA_CODER_BACKEND=claude_code). It runs in its
+        # own git worktree on its own branch as a separate process, so it is
+        # isolated from the live tree and from the gateway. Any failure falls
+        # through to the in-house AgentLoop below, so this can only add a
+        # capability, never remove one.
+        import os as _os
+        if _os.environ.get("ZARA_CODER_BACKEND") == "claude_code":
+            try:
+                from agents import claude_code_backend as _cc
+                _r = await _cc.run_task(task)
+                _out = _r.get("output") or ""
+                if _r.get("files"):
+                    _out += ("\n\nchanged: " + ", ".join(_r["files"][:20])
+                             + f"\nbranch: {_r.get('branch')}")
+                return SubAgentResult(output=_out,
+                                      status=_r.get("status", "success"),
+                                      files=[])
+            except Exception as _e:  # noqa: BLE001
+                logger.warning(
+                    "claude_code backend failed (%s: %s) — falling back to "
+                    "the in-house coder loop", type(_e).__name__, _e)
+
         context = context or {}
         gateway = context.get("gateway")
         if gateway is None:
