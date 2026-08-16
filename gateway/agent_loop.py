@@ -303,8 +303,12 @@ class AgentLoop:
                 messages.append(UserMessage(
                     content=_with_age(prev.user_text, prev.user_ts)))
             if prev.assistant_text:
-                messages.append(AssistantMessage(
-                    content=_with_age(prev.assistant_text, prev.assistant_ts)))
+                # NOT _with_age: she copies whatever shape her own past
+                # replies have, and prefixed assistant turns produced
+                # "a chat message" in Telegram.
+                # The user-side marker already conveys the age of the
+                # exchange.
+                messages.append(AssistantMessage(content=prev.assistant_text))
         # zara-sentinel: prepend "this happened" block from the change
         # ledger. Returns "" on quiet turns / when ZARA_SENTINEL=0 —
         # zero cost otherwise. The session's stored user_text (from
@@ -384,6 +388,7 @@ class AgentLoop:
                 assistant_text = _render_tool_calls_as_text(resp.tool_calls_raw)
             elif resp.tool_calls_raw and assistant_text:
                 assistant_text = assistant_text + "\n" + _render_tool_calls_as_text(resp.tool_calls_raw)
+            assistant_text = strip_age_prefix(assistant_text)
             turn.assistant_text = assistant_text
             turn.assistant_ts = time.time()
 
@@ -1088,6 +1093,20 @@ def _humanise_age(seconds: float) -> str:
     if seconds < 172800:
         return f"{int(seconds // 3600)}h ago"
     return f"{int(seconds // 86400)} days ago"
+
+
+_AGE_PREFIX_RE = re.compile(
+    r"^\s*\[\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\s*[\u2014\-][^\]]*\]\s*")
+
+
+def strip_age_prefix(text: str) -> str:
+    """Remove a leading age marker from generated text.
+
+    Belt and braces for the leak above: the marker is a rendering device for
+    the model's benefit and must never reach the user, whatever the model
+    decides to imitate.
+    """
+    return _AGE_PREFIX_RE.sub("", text or "")
 
 
 def _with_age(text: str, ts: float) -> str:
