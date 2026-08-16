@@ -150,11 +150,19 @@ async def _run_locked(task: str, profile: str) -> dict:
     }
     started = time.perf_counter()
     try:
+        # An allowlist does not deny what it omits -- it only withholds
+        # pre-approval, and acceptEdits then approves the edit anyway. Sia
+        # wrote a file on the "read" profile because of exactly that. Deny
+        # writes explicitly and drop the blanket edit approval.
+        _args = [CLAUDE_BIN, "-p", task + _SCOPE_HINT,
+                 "--allowedTools", PROFILES.get(profile, ALLOWED_TOOLS)]
+        if profile == "read":
+            _args += ["--permission-mode", "default",
+                      "--disallowedTools", "Write,Edit,NotebookEdit"]
+        else:
+            _args += ["--permission-mode", "acceptEdits"]
         p = await asyncio.create_subprocess_exec(
-            CLAUDE_BIN, "-p", task + _SCOPE_HINT,
-            "--permission-mode", "acceptEdits",
-            "--allowedTools", PROFILES.get(profile, ALLOWED_TOOLS),
-            cwd=path, env=env,
+            *_args, cwd=path, env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         try:
             raw, _ = await asyncio.wait_for(p.communicate(), timeout=TIMEOUT)
