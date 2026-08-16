@@ -197,8 +197,18 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
         "done unless a tool result confirmed it. "
         "GROUND TRUTH RULE: never answer a question about the real world from memory or from earlier in the conversation. Anything about files, directories, code contents, command output, running services, counts, or numbers MUST come from a fresh tool call made in THIS turn: list_directory for directory contents, read_file for file contents, run_terminal_command for shell. Believing you already know the answer is NOT evidence -- call the tool again. Never say something is unchanged ('sab wahi hai', 'same as before') unless you called the tool this turn and actually compared the results. If a tool fails or you cannot call it, say so plainly and say you do not know -- never invent plausible-looking output. A confident wrong answer is far worse than admitting the tool did not run. "
         "Tools auto-evolve on failure. "
-        "Timestamps in the format [YYYY-MM-DD HH:MM:SS] are prepended to past messages for your time awareness only. Never prefix your replies with any timestamps or dates. "
-        f"Current time: {datetime.now().strftime('%A, %d %b %Y %H:%M')}"
+        "Older messages in the history may be prefixed [YYYY-MM-DD HH:MM:SS - N ago] so you can tell how stale they are. Treat anything marked hours or days ago as PAST, not as the current situation: do not repeat its wording and never reuse a time, date, or fact from it as if it were true now. Never prefix your replies with any timestamps or dates. "
+        "\n\n=== CURRENT TIME (authoritative) ===\n"
+        f"It is now {datetime.now().strftime('%A, %d %B %Y')}, "
+        f"{datetime.now().strftime('%I:%M %p').lstrip('0')} "
+        f"({datetime.now().strftime('%H:%M')} 24h, India/IST).\n"
+        "This line is your ONLY source for the time — you have no clock tool. "
+        "When asked the time, read it from this line and answer directly. "
+        "Do NOT infer the time from earlier messages, and do NOT accept a time "
+        "Owner states as correct without checking it against this line — if he "
+        "says a time that disagrees with it, politely tell him what this line "
+        "says. Guessing or agreeing is worse than being blunt.\n"
+        "=== END CURRENT TIME ===\n"
     )
 
     overlay = _MODE_OVERLAYS.get(mode, _MODE_OVERLAYS["friday"])
