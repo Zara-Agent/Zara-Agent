@@ -112,7 +112,11 @@ _PAIRS: list[tuple[str, str]] = [
     ("nvidia/nemotron-nano-12b-v2-vl",    "gemma4:31b-cloud"),
     # coding (Rhea) — Ollama is primary here by request; kimi-k2.6 is NOT
     # entitled on NIM, so the lifeboat is the general nemotron.
-    ("nvidia/nemotron-3-super-120b-a12b", "kimi-k2.7-code:cloud"),
+    # Lifeboat is ULTRA, not super: the 2026-08-16 honesty eval showed
+    # super fabricates (1-2 of 3 on grounding) while ultra scores 3/3.
+    # With Ollama quota-blocked the coder silently inherited the
+    # worst-grounded model available.
+    ("nvidia/nemotron-3-ultra-550b-a55b", "kimi-k2.7-code:cloud"),
     # evolution / skill codegen — glm-5.2 on NIM is ~59s, so its lifeboat is
     # a nemotron rather than the NIM glm.
     ("nvidia/nemotron-3-ultra-550b-a55b", "glm-5.2:cloud"),
@@ -349,14 +353,35 @@ async def _call_nim(body: dict, model: str, timeout_s: int) -> dict:
     headers = {"Authorization": f"Bearer {NIM_API_KEY}",
                "Content-Type": "application/json"}
     started = time.perf_counter_ns()
+    # One retry on a transient 5xx. NIM emitted a lone 503 on 2026-08-16 and,
+    # because the Ollama lifeboat was quota-blocked, the turn fell all the way
+    # to the local 0.6b model. A probe one second later returned 200. 4xx is
+    # never retried: 401/404/429 are answers, not blips.
+    attempts = int(os.environ.get("NIM_5XX_RETRIES", "1")) + 1
+    last: UpstreamFailure | None = None
+    for attempt in range(attempts):
+        try:
+            timeout = aiohttp.ClientTimeout(total=timeout_s)
+            async with aiohttp.ClientSession(timeout=timeout) as s:
+                async with s.post(NIM_CHAT_URL, json=payload,
+                                  headers=headers) as r:
+                    text = await r.text()
+                    if r.status != 200:
+                        raise UpstreamFailure("nim", model, r.status, text[:400])
+                    data = json.loads(text)
+            break
+        except UpstreamFailure as e:
+            last = e
+            if e.status >= 500 and attempt + 1 < attempts:
+                LOG.warning("nim %s on %s — retrying once before failover",
+                            e.status, model)
+                await asyncio.sleep(1.0)
+                continue
+            raise
+    else:  # pragma: no cover - loop always breaks or raises
+        raise last
     try:
-        timeout = aiohttp.ClientTimeout(total=timeout_s)
-        async with aiohttp.ClientSession(timeout=timeout) as s:
-            async with s.post(NIM_CHAT_URL, json=payload, headers=headers) as r:
-                text = await r.text()
-                if r.status != 200:
-                    raise UpstreamFailure("nim", model, r.status, text[:400])
-                data = json.loads(text)
+        pass
     except UpstreamFailure:
         raise
     except asyncio.TimeoutError:

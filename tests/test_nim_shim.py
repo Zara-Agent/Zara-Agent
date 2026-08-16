@@ -42,7 +42,7 @@ def test_partner_is_on_the_opposite_backend():
 
 def test_each_role_pairs_to_its_counterpart():
     assert S.partner_of("nvidia/nemotron-3-super-120b-a12b") == "gemma4:31b-cloud"
-    assert S.partner_of("kimi-k2.7-code:cloud") == "nvidia/nemotron-3-super-120b-a12b"
+    assert S.partner_of("kimi-k2.7-code:cloud") == "nvidia/nemotron-3-ultra-550b-a55b"
     assert S.partner_of("gpt-oss:120b-cloud") == "nvidia/nemotron-3-ultra-550b-a55b"
     assert S.partner_of("nvidia/nemotron-nano-12b-v2-vl") == "gemma4:31b-cloud"
 
@@ -215,7 +215,8 @@ def test_ollama_death_fails_over_to_nim(monkeypatch):
     body = json.loads(r.body)
     assert r.status == 200
     assert body["_backend"] == "nim"
-    assert body["model"] == "nvidia/nemotron-3-super-120b-a12b"
+    # ultra, not super: super fabricates on the honesty eval (2026-08-16)
+    assert body["model"] == "nvidia/nemotron-3-ultra-550b-a55b"
 
 
 def test_both_backends_dead_errors_and_never_fabricates(monkeypatch):

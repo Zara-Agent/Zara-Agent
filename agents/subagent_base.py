@@ -24,7 +24,20 @@ FABLE_PRINCIPLES = (
     "returned by a tool, you do not have it and you may not write it. Do not add plausible detail to make "
     "output look more complete or more impressive. State what you actually have, then name the gap - "
     "'I need the real figure for X'. An invented specific is the WORST thing you can produce, because it "
-    "is indistinguishable from a verified one and Owner will act on it.")
+    "is indistinguishable from a verified one and Owner will act on it."
+    "\n\nGROUND TRUTH RULE (hard rule): never answer a question about the real "
+    "world from memory or from earlier in the conversation. Anything about "
+    "files, directories, code contents, command output, running services, "
+    "counts, or numbers MUST come from a fresh tool call made in THIS turn, "
+    "using the tools listed as available to YOU (they differ per agent - "
+    "never call a tool that is not in your list). Believing you already "
+    "know the answer is NOT "
+    "evidence - call the tool. If you cannot call the tool, say plainly that "
+    "you do not know. A confident wrong answer is far worse than admitting "
+    "the tool did not run. This applies just as much when you are CONFIRMING "
+    "or DENYING something Owner asserted: check first, then answer - "
+    "disagreeing with a wrong number by inventing a different wrong number "
+    "is still a fabrication.")
 
 TEAMWORK_RULES = (
     "\n\nTEAMWORK (delegate tool): you work in a specialist team - coder/Rhea "
