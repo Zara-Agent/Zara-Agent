@@ -122,6 +122,26 @@ class MLInternAgent(BaseSubAgent):
     async def run_task(
         self, task: str, context: Optional[Dict] = None, chat_id: Optional[int] = None
     ) -> SubAgentResult:
+        # Claude Code backend (ZARA_ML_BACKEND=claude_code): separate process,
+        # own git worktree, read/edit/test.
+        # Falls through to the loop below on any failure.
+        import os as _os
+        if _os.environ.get("ZARA_ML_BACKEND") == "claude_code":
+            try:
+                from agents import claude_code_backend as _cc
+                _r = await _cc.run_task(task, profile="write")
+                _out = _r.get("output") or ""
+                if _r.get("files"):
+                    _out += ("\n\nchanged: " + ", ".join(_r["files"][:20])
+                             + f"\nbranch: {_r.get('branch')}")
+                return SubAgentResult(output=_out,
+                                      status=_r.get("status", "success"),
+                                      files=[])
+            except Exception as _e:  # noqa: BLE001
+                logger.warning(
+                    "claude_code backend failed for Nova (%s: %s) — falling "
+                    "back to the in-house loop", type(_e).__name__, _e)
+
         context = context or {}
         gateway = context.get("gateway")
         if gateway is None:

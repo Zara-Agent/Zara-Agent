@@ -35,17 +35,47 @@ CLAUDE_BIN = os.environ.get(
     "CLAUDE_CODE_BIN", "/opt/zara-data/.npm-global/bin/claude")
 SHIM_URL = os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:11436")
 MODEL = os.environ.get("ANTHROPIC_MODEL", "nvidia/nemotron-3-super-120b-a12b")
-TIMEOUT = int(os.environ.get("ZARA_CODER_TIMEOUT", "900"))
+# 900s let a doomed run burn 15 minutes of quota unnoticed on 2026-08-16.
+# Fail fast; raise per-task for something genuinely large.
+TIMEOUT = int(os.environ.get("ZARA_CODER_TIMEOUT", "420"))
+# Claude Code assumes 200k for an unrecognised model and grows context until
+# it hits that. super-120b is ~2-3.6s at small context and 100s+ at 130k, so
+# the assumed ceiling is far past the point the model stays usable.
+MAX_CONTEXT = os.environ.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "60000")
+# One coding run at a time. Nothing prevented two concurrent runs before.
+_RUN_LOCK = asyncio.Lock()
 WORKTREE_ROOT = os.environ.get("ZARA_CODER_WORKTREES", "/tmp/rhea-worktrees")
 
 # Read/edit/test only. No network, no installs, no deletes -- the coder gets
 # what it needs to fix and verify code and nothing that can reach outward.
-ALLOWED_TOOLS = os.environ.get("ZARA_CODER_ALLOWED_TOOLS", ",".join([
+_WRITE_PROFILE = ",".join([
     "Read", "Edit", "Write", "Glob", "Grep",
     "Bash(python3*)", "Bash(pytest*)", "Bash(ls*)", "Bash(cat*)",
     "Bash(head*)", "Bash(tail*)", "Bash(grep*)", "Bash(find*)",
     "Bash(git diff*)", "Bash(git status*)",
-]))
+])
+
+# Look but do not touch. For agents whose job is analysis: they get real file
+# access so they stop guessing at contents, and no way to change anything.
+_READ_PROFILE = ",".join([
+    "Read", "Glob", "Grep",
+    "Bash(ls*)", "Bash(cat*)", "Bash(head*)", "Bash(tail*)",
+    "Bash(grep*)", "Bash(find*)", "Bash(git log*)", "Bash(git diff*)",
+])
+
+PROFILES = {"write": _WRITE_PROFILE, "read": _READ_PROFILE}
+
+ALLOWED_TOOLS = os.environ.get("ZARA_CODER_ALLOWED_TOOLS", _WRITE_PROFILE)
+
+# Exploratory tasks are what blew up: the model read its way to 133k tokens
+# and never converged. Nudge toward the files named in the task.
+_SCOPE_HINT = (
+    "\n\nWork from the files named above. Read only what you need — do not "
+    "survey the whole codebase. If you cannot find the cause within a few "
+    "files, stop and say what you checked and what you would need, rather "
+    "than reading more."
+)
+
 
 
 class ClaudeCodeUnavailable(RuntimeError):
@@ -89,14 +119,23 @@ async def _drop_worktree(path: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-async def run_task(task: str) -> dict:
-    """Run one coding task. Returns a dict for SubAgentResult.
+async def run_task(task: str, *, profile: str = "write") -> dict:
+    """Run one task in an isolated worktree. Returns a dict for SubAgentResult.
 
-    Keys: output, status, files (changed paths), branch, rounds.
+    profile: "write" (read/edit/test) or "read" (analysis, no Edit/Write).
+    Keys: output, status, files (changed paths), branch, diff.
     """
     if not available():
         raise ClaudeCodeUnavailable(f"claude CLI not found at {CLAUDE_BIN}")
+    if _RUN_LOCK.locked():
+        return {"output": "[busy] another coding task is already running — "
+                          "try again when it finishes",
+                "status": "error", "files": [], "branch": None}
+    async with _RUN_LOCK:
+        return await _run_locked(task, profile)
 
+
+async def _run_locked(task: str, profile: str) -> dict:
     tag = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     path, branch = await _make_worktree(tag)
     env = {
@@ -107,13 +146,14 @@ async def run_task(task: str) -> dict:
         # The shim's backend is not a model Claude Code knows, so it would
         # otherwise refuse to assume a context window.
         "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT": "1",
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": MAX_CONTEXT,
     }
     started = time.perf_counter()
     try:
         p = await asyncio.create_subprocess_exec(
-            CLAUDE_BIN, "-p", task,
+            CLAUDE_BIN, "-p", task + _SCOPE_HINT,
             "--permission-mode", "acceptEdits",
-            "--allowedTools", ALLOWED_TOOLS,
+            "--allowedTools", PROFILES.get(profile, ALLOWED_TOOLS),
             cwd=path, env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         try:
@@ -150,7 +190,8 @@ async def run_task(task: str) -> dict:
             # No file changed and no explicit failure is not a success -- it
             # is the "announced it and stopped" pattern this backend exists
             # to avoid.
-            "status": "success" if files else "partial",
+            "status": ("success" if (files or profile == "read")
+                       else "partial"),
             "files": files,
             "branch": branch if files else None,
             "diff": diff[:4000],
