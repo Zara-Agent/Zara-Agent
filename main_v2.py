@@ -675,6 +675,15 @@ async def run():
     # ── build the gateway ──────────────────────────────────────────────────
     gw, gw_memory, gw_memory_store, gw_bootstrap_store, gw_write_gates = await _build_gateway(client)
     _register_tg_registry_as_skills(gw)
+    # self_fix: she can propose a patch to her own code. Rhea writes it in an
+    # isolated git worktree on its own branch and Owner reviews the diff --
+    # deliberately NOT a live edit, because the component whose self-reports
+    # are unreliable should not also be the one rewriting itself unattended.
+    try:
+        from gateway.self_fix import register_self_fix
+        register_self_fix(gw.registry, gw)
+    except Exception as _e:
+        logger.warning("self_fix unavailable: %s", _e)
     try:
         import code_graph
         code_graph.register(gw)

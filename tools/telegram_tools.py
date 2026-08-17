@@ -400,10 +400,35 @@ async def tool_send_reaction(client: TelegramClient, params: Dict) -> Dict:
     try:
         target = params.get("target")
         msg_id_raw = params.get("message_id")
-        if not target or msg_id_raw in (None, ""):
-            return _err("no message to react to (message_id not available)")
+        if not target:
+            return _err("no chat to react in (target not available)")
         entity = await _resolve(client, str(target))
-        msg_id = int(msg_id_raw)
+
+        # main_v2 auto-fills message_id from CallContext, but only on the
+        # handlers that pass it through. The sticker and video paths call
+        # handle_user_message WITHOUT message_id, so ctx.message_id is None
+        # there and this failed with "no message to react to" -- which is
+        # what Owner hit on a sticker (2026-08-17).
+        #
+        # Rather than chase every call site, recover the target here: the
+        # docstring promises "the user's current message", so find the most
+        # recent INCOMING message in this chat. Fixes all paths at once and
+        # stays correct if a new handler forgets the same argument.
+        msg_id = None
+        if msg_id_raw not in (None, ""):
+            try:
+                msg_id = int(msg_id_raw)
+            except (TypeError, ValueError):
+                msg_id = None       # a model-supplied string like "current"
+        if msg_id is None:
+            async for m in client.iter_messages(entity, limit=12):
+                if not getattr(m, "out", False):   # skip Zara's own messages
+                    msg_id = m.id
+                    break
+            if msg_id is None:
+                return _err("no incoming message to react to in this chat")
+            logger.info("send_reaction: message_id missing, using latest "
+                        "incoming id=%s", msg_id)
     except Exception as e:
         return _err(str(e))
 
