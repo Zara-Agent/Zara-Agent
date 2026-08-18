@@ -100,6 +100,36 @@ class TurnResult:
 # Agent loop
 # ---------------------------------------------------------------------------
 
+def round_budget(env_name: str, default: int, *,
+                 lo: int = 1, hi: int = 60) -> int:
+    """Round budget from ``env_name``, falling back to ``default``.
+
+    Every cap used to be a literal buried in a constructor, in four agent
+    files and three entrypoints, so tuning one meant a deploy and finding
+    all seven. They are the single most likely thing to need adjusting
+    after a model swap — a slower or chattier model burns rounds
+    differently — so they belong in the environment.
+
+    Clamped to [lo, hi]: each round is one LLM call, so an unbounded value
+    is a way to hang a turn forever, and a garbled env var should degrade
+    to something sane rather than take the bot down. Unparseable values
+    fall back to ``default``.
+    """
+    import os as _o
+    raw = (_o.environ.get(env_name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        logger.warning("%s=%r is not an int — using %d", env_name, raw, default)
+        return default
+    if not lo <= val <= hi:
+        logger.warning("%s=%d out of range [%d,%d] — clamping",
+                       env_name, val, lo, hi)
+    return max(lo, min(hi, val))
+
+
 class AgentLoop:
     def __init__(
         self,
@@ -109,14 +139,14 @@ class AgentLoop:
         model: str = "zara-local",
         temperature: float = 0.7,
         num_ctx: int = 32768,  # 2026-07-28: full uncapped prompt needs headroom
-        max_tool_rounds: int = 8,
+        max_tool_rounds: int = 12,
         # Investigation needs far more rounds than conversation. Asked "why
         # does the briefing fire twice?" with the read-the-code-first rule in
         # play, she spent all 8 rounds on read_file/grep and returned NOTHING
         # (2026-08-05) — strictly worse for Owner than the wrong-but-instant
         # guess it replaced. Chat turns almost never exceed 2 rounds, so the
         # low cap only ever bit real work.
-        max_tool_rounds_task: int = 20,
+        max_tool_rounds_task: int = 24,
         owner: str = "Owner",
         persona: str | Callable[[int], str] = "",
         bootstrap_store: Any = None,

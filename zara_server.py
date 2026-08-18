@@ -84,13 +84,19 @@ async def _build_pwa_gateway():
     or persona. Mirrors main_v2._build_gateway, minus the Telegram-only
     tools (which need a live TelegramClient and don't apply to the web).
     All memory pieces are None-safe."""
-    from gateway.gateway import Gateway, GatewayConfig, ollama_llm
+    from gateway.gateway import Gateway, GatewayConfig
+    from gateway.agent_loop import round_budget, ollama_llm
     from core.config import MODEL, OLLAMA_URL, DATA_DIR as _DD
     from core.system_prompt import build_system_prompt
 
     cfg = GatewayConfig(
         # 2026-07-30: bumped 16384 -> 65536, same fix as main_v2.py.
-        model=MODEL, temperature=0.7, num_ctx=65536, max_tool_rounds=6,
+        model=MODEL, temperature=0.7, num_ctx=65536,
+        # 6 was the live cap everywhere; the loop's own default
+        # (8) was never reached. She ran out mid-run_agent on
+        # 2026-08-18 and reported budget exhaustion instead of
+        # delegating. Env-tunable now — see round_budget().
+        max_tool_rounds=round_budget("ZARA_MAX_TOOL_ROUNDS", 12),
         owner="Owner", persona=build_system_prompt,
         data_dir=Path(_DD), ollama_url=OLLAMA_URL,
     )
@@ -220,6 +226,7 @@ _vapid_public:  Optional[str] = None
 # Paths that bypass the session-auth middleware
 _NO_AUTH = frozenset({
     "/sw.js", "/manifest.json", "/login", "/ping",
+    "/fonts.css",
     "/api/mode", "/api/push/send", "/api/push/vapid-public-key",
     "/api/push/subscribe",
     "/icon-192.png", "/icon-512.png", "/favicon.ico",
@@ -727,7 +734,10 @@ async def auth_middleware(request: web.Request, handler):
     path = request.path
     # Service worker and PWA files MUST be served without auth redirect —
     # browsers fetch them unauthenticated; a redirect breaks SW registration.
-    if path in _NO_AUTH or path.startswith("/icon"):
+    # /fonts.css is an exact entry in _NO_AUTH; the woff2 files it points at
+    # need the prefix, and without them the login page renders in a fallback
+    # font because every font request is answered with a redirect to /login.
+    if path in _NO_AUTH or path.startswith("/icon") or path.startswith("/fonts/"):
         return await handler(request)
     if path in ("/api/morning", "/api/sleep", "/api/wakeup", "/api/zara-game"):
         return await handler(request)  # iPhone shortcuts + game brain (own check)
@@ -759,7 +769,7 @@ _LOGIN_HTML = """\
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Zara · Unlock</title>
-<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="/fonts.css" rel="stylesheet">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body {
@@ -913,9 +923,7 @@ _DASHBOARD_HTML = """\
 <meta name="theme-color" content="#000000">
 <title>Zara Mission Control</title>
 <link rel="manifest" href="/manifest.json">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
+<link href="/fonts.css" rel="stylesheet">
 <style>
 * {
   box-sizing: border-box;
@@ -2730,6 +2738,167 @@ async def handle_manifest(request: web.Request) -> web.Response:
     return web.json_response(_MANIFEST)
 
 
+_FONTS_CSS = """/* Outfit and Fira Code, served from this machine instead of
+ * fonts.googleapis.com: the dashboard then styles correctly with no
+ * internet, and opening it tells Google nothing about who or when.
+ *
+ * These are variable fonts, so every weight below points at the same
+ * file — the font-weight descriptor is what selects the wght axis.
+ * That is how Google serves them too; only the URLs changed.
+ *
+ * Both are SIL Open Font License 1.1. See /fonts/OFL-Outfit.txt and
+ * /fonts/OFL-FiraCode.txt.
+ */
+
+@font-face {
+  font-family: 'Fira Code';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(/fonts/FiraCode-latin-ext.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Fira Code';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(/fonts/FiraCode-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Fira Code';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url(/fonts/FiraCode-latin-ext.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Fira Code';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url(/fonts/FiraCode-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 300;
+  font-display: swap;
+  src: url(/fonts/Outfit-latin-ext.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 300;
+  font-display: swap;
+  src: url(/fonts/Outfit-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(/fonts/Outfit-latin-ext.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(/fonts/Outfit-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url(/fonts/Outfit-latin-ext.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url(/fonts/Outfit-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url(/fonts/Outfit-latin-ext.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url(/fonts/Outfit-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url(/fonts/Outfit-latin-ext.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url(/fonts/Outfit-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+"""
+
+# Only these may be served from the fonts directory. An allowlist rather than
+# joining the request path onto a directory: the latter is one ".." away from
+# handing out arbitrary files.
+_FONT_FILES = frozenset({
+    "Outfit-latin.woff2", "Outfit-latin-ext.woff2",
+    "FiraCode-latin.woff2", "FiraCode-latin-ext.woff2",
+    "OFL-Outfit.txt", "OFL-FiraCode.txt",
+})
+_FONT_DIR = Path(__file__).resolve().parent / "fonts"
+
+
+async def handle_fonts_css(request: web.Request) -> web.Response:
+    return web.Response(
+        text=_FONTS_CSS,
+        content_type="text/css",
+        headers={"Cache-Control": "max-age=86400"},
+    )
+
+
+async def handle_font_file(request: web.Request) -> web.Response:
+    name = request.match_info.get("name", "")
+    if name not in _FONT_FILES:
+        return web.Response(text="not found", status=404)
+    path = _FONT_DIR / name
+    if not path.is_file():
+        return web.Response(text="not found", status=404)
+    return web.FileResponse(path, headers={
+        # Python's mimetypes table has no .woff2 entry, so without this the
+        # font goes out as application/octet-stream.
+        "Content-Type": "font/woff2" if name.endswith(".woff2") else "text/plain",
+        # A year: the filename changes if the font ever does.
+        "Cache-Control": "public, max-age=31536000, immutable",
+    })
+
+
 async def handle_icon(request: web.Request) -> web.Response:
     return web.Response(
         body=base64.b64decode(_ICON_PNG_B64),
@@ -3396,6 +3565,8 @@ def make_app() -> web.Application:
     app.router.add_post("/logout",                   handle_logout)
     app.router.add_get("/sw.js",                     handle_sw)
     app.router.add_get("/manifest.json",             handle_manifest)
+    app.router.add_get("/fonts.css",                 handle_fonts_css)
+    app.router.add_get("/fonts/{name}",              handle_font_file)
     app.router.add_get("/icon-192.png",              handle_icon)
     app.router.add_get("/icon-512.png",              handle_icon)
     app.router.add_get("/favicon.ico",               handle_icon)

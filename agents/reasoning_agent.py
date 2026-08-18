@@ -111,7 +111,7 @@ class ReasoningAgent(BaseSubAgent):
             )
 
         from gateway.gateway import ollama_llm
-        from gateway.agent_loop import AgentLoop
+        from gateway.agent_loop import AgentLoop, round_budget
         from gateway.registry import SkillRegistry
         from gateway.session import Session
         from gateway.skill import CallContext
@@ -133,7 +133,7 @@ class ReasoningAgent(BaseSubAgent):
             model=self.model,
             temperature=0.4,
             num_ctx=16384,
-            max_tool_rounds=10,
+            max_tool_rounds=round_budget("ZARA_ROUNDS_REASONER", 16),
             owner="Owner",
             persona=_REASONING_SYSTEM_PROMPT,
             identity="You are Sia, Owner's reasoning specialist — NOT Zara.",

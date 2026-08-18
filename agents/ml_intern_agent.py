@@ -151,7 +151,7 @@ class MLInternAgent(BaseSubAgent):
             )
 
         from gateway.gateway import ollama_llm
-        from gateway.agent_loop import AgentLoop
+        from gateway.agent_loop import AgentLoop, round_budget
         from gateway.registry import SkillRegistry
         from gateway.session import Session
         from gateway.skill import CallContext
@@ -181,7 +181,7 @@ class MLInternAgent(BaseSubAgent):
             model=self.model or CODING_MODEL,
             temperature=0.3,
             num_ctx=16384,
-            max_tool_rounds=18,
+            max_tool_rounds=round_budget("ZARA_ROUNDS_ML_INTERN", 22),
             owner="Owner",
             persona=_ML_SYSTEM_PROMPT,
             identity="You are Nova, Owner's ML intern — NOT Zara.",

@@ -66,7 +66,8 @@ async def _build_gateway():
     per-day markdown Store + semantic recall, bootstrap memory, write-gate.
     Shares ``~/files/.memory`` with main_v2 + the PWA (same cwd). Mirrors
     main_v2._build_gateway minus the telethon-only tools. All None-safe."""
-    from gateway.gateway import Gateway, GatewayConfig, ollama_llm
+    from gateway.gateway import Gateway, GatewayConfig
+    from gateway.agent_loop import round_budget, ollama_llm
     from core.system_prompt import build_system_prompt
 
     cfg = GatewayConfig(
@@ -74,7 +75,12 @@ async def _build_gateway():
         # the inline tool-description system prompt alone was already
         # bigger than 16384 tokens, trimming conversation history to
         # nothing on every turn.
-        model=MODEL, temperature=0.7, num_ctx=65536, max_tool_rounds=6,
+        model=MODEL, temperature=0.7, num_ctx=65536,
+        # 6 was the live cap everywhere; the loop's own default
+        # (8) was never reached. She ran out mid-run_agent on
+        # 2026-08-18 and reported budget exhaustion instead of
+        # delegating. Env-tunable now — see round_budget().
+        max_tool_rounds=round_budget("ZARA_MAX_TOOL_ROUNDS", 12),
         owner="Owner",
         # Discord surface: tells her she has channel/file/voice/reminder tools
         # and <@id> mentions — NOT the telethon cross-chat tools / tg:// syntax.

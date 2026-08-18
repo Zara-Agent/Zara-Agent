@@ -172,7 +172,7 @@ def _reviewer_model(drafter_model: str) -> str:
 async def _review_draft(llm, task: str, draft: str, model: str):
     """(possibly corrected draft, changed?). Never raises: a failed reviewer
     must not cost us the draft."""
-    from gateway.agent_loop import LLMRequest
+    from gateway.agent_loop import LLMRequest, round_budget
     try:
         # LLMRequest is (model, messages, options, stream) -- sampling knobs
         # live in `options`, and the reply field is `.content`. Getting either
@@ -258,7 +258,7 @@ class HiringAgent(BaseSubAgent):
             model=self.model or REASONING_MODEL,
             temperature=0.2,
             num_ctx=16384,
-            max_tool_rounds=14,
+            max_tool_rounds=round_budget("ZARA_ROUNDS_RECRUITER", 18),
             owner="Owner",
             persona=_RECRUITER_SYSTEM_PROMPT,
             identity="You are Myra, Owner's technical recruiter — NOT Zara.",

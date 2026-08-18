@@ -69,6 +69,7 @@ from webhook import start_webhook
 
 # v2 is the primary responder: silence the old path's catch-all text handler
 import os as _os
+from gateway.agent_loop import round_budget
 _os.environ["ZARA_GATEWAY_PRIMARY"] = "1"
 
 # Stage 4d: when ZARA_CRON_PRIMARY=1 the unified cron Runner drives the
@@ -187,7 +188,12 @@ async def _build_gateway(client: TelegramClient) -> Gateway:
         # dropping 33-35 messages on every single turn, so Zara had zero
         # real memory even within one exchange. Bumped with real headroom.
         num_ctx=65536,
-        max_tool_rounds=6,
+        # 6 was the live cap in all three entrypoints; the loop's
+        # own default (8) was never reached. She ran out mid-
+        # run_agent on 2026-08-18 ("my full 6 tool rounds") and
+        # reported exhaustion instead of delegating. Env-tunable
+        # now — see gateway.agent_loop.round_budget.
+        max_tool_rounds=round_budget("ZARA_MAX_TOOL_ROUNDS", 12),
         owner="Owner",
         # Per-chat persona: v1's full system prompt (mode overlay,
         # sam/owner branching, voice tone tag, DeepMind upgrade,

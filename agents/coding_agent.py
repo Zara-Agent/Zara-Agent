@@ -299,7 +299,7 @@ class CodingAgent(BaseSubAgent):
 
         # Lazy imports — avoid import cycles at module load.
         from gateway.gateway import ollama_llm
-        from gateway.agent_loop import AgentLoop
+        from gateway.agent_loop import AgentLoop, round_budget
         from gateway.registry import SkillRegistry
         from gateway.session import Session
         from gateway.skill import CallContext
@@ -332,7 +332,7 @@ class CodingAgent(BaseSubAgent):
             model=self.model,
             temperature=0.2,          # low — deterministic code
             num_ctx=16384,
-            max_tool_rounds=14,       # coding needs more rounds than chat
+            max_tool_rounds=round_budget("ZARA_ROUNDS_CODER", 20),
             owner="Owner",
             persona=_CODING_SYSTEM_PROMPT,
             identity="You are Rhea, Owner's coding specialist — NOT Zara.",
