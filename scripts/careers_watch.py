@@ -141,6 +141,21 @@ def src_uidai() -> tuple[list[tuple[str, str]], str | None]:
     silently rot. Find a careers-ish link from the homepage, follow it, and
     say so if nothing is found.
     """
+    # The discovery below has never once succeeded: uidai.gov.in is an SPA
+    # with no anchors in the served HTML, so the source has failed on every
+    # run and its own error message asks for a manual URL. Give it one.
+    manual = (os.environ.get("CAREERS_UIDAI_URL") or "").strip()
+    if manual:
+        try:
+            sub = fetch(manual)
+        except Exception as e:                                 # noqa: BLE001
+            return [], f"CAREERS_UIDAI_URL set to {manual} but fetch failed: {e}"
+        rows = [(t, u) for t, u in links(sub, manual) if len(t) > 20]
+        if not rows:
+            return [], (f"CAREERS_UIDAI_URL {manual} fetched but no listing "
+                        f"rows parsed — is it the right page?")
+        return rows, None
+
     home = "https://uidai.gov.in/"
     html = fetch(home)
     cand = [(t, u) for t, u in links(html, home)
@@ -290,7 +305,22 @@ def main() -> int:
     elif errors:
         print("(source failure unchanged since last run — no alert)")
 
-    return 1 if errors else 0
+    # Exit code mirrors the ALERT rule above, deliberately.
+    #
+    # `return 1 if errors else 0` meant one permanently-dead source left the
+    # systemd unit permanently `failed`. That is the same alert-fatigue the
+    # errsig check above exists to prevent, one layer down: a unit that is
+    # always red is a unit nobody looks at, and it would have hidden SEBI
+    # breaking too. UIDAI has been failing on every run since it was written.
+    #
+    # Red when the failure is NEW (something just broke) or when EVERY source
+    # is down (the watch is blind, not merely degraded). A known, unchanged,
+    # partial failure is reported in stdout and stays green.
+    all_down = bool(errors) and len(errors) >= len(SOURCES)
+    changed = bool(errors) and errsig != prev_errsig
+    if all_down:
+        print("[FATAL] every source failed — the watch is blind")
+    return 1 if (all_down or changed) else 0
 
 
 if __name__ == "__main__":
