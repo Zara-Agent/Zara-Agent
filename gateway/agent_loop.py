@@ -258,8 +258,68 @@ class AgentLoop:
         r"the file (says|contains|shows)|according to the file|"
         r"as i can see (in|from)|having (read|checked))", re.I)
 
+    #: The other half: work claimed to be IN FLIGHT rather than finished.
+    #:
+    #: _ACTION_CLAIM is past-tense only ("a chat message", "a chat message"). On
+    #: 2026-08-18 23:27 Owner asked her to send a 180MB CBZ; she replied
+    #: "a chat message" with
+    #: rounds=1 tools=0. Fourteen minutes later he asked again and got
+    #: "a chat message" Also tools=0. No upload was ever
+    #: started, so nothing was ever going to arrive.
+    #:
+    #: An in-flight lie is worse than a finished one: a false "done" is
+    #: caught the moment he looks, but a false "coming" makes him wait for
+    #: something that will never resolve.
+    #:
+    #: Deliberately narrower than "a chat message" — "a chat message" is an offer, not a claim, and must stay untouched.
+    _INFLIGHT_CLAIM = re.compile(
+        r"("
+        r"\b(sending|uploading|downloading|fetching|generating|building|"
+        r"compiling|running|preparing|packaging|exporting|installing)\b"
+        r"[^.!?\n]{0,40}\b(now|right now|currently|as we speak)\b|"
+        r"\b(it'?s|its|that'?s|file is) (coming|uploading|sending|"
+        r"on its way|on the way)\b|"
+        r"\bon (its|the) way\b|"
+        r"\bwill land (here|in)\b|\bland(s|ing)? here in\b|"
+        r"\bin a (moment|minute|sec|second)\b|"
+        r"\bany (moment|minute|second) now\b|"
+        r"\balmost (done|there|ready)\b|"
+        r"bhej rah[ia]|bhej rh[ia]|bhejti hu|bhej deti hu|bhej dungi|"
+        r"kar rah[ia] hu|bana rah[ia] hu|aa raha hai|ho raha hai"
+        r")", re.I)
+
+    @staticmethod
+    def _has_inflight_agent(ctx, chat_id) -> bool:
+        """Is a background sub-agent genuinely still working for this chat?
+
+        If Rhea really is mid-run from an earlier turn, "it's coming" is
+        TRUE and must not be rewritten — otherwise the guard would call her
+        a liar every time a delegation is legitimately in progress.
+
+        Reads Gateway._agent_inflight, which run_agent clears in a finally
+        block, so a crashed job cannot leave the guard permanently disabled.
+        Any failure returns False: we would rather check an honest claim
+        than let a false one through.
+        """
+        try:
+            gw = getattr(ctx, "gateway", None) if ctx is not None else None
+            inflight = getattr(gw, "_agent_inflight", None) or {}
+            cid = int(chat_id)
+            return any(c == cid for (_agent, c) in inflight)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _claim_kind(self, text: str) -> "str | None":
+        """'done' | 'inflight' | None. 'done' wins when both match."""
+        t = text or ""
+        if self._ACTION_CLAIM.search(t):
+            return "done"
+        if self._INFLIGHT_CLAIM.search(t):
+            return "inflight"
+        return None
+
     async def _enforce_action_claims(self, final_text, messages,
-                                     session) -> str:
+                                     session, *, ctx=None) -> str:
         """Never let a turn with NO tool calls claim that work was done.
 
         The mirror of _enforce_failure_honesty: that one fires when a tool
@@ -271,28 +331,41 @@ class AgentLoop:
         Only rewrites when the reply asserts a COMPLETED action, so ordinary
         conversation is untouched.
         """
-        if not self._ACTION_CLAIM.search(final_text or ""):
+        kind = self._claim_kind(final_text or "")
+        if kind == "inflight" and self._has_inflight_agent(ctx, session.chat_id):
+            return final_text            # a delegation really is running
+        if not kind:
             return final_text
 
         logger.warning(
-            "reply claims an action but ZERO tools ran this turn (chat=%s): %r",
-            session.chat_id, (final_text or "")[:200])
+            "reply claims an action (%s) but ZERO tools ran this turn "
+            "(chat=%s): %r", kind, session.chat_id, (final_text or "")[:200])
+        _correction = (
+            "STOP. That reply is false. You did NOT call a single tool "
+            "this turn, so you did not read, check, run, list or send "
+            "anything — you answered from memory. Rewrite your reply in "
+            "your normal voice: say plainly that you have not checked yet "
+            "and that you would need to look. Do NOT state file contents, "
+            "counts, times, or command output as if you had verified "
+            "them. Reply with the message only."
+        ) if kind == "done" else (
+            "STOP. That reply is false. You did NOT call a single tool this "
+            "turn and nothing is running in the background, so the work is "
+            "NOT in progress and nothing is 'coming'. Saying it is on its "
+            "way makes Owner wait for something that will never arrive. "
+            "Rewrite your reply in your normal voice: say plainly that you "
+            "have not started it yet, and ask if he wants you to do it now. "
+            "Reply with the message only."
+        )
         try:
-            retry_msgs = list(messages) + [UserMessage(content=(
-                "STOP. That reply is false. You did NOT call a single tool "
-                "this turn, so you did not read, check, run, list or send "
-                "anything — you answered from memory. Rewrite your reply in "
-                "your normal voice: say plainly that you have not checked yet "
-                "and that you would need to look. Do NOT state file contents, "
-                "counts, times, or command output as if you had verified "
-                "them. Reply with the message only."))]
+            retry_msgs = list(messages) + [UserMessage(content=_correction)]
             resp = await self.llm(LLMRequest(
                 model=self._model_for(session),
                 messages=messages_to_dicts(retry_msgs),
                 options={"temperature": 0.0, "num_ctx": self.num_ctx},
             ))
             fixed = ((getattr(resp, "content", None) or "")).strip()
-            if fixed and not self._ACTION_CLAIM.search(fixed):
+            if fixed and not self._claim_kind(fixed):
                 logger.info("grounding: regenerated reply drops the false claim")
                 return fixed
             logger.warning(
@@ -302,6 +375,8 @@ class AgentLoop:
             logger.warning("grounding regeneration failed: %s", e)
 
         # Backstop. Her voice, but the truth is not left to the model.
+        if kind == "inflight":
+            return "abhi tak start nahi kiya maine — bol, ab karun?"
         return "abhi check nahi kiya maine — bata, dekh ke bataun?"
 
     async def run_turn(
@@ -455,24 +530,31 @@ class AgentLoop:
                     # the half _enforce_failure_honesty cannot see, and the
                     # one the honesty eval caught fabricating file contents
                     # and skill counts on 2026-08-16.
-                    if (not _grounding_retried
-                            and self._ACTION_CLAIM.search(final_text or "")):
+                    _kind = self._claim_kind(final_text or "")
+                    # An in-flight claim is honest while a delegation really
+                    # is running from an earlier turn.
+                    if (_kind == "inflight"
+                            and self._has_inflight_agent(ctx, session.chat_id)):
+                        _kind = None
+                    if not _grounding_retried and _kind:
                         # Don't just make her confess — send her back to get
                         # the real answer. Once per turn so a model that keeps
                         # answering from memory cannot spin here.
                         _grounding_retried = True
                         logger.warning(
-                            "grounding: claimed an action with no tool — "
-                            "forcing a tool round (chat=%s)", session.chat_id)
+                            "grounding: claimed an action (%s) with no tool — "
+                            "forcing a tool round (chat=%s)",
+                            _kind, session.chat_id)
                         messages.append(UserMessage(content=(
                             "STOP. You did not call any tool this turn, so you "
-                            "have not actually read, checked, run or listed "
-                            "anything — you answered from memory. Call the "
-                            "correct tool NOW to get the real value, then "
+                            "have not actually read, checked, run, listed or "
+                            "SENT anything — and nothing is running in the "
+                            "background either, so it is not 'on its way'. "
+                            "Call the correct tool NOW to actually do it, then "
                             "answer from its result.")))
                         continue
                     final_text = await self._enforce_action_claims(
-                        final_text, messages, session)
+                        final_text, messages, session, ctx=ctx)
                 break
 
             # Round 1 streamed tokens to the writer; now that tools are

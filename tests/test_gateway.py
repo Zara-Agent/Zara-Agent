@@ -346,6 +346,13 @@ def test_agent_loop_max_tool_rounds_caps():
     ] * 20)
     loop = AgentLoop(reg, mock, model="test", max_tool_rounds=3)
     session = Session(chat_id=1)
+    # active_mode must be set, or run_turn uses max_tool_rounds_TASK (the
+    # deep-work cap) and ignores the 3 above -- sub-agents are exactly the
+    # callers with active_mode=None. This test predates that split and had
+    # been asserting rounds==3 while the loop ran to the task cap; it failed
+    # for that reason before 2026-08-19 too, and only changed its error
+    # message when the task default moved 20 -> 24.
+    session.active_mode = "chat"
     result = asyncio.run(loop.run_turn(session, "loop"))
     assert result.rounds == 3
     assert any("max_tool_rounds" in e for e in result.errors)
