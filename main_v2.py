@@ -897,6 +897,15 @@ async def run():
         latest_status: list[str] = [""]
         if status_q is None:
             status_q = asyncio.Queue()
+        # The spinner used to edit once a SECOND for the whole turn (the dot
+        # animation changes the text every tick), swallowing FloodWaitError
+        # exactly like the streaming path did. ~60 edits/min on one message
+        # is still well over Telegram's budget — turning streaming off alone
+        # would only have slowed the flood from 4/s to 1/s. Cosmetic updates
+        # get a longer default interval than the streamed answer did.
+        from utils.edit_throttle import EditThrottle
+        _spin_throttle = EditThrottle(
+            float(_os.environ.get("ZARA_STATUS_EDIT_INTERVAL", "3.0")))
 
         # 1. Read receipt — show the blue double-check so the user
         #    knows the bot has actually picked up the message.
@@ -929,10 +938,23 @@ async def run():
                 # quiet we fall back to dots so the spinner never
                 # looks frozen.
                 text = latest_status[0] or f"thinking{dots[i % 4]}"
+                if status_msg is not None and text != last_text:
+                    if _spin_throttle.ready():
+                        try:
+                            await status_msg.edit(text)
+                            _spin_throttle.mark_sent()
+                            last_text = text
+                        except Exception as _se:
+                            _cd = _spin_throttle.handle(_se)
+                            if _cd is not None:
+                                logger.warning(
+                                    "v2: telegram flood on spinner — backing "
+                                    "off %.0fs", _cd)
+                    else:
+                        _spin_throttle.skip()
+                # Chat actions are a separate, far more permissive quota than
+                # message edits, so this stays on the 1s tick.
                 try:
-                    if status_msg is not None and text != last_text:
-                        await status_msg.edit(text)
-                        last_text = text
                     await client.action(event.chat_id, "typing")
                 except Exception:
                     pass
@@ -1484,13 +1506,37 @@ async def run():
         latest = [""]
         last = {"t": 0.0, "text": "…"}
         stop = asyncio.Event()
+        # Paces edits and backs off on FloodWait. The old code edited every
+        # 250ms and swallowed the flood error, so each further edit extended
+        # the ban (271s/210s/142s/129s/98s on 2026-08-18). See
+        # utils/edit_throttle.py.
+        from utils.edit_throttle import EditThrottle
+        throttle = EditThrottle(
+            float(_os.environ.get("ZARA_STREAM_EDIT_INTERVAL", "1.5")))
 
-        async def _edit(text):
+        async def _edit(text, *, force=False):
+            """Edit the streamed message. Returns True if it landed.
+
+            Intermediate frames are DROPPED when we are pacing or cooling,
+            never queued: each edit supersedes the last, so a skipped frame
+            costs nothing and queuing them is what deepened the ban.
+            """
+            if not force and not throttle.ready():
+                throttle.skip()
+                return False
             try:
                 await sent.edit(text[:3900])
+                throttle.mark_sent()
                 last["text"] = text
-            except Exception:
-                pass  # telethon throttle / missing msg — non-fatal
+                return True
+            except Exception as _e:
+                cooldown = throttle.handle(_e)
+                if cooldown is not None:
+                    logger.warning(
+                        "v2: telegram flood on edit — backing off %.0fs "
+                        "(%d so far, %d frames dropped)",
+                        cooldown, throttle.floods, throttle.skipped)
+                return False  # missing msg / not-modified — non-fatal
 
         async def on_token(chunk):
             if mode != "full":
@@ -1502,9 +1548,7 @@ async def run():
             if phase["tools"]:
                 return  # later rounds buffer; no tokens expected
             buf["s"] += chunk
-            now = asyncio.get_event_loop().time()
-            if now - last["t"] >= 0.25 and buf["s"] != last["text"]:
-                last["t"] = now
+            if buf["s"] != last["text"]:
                 await _edit(buf["s"])
 
         async def _drain():
@@ -1564,11 +1608,37 @@ async def run():
                 # reply visibly blink out and come back.
                 logger.debug("v2: final text already on screen — no edit needed")
             else:
+                # Wait out any cooldown the stream earned before the one
+                # edit that actually matters.
+                _wait = throttle.sleep_for_final()
+                if _wait > 0:
+                    logger.info("v2: waiting %.0fs for telegram cooldown "
+                                "before the final edit", _wait)
+                    await asyncio.sleep(_wait)
                 try:
                     await sent.edit(reply)
                 except Exception as _e:
                     if "not modified" in str(_e).lower():
                         pass  # already correct on screen; nothing to do
+                    elif throttle.handle(_e) is not None:
+                        # FLOOD. Do NOT delete+resend: that spends two more
+                        # calls on an already-penalised chat, and on
+                        # 2026-08-18 both failed AFTER the placeholder was
+                        # deleted, so the answer was lost outright and Zara
+                        # reported it as sent. One bounded retry instead —
+                        # the message is already on screen either way.
+                        _w = throttle.sleep_for_final()
+                        logger.warning(
+                            "v2: flood on final edit — retrying once in %.0fs",
+                            _w)
+                        await asyncio.sleep(_w)
+                        try:
+                            await sent.edit(reply)
+                        except Exception as _e2:
+                            logger.error(
+                                "v2: final edit still failing after backoff "
+                                "(%s: %s) — leaving streamed text in place",
+                                type(_e2).__name__, _e2)
                     else:
                         logger.warning(
                             "v2: final edit failed (%s: %s) — falling back to "
@@ -1585,7 +1655,9 @@ async def run():
                 pass
             for _ch in _chunk_text(reply, 3900):
                 await event.respond(_ch)
-        logger.info(f"v2: streamed reply (mode={mode}, text len={len(reply)})")
+        logger.info(
+            f"v2: streamed reply (mode={mode}, text len={len(reply)}, "
+            f"edits={throttle.stats()})")
         # Voice mode (best-effort), same as the old send path.
         try:
             if gw.session_for(event.chat_id).voice_mode:
