@@ -27,7 +27,11 @@ export AGENT_MEMORY_DIR="${AGENT_MEMORY_DIR:-$REPO/zara_memory}"
 
 PY="$REPO/.venv/bin/python"
 [ -x "$PY" ] || PY="python3"
-PER_FILE_TIMEOUT="${PER_FILE_TIMEOUT:-90}"
+# 90s was too tight: tests/test_briefing_window.py legitimately takes 86-89s
+# (it exercises real time windows), so it tripped the timeout on maybe one run
+# in two and was reported as a hang. A slow test misreported as hung is the
+# same lie this script exists to remove.
+PER_FILE_TIMEOUT="${PER_FILE_TIMEOUT:-180}"
 VERBOSE=0
 [ "${1:-}" = "-v" ] && VERBOSE=1
 

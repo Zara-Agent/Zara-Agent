@@ -79,6 +79,11 @@ def mark_start(agent: str, task: str = "", chat_id: Any = None,
             "task": (task or "")[:300],
             "chat_id": chat_id,
             "started_at": time.time(),
+            # Who is actually running this. A delegation is one asyncio task
+            # in one process, so if this pid is gone the job can never
+            # finish — nothing is left to call mark_done. That is what makes
+            # reclaim_orphans able to tell "lost" from "still working".
+            "pid": os.getpid(),
         }
         _write(data)
     except Exception as e:
@@ -132,6 +137,97 @@ def snapshot() -> dict:
         "recent": data.get("recent", [])[:_KEEP_RECENT],
         "busy": bool(active),
     }
+
+
+def _pid_alive(pid: Any) -> bool:
+    """Is that process still around? Signal 0 checks existence only."""
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
+
+
+def reclaim_orphans() -> list:
+    """Active runs whose owning process is gone — work a restart killed.
+
+    Called once at startup. Until now a bot restart mid-delegation silently
+    dropped the job: the asyncio task died with the process, nothing ever
+    called mark_done, and the person waiting was told precisely nothing.
+    ``snapshot()`` already stopped SHOWING those as running, which fixed the
+    ghost spinner but not the actual loss.
+
+    Only entries whose pid is dead are reclaimed. zara-server and
+    discord_bot write to this same file, so an entry belonging to a live
+    peer is left strictly alone — stealing a running job would be a worse
+    bug than the one being fixed. Entries written before pids were recorded
+    fall back to the staleness window.
+
+    Returns the reclaimed entries (newest first) so the caller can tell
+    Owner what was lost; they are moved into ``recent`` as "interrupted" so
+    this is idempotent and a second startup reports nothing.
+    """
+    try:
+        data = _read()
+        now = time.time()
+        orphans = []
+        for key, entry in list(data.get("active", {}).items()):
+            pid = entry.get("pid")
+            if pid is None:
+                age = now - float(entry.get("started_at") or now)
+                if age <= _STALE_AFTER_S:
+                    continue          # pre-pid entry, still plausibly alive
+            elif _pid_alive(pid):
+                continue              # a live peer process owns this one
+            data["active"].pop(key, None)
+            started = entry.get("started_at")
+            orphans.append(dict(
+                entry,
+                status="interrupted",
+                finished_at=now,
+                duration_s=(now - float(started)) if started else None,
+                summary="interrupted by a restart — never finished",
+            ))
+        if orphans:
+            orphans.sort(key=lambda r: r.get("started_at") or 0, reverse=True)
+            for row in orphans:
+                data["recent"].insert(0, row)
+            del data["recent"][_KEEP_RECENT:]
+            _write(data)
+            logger.warning("agent_status: reclaimed %d orphaned run(s): %s",
+                           len(orphans),
+                           ", ".join(f"{r.get('pet') or r.get('agent')}"
+                                     for r in orphans))
+        return orphans
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("agent_status.reclaim_orphans failed: %s", e)
+        return []
+
+
+def describe_orphans(orphans: list) -> str:
+    """One message telling Owner what a restart cut off, in Zara's voice.
+
+    Empty string when nothing was lost, so the caller can send-or-skip on
+    the return value alone.
+    """
+    if not orphans:
+        return ""
+    n = len(orphans)
+    head = ("ek kaam beech mein ruk gaya" if n == 1
+            else f"{n} kaam beech mein ruk gaye")
+    lines = [f"⚠️ {head} — main restart hui thi, "
+             f"{'wo' if n == 1 else 'we'} kabhi finish nahi "
+             f"{'hua' if n == 1 else 'hue'}:"]
+    for r in orphans[:5]:
+        who = r.get("pet") or r.get("agent") or "agent"
+        task = (r.get("task") or "").strip().replace("\n", " ")
+        dur = r.get("duration_s")
+        ago = f" (~{int(dur // 60)}m in)" if dur and dur >= 60 else ""
+        lines.append(f"\n• <b>{who}</b>{ago}: {task[:160] or '(no task text)'}")
+    if n > 5:
+        lines.append(f"\n…aur {n - 5} aur")
+    lines.append("\n\nbol, koi dobara chalau?")
+    return "".join(lines)
 
 
 def clear_stale() -> int:

@@ -2067,6 +2067,34 @@ async def run():
     print("║  Use /v2status   to see the gateway's registry            ║")
     print("╚════════════════════════════════════════════════════════════╝")
 
+    # ── restart reconciliation ──────────────────────────────────────────
+    # A delegation is an asyncio task; it dies with the process. Until now
+    # that was SILENT — the job vanished, nothing called mark_done, and
+    # Owner was left waiting on a result that could never arrive. (The PWA
+    # already hid the ghost; the person was still never told.)
+    #
+    # Runs after the client is up so the message can actually be delivered,
+    # and only reclaims entries whose owning pid is dead — zara-server and
+    # discord_bot share this file and their live jobs are left alone.
+    try:
+        from core import agent_status as _as
+        _orphans = _as.reclaim_orphans()
+        _note = _as.describe_orphans(_orphans)
+        if _note:
+            _targets = {r.get("chat_id") for r in _orphans if r.get("chat_id")}
+            if not _targets and ALLOWED_CHAT_IDS:
+                _targets = {ALLOWED_CHAT_IDS[0]}
+            for _cid in _targets:
+                try:
+                    await client.send_message(int(_cid), _note, parse_mode="html")
+                    logger.info("restart: reported %d interrupted run(s) to %s",
+                                len(_orphans), _cid)
+                except Exception as _e:
+                    logger.warning("restart: could not report orphans to %s: %s",
+                                   _cid, _e)
+    except Exception as _e:                                    # noqa: BLE001
+        logger.warning("restart reconciliation skipped: %s", _e)
+
     await client.run_until_disconnected()
 
 
