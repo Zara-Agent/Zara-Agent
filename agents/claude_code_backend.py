@@ -42,6 +42,11 @@ MODEL = os.environ.get("ANTHROPIC_MODEL", "nvidia/nemotron-3-super-120b-a12b")
 # 900s let a doomed run burn 15 minutes of quota unnoticed on 2026-08-16.
 # Fail fast; raise per-task for something genuinely large.
 TIMEOUT = int(os.environ.get("ZARA_CODER_TIMEOUT", "420"))
+
+#: Where an agent's deliverables are kept after its worktree is dropped.
+#: On /mnt deliberately — root is small and these accumulate.
+ARTIFACT_DIR = os.environ.get(
+    "ZARA_ARTIFACT_DIR", "/opt/zara-data/zara_artifacts")
 # Claude Code assumes 200k for an unrecognised model and grows context until
 # it hits that. super-120b is ~2-3.6s at small context and 100s+ at 130k, so
 # the assumed ceiling is far past the point the model stays usable.
@@ -183,7 +188,12 @@ async def _run_locked(task: str, profile: str) -> dict:
 
         _checks_failed = False
         # What actually changed -- ground truth, not the coder's word for it.
-        _, status_out = await _sh("git", "status", "--porcelain",
+        # -uall: without it git collapses a wholly-new directory into a
+        # single "portfolio/" entry, so the artifact save, the harness
+        # checks and the render gate all saw a path with no file suffix and
+        # skipped it — the coder built a page and nothing downstream could
+        # find it.
+        _, status_out = await _sh("git", "status", "--porcelain", "-uall",
                                   cwd=path, timeout=60)
         files = [l[3:].strip() for l in status_out.splitlines() if l.strip()]
         _, diff = await _sh("git", "diff", cwd=path, timeout=60)
@@ -264,8 +274,39 @@ async def _run_locked(task: str, profile: str) -> dict:
         except Exception as _e:  # noqa: BLE001
             logger.warning("claude_code: render gate skipped: %s", _e)
 
+        # Copy the artifacts somewhere durable BEFORE the finally below
+        # deletes the worktree. Until now `files` held paths RELATIVE to a
+        # directory that no longer exists by the time anything tried to send
+        # or preview them — which is why every page Rhea built reached Owner
+        # as prose describing a file he never received.
+        _artifacts = []
+        try:
+            # NOT `as _sh`: _sh is this module's shell runner, used for
+            # every git call in this same function. Aliasing shutil to it
+            # made _sh a function-local, so the earlier
+            # `await _sh("git","status",...)` raised UnboundLocalError and
+            # took the whole backend down to the fallback loop.
+            import shutil as _shutil
+            _keep = {".html", ".htm", ".svg", ".png", ".jpg", ".jpeg",
+                     ".gif", ".webp", ".pdf", ".md", ".csv", ".json", ".txt"}
+            _dest = Path(ARTIFACT_DIR) / (branch or "run").replace("/", "_")
+            for _f in files:
+                _src = Path(path) / _f
+                if _src.suffix.lower() not in _keep or not _src.is_file():
+                    continue
+                _dest.mkdir(parents=True, exist_ok=True)
+                _tgt = _dest / _src.name
+                _shutil.copy2(_src, _tgt)
+                _artifacts.append(str(_tgt))
+            if _artifacts:
+                logger.info("claude_code: saved %d artifact(s) to %s",
+                            len(_artifacts), _dest)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("claude_code: could not save artifacts: %s", _e)
+
         return {
             "output": out or "(no output)",
+            "artifacts": _artifacts,
             # No file changed and no explicit failure is not a success -- it
             # is the "announced it and stopped" pattern this backend exists
             # to avoid.

@@ -291,9 +291,12 @@ class CodingAgent(BaseSubAgent):
                 if _r.get("files"):
                     _out += ("\n\nchanged: " + ", ".join(_r["files"][:20])
                              + f"\nbranch: {_r.get('branch')}")
+                # files=[] was hardcoded, so the coder's deliverables never
+                # left this function — no attachment, no download link, no
+                # preview. The backend now hands back durable copies.
                 return SubAgentResult(output=_out,
                                       status=_r.get("status", "success"),
-                                      files=[])
+                                      files=_r.get("artifacts") or [])
             except Exception as _e:  # noqa: BLE001
                 logger.warning(
                     "claude_code backend failed (%s: %s) — falling back to "

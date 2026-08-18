@@ -8,6 +8,7 @@ Endpoints (all POST unless noted):
     GET /ping           — health check
 """
 import logging
+from pathlib import Path
 import threading
 from datetime import datetime
 
@@ -623,9 +624,28 @@ def _make_router() -> web.RouteTableDef:
         out = getattr(res, "output", "") or ""
         status = getattr(res, "status", "unknown")
         if data.get("deliver") and owner_id and _state.get("telethon_client"):
+            # Deliver the FILES too, with a link that renders them. This
+            # endpoint only ever sent the text, so an agent that built a page
+            # described it and handed over nothing — the same shape as the
+            # CBZ that was never sent.
+            _links = []
+            for _fp in (getattr(res, "files", None) or []):
+                try:
+                    from core import filelinks
+                    _p = filelinks.preview(_fp)
+                    if _p:
+                        _links.append(f"▶️ open: {_p}")
+                    _d = filelinks.share(_fp)
+                    if _d:
+                        _links.append(f"📎 {Path(_fp).name} — {_d}")
+                except Exception as _le:  # noqa: BLE001
+                    logger.warning("agent/run: no link for %s: %s", _fp, _le)
+            _body = f"**{agent}**\n\n{out}"
+            if _links:
+                _body += "\n\n" + "\n".join(_links)
             try:
                 await _state["telethon_client"].send_message(
-                    owner_id, f"**{agent}**\n\n{out}"[:4000])
+                    owner_id, _body[:4000])
             except Exception:
                 logger.warning("agent/run: could not deliver to telegram")
         logger.info("Webhook: agent/run %s -> %s (%d chars)",
