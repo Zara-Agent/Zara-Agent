@@ -250,6 +250,11 @@ class HiringAgent(BaseSubAgent):
         except Exception as e:
             return SubAgentResult(output=f"[error] failed to init recruiter LLM: {e}", status="error")
 
+        # Bound HERE, not at the module's other agent_loop import: that one
+        # lives in a different function, so this call raised NameError and
+        # crashed the recruiter on every model (2026-08-18 20:19).
+        from gateway.agent_loop import round_budget
+
         loop = AgentLoop(
             reg, llm,
             # self.model, not REASONING_MODEL — see ml_intern_agent: the retry

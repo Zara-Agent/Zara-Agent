@@ -126,6 +126,60 @@ def test_orchestrator_default_is_above_the_old_cap():
     assert 'round_budget("ZARA_MAX_TOOL_ROUNDS", 12)' in src
 
 
+def test_round_budget_is_in_scope_at_every_call_site():
+    """Every round_budget() call must have the name bound in an enclosing
+    scope.
+
+    THE regression: hiring_agent.py imported it in one function and called
+    it from another. The module imported fine and the file compiled fine,
+    so both of those checks passed — but a function body is not executed at
+    import time, so Myra died with NameError on her first real task and
+    Owner's resume tailoring failed on both models (2026-08-18 20:19).
+    Syntax and importability are not the same as name resolution.
+    """
+    import ast
+    root = Path(__file__).resolve().parent.parent
+    targets = ["agents/reasoning_agent.py", "agents/coding_agent.py",
+               "agents/hiring_agent.py", "agents/ml_intern_agent.py",
+               "main_v2.py", "zara_server.py", "discord_bot.py"]
+    broken = []
+    for rel in targets:
+        path = root / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text())
+        parents = {}
+        for p in ast.walk(tree):
+            for c in ast.iter_child_nodes(p):
+                parents[c] = p
+
+        def chain(n):
+            out, cur = [], parents.get(n)
+            while cur is not None:
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                    ast.Module)):
+                    out.append(cur)
+                cur = parents.get(cur)
+            return out
+
+        binds = set()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.ImportFrom) and any(
+                    a.name == "round_budget" or a.asname == "round_budget"
+                    for a in n.names):
+                c = chain(n)
+                if c:
+                    binds.add(id(c[0]))
+
+        for call in [n for n in ast.walk(tree)
+                     if isinstance(n, ast.Call)
+                     and isinstance(n.func, ast.Name)
+                     and n.func.id == "round_budget"]:
+            if not any(id(sc) in binds for sc in chain(call)):
+                broken.append(f"{rel}:{call.lineno}")
+    assert not broken, f"round_budget not in scope at: {broken}"
+
+
 def _run_all():
     fns = [(n, f) for n, f in sorted(globals().items())
            if n.startswith("test_") and callable(f)]
