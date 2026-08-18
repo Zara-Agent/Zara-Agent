@@ -72,6 +72,70 @@ def _prune(data: dict) -> dict:
             if m.get("expires", 0) > now and Path(m.get("path", "")).exists()}
 
 
+#: Types worth RENDERING rather than downloading. A .html download link is
+#: useless on a phone — it saves a file the user then cannot open. These get
+#: an extra /p/<token> link that serves inline.
+#:
+#: Everything else (.zip, .cbz, .csv, .py) stays download-only: there is
+#: nothing to look at, and a browser would either save it anyway or show
+#: garbage.
+PREVIEWABLE = {
+    ".html", ".htm", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf",
+}
+
+#: Below this, a file is a stub, not an artifact worth an extra link. Owner
+#: asked for previews on real deliverables, not on "small things"; a 200-byte
+#: placeholder html is noise in the chat.
+_MIN_PREVIEW_BYTES = 512
+
+#: Served inline, so the browser is being told to execute whatever this is.
+#: The sensitive-path guard in resolve() already applies (same token store),
+#: but inline rendering is a strictly bigger capability than download, so
+#: previews are limited to types we chose deliberately above.
+_INLINE_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+}
+
+
+def is_previewable(path) -> bool:
+    """Is this worth a render link on top of the download link?"""
+    try:
+        p = Path(path)
+        if p.suffix.lower() not in PREVIEWABLE:
+            return False
+        if _is_sensitive(p):
+            return False
+        return p.is_file() and p.stat().st_size >= _MIN_PREVIEW_BYTES
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def content_type_for(path) -> Optional[str]:
+    """Inline Content-Type, or None if this must not be served inline."""
+    return _INLINE_TYPES.get(Path(path).suffix.lower())
+
+
+def preview_url(token: str) -> str:
+    return f"{PUBLIC_BASE_URL}/p/{token}"
+
+
+def preview(path, ttl_hours: Optional[float] = None) -> Optional[str]:
+    """Register ``path`` and return a URL that RENDERS it, or None when the
+    file is not a previewable artifact."""
+    if not is_previewable(path):
+        return None
+    token = register(path, ttl_hours=ttl_hours)
+    return preview_url(token) if token else None
+
+
 def public_url(token: str) -> str:
     return f"{PUBLIC_BASE_URL}/dl/{token}"
 

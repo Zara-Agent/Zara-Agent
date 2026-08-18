@@ -1141,10 +1141,24 @@ def _builtin_skills() -> list[Skill]:
                 logger.warning(f"run_agent: failed to send file {fpath}: {fe}")
             try:
                 from core import filelinks
+                from pathlib import Path as _P
+                _name = _P(fpath).name
+                # A RENDER link first when there is something to look at.
+                # Downloading an .html on a phone saves a file the user
+                # cannot open, so every page an agent built used to arrive
+                # effectively invisible — the work was done and unseeable.
+                # filelinks.is_previewable gates this to real visual
+                # artifacts above a size floor, so a one-line config change
+                # or a .cbz does not earn an extra link.
+                purl = filelinks.preview(fpath)
+                if purl:
+                    link_lines.append(f"▶️ {_name} — open: {purl}")
                 url = filelinks.share(fpath)
                 if url:
-                    from pathlib import Path as _P
-                    link_lines.append(f"📎 {_P(fpath).name} — {url}")
+                    label = "download" if purl else _name
+                    link_lines.append(
+                        f"📎 {label} — {url}" if purl
+                        else f"📎 {_name} — {url}")
             except Exception as le:  # noqa: BLE001
                 logger.warning(f"run_agent: could not make link for {fpath}: {le}")
         if saved_rel:
