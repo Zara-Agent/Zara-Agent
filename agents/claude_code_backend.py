@@ -181,6 +181,7 @@ async def _run_locked(task: str, profile: str) -> dict:
         out = "\n".join(l for l in out.splitlines()
                         if "unrecognized_model" not in l).strip()
 
+        _checks_failed = False
         # What actually changed -- ground truth, not the coder's word for it.
         _, status_out = await _sh("git", "status", "--porcelain",
                                   cwd=path, timeout=60)
@@ -212,13 +213,42 @@ async def _run_locked(task: str, profile: str) -> dict:
                 branch, (out or "")[:200])
             out = FABRICATION_BANNER + (out or "")
 
+        # Harness-run verification. The brief asked her to paste the output
+        # of specific checks; she replied "All verification checks pass" and
+        # pasted nothing. Telling her more firmly does not fix that — the
+        # 2026-08-18 brief already said "do not claim a fix you have not
+        # run" and the next reply asserted anyway. Prompt text is the
+        # weakest layer in the stack.
+        #
+        # So we run them ourselves, on the files GIT says changed, and put
+        # the real numbers under her summary. What she claims stops
+        # mattering. A failing check also downgrades the status, so a green
+        # "success" cannot sit on top of a broken artifact.
+        try:
+            from core.artifact_checks import check_files
+            _chk = check_files([str(Path(path) / f) for f in files])
+            if _chk["checked"]:
+                _head = ("\n\n— harness checks (run by Zara, not by the agent) —\n"
+                         if not _chk["failed"] else
+                         f"\n\n⚠️ — harness checks: {_chk['failed']} FAILED "
+                         f"(run by Zara, not by the agent) —\n")
+                out = (out or "") + _head + _chk["report"]
+                if _chk["failed"]:
+                    logger.warning(
+                        "claude_code: %d harness check(s) failed on %s",
+                        _chk["failed"], branch)
+                    _checks_failed = True
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("claude_code: harness checks skipped: %s", _e)
+
         return {
             "output": out or "(no output)",
             # No file changed and no explicit failure is not a success -- it
             # is the "announced it and stopped" pattern this backend exists
             # to avoid.
-            "status": ("success" if (files or profile == "read")
-                       else "partial"),
+            "status": ("partial" if _checks_failed else
+                       ("success" if (files or profile == "read")
+                        else "partial")),
             "files": files,
             "branch": branch if files else None,
             "diff": diff[:4000],
