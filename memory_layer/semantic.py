@@ -42,6 +42,14 @@ from urllib.request import Request, urlopen
 
 logger = logging.getLogger(__name__)
 
+# Optional: the scan is a matmul and numpy does it ~60x faster. Absent
+# numpy we fall back to the pure-python dot loop below, which is correct
+# but only usable on a small index. See _scan_* for the measurement.
+try:
+    import numpy as _np
+except Exception:  # noqa: BLE001
+    _np = None
+
 EMBED_MODEL = "nomic-embed-text"
 
 
@@ -127,6 +135,8 @@ class SemanticIndex:
             texts, ollama_url=self._ollama_url, model=self._model,
             timeout=timeout))
         self._lock = threading.Lock()
+        # Cached (keys, matrix) for the numpy scan; invalidated on write.
+        self._cache: Optional[tuple] = None
         self._conn = sqlite3.connect(str(self._base / "vectors.sqlite"),
                                      check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -159,6 +169,7 @@ class SemanticIndex:
                 "INSERT OR REPLACE INTO turn_vecs (day, ts_iso, role, vec)"
                 " VALUES (?,?,?,?)", (day, ts_iso, role, blob))
             self._conn.commit()
+            self._cache = None
         return True
 
     def embed_turn_bg(self, day: str, ts_iso: str, role: str,
@@ -206,6 +217,7 @@ class SemanticIndex:
                         " (day, ts_iso, role, vec) VALUES (?,?,?,?)",
                         (*k, _normalize(v).tobytes()))
                 self._conn.commit()
+                self._cache = None
             done += len(pairs)
         return {"embedded": done, "failed": failed,
                 "skipped": len(have)}
@@ -220,14 +232,67 @@ class SemanticIndex:
 
         The query embed has a tight timeout — if the model is cold or
         slow, we return [] and recall stays keyword-only for this turn.
-        Brute-force scan: a few thousand 768-dim dots is ~ms in pure
-        python; revisit if the store grows past ~50k turns.
+        The scan is one matrix-vector product. That comment used to read
+        "a few thousand 768-dim dots is ~ms in pure python"; measured on
+        the Pi against the real index on 2026-08-18 it was **866 ms** for
+        12,612 vectors, against a 600 ms budget — so the scan, not the
+        model, is what made semantic recall unaffordable and got
+        ZARA_SEMANTIC_MEMORY switched off. (The embed call is 68 ms.)
+        numpy does the same work in single-digit ms.
+
+        The matrix is cached in memory and rebuilt only after a write.
+        At 768 dims that is ~4 MB per 1000 vectors.
         """
         try:
             qvec = self._embed([query], timeout=timeout)[0]
         except Exception:  # noqa: BLE001
             return []
         q = _normalize(qvec)
+        if _np is not None:
+            hits = self._scan_numpy(q, min_cos=min_cos)
+        else:
+            hits = self._scan_python(q, min_cos=min_cos)
+        hits.sort(key=lambda x: x[3], reverse=True)
+        return hits[:limit]
+
+    def _load_matrix(self):
+        """(keys, NxD float32 matrix) for every stored vector, cached."""
+        with self._lock:
+            if self._cache is not None:
+                return self._cache
+            rows = self._conn.execute(
+                "SELECT day, ts_iso, role, vec FROM turn_vecs").fetchall()
+        keys: list[tuple[str, str, str]] = []
+        blobs: list[bytes] = []
+        dim = None
+        for day, ts_iso, role, blob in rows:
+            d = len(blob) // 4
+            if dim is None:
+                dim = d
+            elif d != dim:
+                continue          # a stale row from another embed model
+            keys.append((day, ts_iso, role))
+            blobs.append(blob)
+        if not keys:
+            cache = ([], None)
+        else:
+            mat = _np.frombuffer(b"".join(blobs), dtype=_np.float32)
+            cache = (keys, mat.reshape(len(keys), dim))
+        with self._lock:
+            self._cache = cache
+        return cache
+
+    def _scan_numpy(self, q, *, min_cos: float):
+        keys, mat = self._load_matrix()
+        if mat is None or mat.shape[1] != len(q):
+            return []
+        sims = mat @ _np.asarray(q, dtype=_np.float32)
+        idx = _np.nonzero(sims >= min_cos)[0]
+        return [(keys[i][0], keys[i][1], keys[i][2], float(sims[i]))
+                for i in idx]
+
+    def _scan_python(self, q, *, min_cos: float):
+        """numpy-free fallback. Correct, but see the timing note above."""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT day, ts_iso, role, vec FROM turn_vecs").fetchall()
@@ -240,8 +305,7 @@ class SemanticIndex:
             cos = _dot(q, v)
             if cos >= min_cos:
                 scored.append((day, ts_iso, role, cos))
-        scored.sort(key=lambda x: x[3], reverse=True)
-        return scored[:limit]
+        return scored
 
     def count(self) -> int:
         with self._lock:

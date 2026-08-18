@@ -221,16 +221,27 @@ async def _build_gateway(client: TelegramClient) -> Gateway:
     except Exception as e:
         logger.warning(f"memory store unavailable: {e}")
 
-    # Semantic memory: embedding index (nomic-embed-text via local
-    # ollama).  New turns embed at write time (daemon thread); recall
-    # blends cosine hits in.  Gated behind ZARA_SEMANTIC_MEMORY (default
-    # OFF): the Pi's ollama is cloud-only and running a LOCAL embed model
-    # on the Pi CPU is too slow (137M model took minutes to load), so
-    # semantic was 404-spamming every turn.  Keyword recall works fine
-    # without it.  Flip ZARA_SEMANTIC_MEMORY=1 to re-enable when a fast
-    # embedder is available.
+    # Semantic memory: embedding index (nomic-embed-text via local ollama).
+    # New turns embed at write time (daemon thread); recall fuses cosine
+    # hits in (see memory_layer.fusion).
+    #
+    # This was default-OFF from the note "running a LOCAL embed model on the
+    # Pi CPU is too slow (137M model took minutes to load)". Re-measured on
+    # 2026-08-18 against the real 12.6k-vector index, that diagnosis blamed
+    # the wrong half:
+    #
+    #     embed (nomic-embed-text, warm) ....... 68 ms
+    #     cosine scan (pure-python dot loop) ... 866 ms   <-- the actual cost
+    #
+    # The scan is a matmul; numpy does it in ~5 ms (211x, bit-identical).
+    # End-to-end search() is now 101-121 ms against a 600 ms budget, so the
+    # gate defaults ON. ZARA_SEMANTIC_MEMORY=0 still turns it off.
+    #
+    # The "minutes to load" part was real but separate: nomic-embed-text had
+    # been evicted from Ollama (nothing embedded between 2026-07-29 and
+    # 2026-08-18) and every turn paid a cold pull that silently failed.
     if memory_store is not None and \
-            _os.environ.get("ZARA_SEMANTIC_MEMORY", "0") == "1":
+            _os.environ.get("ZARA_SEMANTIC_MEMORY", "1") == "1":
         try:
             from memory_layer.semantic import SemanticIndex
             memory_store.semantic = SemanticIndex(
@@ -242,6 +253,19 @@ async def _build_gateway(client: TelegramClient) -> Gateway:
             logger.warning(f"semantic index unavailable: {e}")
     else:
         logger.info("semantic memory disabled (keyword recall only)")
+
+    # MAG layer 4 (structured facts) -> the recall block. The layer existed
+    # and was written to, but recall never READ it: nothing outside the
+    # recall_facts tool ever surfaced a fact, so a stored "location:
+    # City" only reached the model if she thought to go asking.
+    # Duck-typed onto the store the same way .semantic is.
+    if memory_store is not None:
+        def _facts_provider(query, limit, chat_id, _mem=memory):
+            rows = _mem.get_facts_ranked(chat_id, query or "", limit) or []
+            return [(r.get("key"), r.get("value")) for r in rows
+                    if isinstance(r, dict)]
+        memory_store.facts_provider = _facts_provider
+        logger.info("facts provider attached to recall")
 
     try:
         from memory_layer.bootstrap import BootstrapStore

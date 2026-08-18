@@ -27,7 +27,9 @@ Algorithm:
 """
 from __future__ import annotations
 
+import datetime as _dt
 import json
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -36,6 +38,7 @@ from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 from urllib.error import URLError
 
+from . import fusion as _fusion
 from .pii import redact, scan
 from .store import IndexEntry, Store
 
@@ -77,6 +80,7 @@ def recall_for_turn(
     candidate_limit: int = 20,
     final_limit: int = 5,
     timeout_seconds: float = 0.8,
+    chat_id: Optional[int] = None,
 ) -> RecallResult:
     """Run the recall path for one user turn.
 
@@ -93,6 +97,7 @@ def recall_for_turn(
             candidate_limit=candidate_limit,
             final_limit=final_limit,
             timeout_seconds=timeout_seconds,
+            chat_id=chat_id,
             t0=t0,
         )
     except Exception:  # noqa: BLE001
@@ -110,6 +115,7 @@ def _recall_unsafe(
     final_limit: int,
     timeout_seconds: float,
     t0: float,
+    chat_id: Optional[int] = None,
 ) -> RecallResult:
     if not user_text or not user_text.strip():
         return RecallResult(entries=[], prompt_block="",
@@ -126,24 +132,40 @@ def _recall_unsafe(
     # Pull MORE than we need so the filter below still leaves enough.
     scored = store.relevance_search(" ".join(keywords),
                                     limit=max(candidate_limit, final_limit * 4))
-    # semantic blend: if a SemanticIndex is attached to the store,
-    # merge cosine hits in.  Any failure (cold model, timeout, no
-    # index) silently degrades to keyword-only.
+    # semantic arm: if a SemanticIndex is attached to the store, ask it too.
+    # Any failure (cold model, missing embedding model, timeout) degrades to
+    # keyword-only — which is exactly how semantic recall died unnoticed for
+    # the 20 days after nomic-embed-text vanished from Ollama on 2026-07-29.
+    sem_hits: list = []
     sem = getattr(store, "semantic", None)
     if sem is not None:
         try:
-            hits = sem.search(user_text, limit=final_limit * 3)
-            if hits:
-                scored = _merge_semantic(store, scored, hits)
+            sem_hits = sem.search(user_text, limit=final_limit * 3) or []
         except Exception:  # noqa: BLE001
-            pass
+            sem_hits = []
+
+    # Filter BEFORE ranking. The old order filtered after merging, so junk
+    # (self-echo, canned deflections, tool plumbing) still consumed candidate
+    # slots and could be picked by the reranker.
     scored = _filter_candidates(scored, user_text)
-    if not scored:
+
+    if _fusion_enabled():
+        top = _fuse_arms(store, scored, sem_hits, user_text,
+                         final_limit=final_limit)
+    else:
+        # Kill switch (ZARA_MAG_FUSION=0): the pre-2026-08-18 hand-tuned blend.
+        if sem_hits:
+            scored = _merge_semantic(store, scored, sem_hits)
+        top = scored[:final_limit]
+
+    if not top:
         return RecallResult(entries=[], prompt_block="",
                             duration_ms=(time.perf_counter() - t0) * 1000)
 
-    top = scored[:final_limit]
     block = render_prompt_block_rich(top)
+    facts_block = _facts_block(store, user_text, chat_id=chat_id)
+    if facts_block:
+        block = block + "\n" + facts_block
     # re-scan and redact PII in the rendered block
     scan_result = scan(block)
     if not scan_result.clean:
@@ -152,10 +174,120 @@ def _recall_unsafe(
                         duration_ms=(time.perf_counter() - t0) * 1000)
 
 
+def _fusion_enabled() -> bool:
+    """``ZARA_MAG_FUSION=0`` restores the pre-2026-08-18 blend.
+
+    Same convention as ZARA_MIDDLEWARE / ZARA_SENTINEL: a live ranking
+    change needs a switch that does not require a deploy to flip.
+    """
+    return (os.environ.get("ZARA_MAG_FUSION", "1") or "1").strip() != "0"
+
+
+def _age_days(day: str, now: Optional[_dt.date] = None) -> float:
+    """Age of a stored turn in days, from its ``YYYY-MM-DD`` day string."""
+    try:
+        d = _dt.date.fromisoformat(day)
+    except (ValueError, TypeError):
+        return 0.0
+    today = now or _dt.date.today()
+    return max(0.0, float((today - d).days))
+
+
+def _fuse_arms(
+    store, scored: list, sem_hits: list, user_text: str, *, final_limit: int,
+) -> list:
+    """Rank the keyword and vector arms with the MAG fusion stage.
+
+    Returns the same ``[(entry, content, score)]`` shape the renderer wants,
+    so this is a drop-in for the old ``_merge_semantic`` + slice.
+    """
+    key_of = lambda e: (e.day, e.ts_iso, e.role)  # noqa: E731
+
+    contents: dict = {}
+    entries: dict = {}
+    ages: dict = {}
+
+    kw_ranked: list = []
+    for entry, content, _score in scored:
+        k = key_of(entry)
+        if k in entries:
+            continue
+        entries[k], contents[k], ages[k] = entry, content, _age_days(entry.day)
+        kw_ranked.append(k)
+
+    vec_ranked: list = []
+    for day, ts_iso, role, _cos in sem_hits:
+        k = (day, ts_iso, role)
+        if k not in entries:
+            # Only the vector arm found it — hydrate it, and run it through
+            # the same filter the keyword candidates got.
+            entry = store.get_entry(day, ts_iso, role)
+            if entry is None:
+                continue
+            content = store.get_content(day, ts_iso, role)
+            if not content:
+                continue
+            kept = _filter_candidates([(entry, content, 0.0)], user_text)
+            if not kept:
+                continue
+            entries[k], contents[k], ages[k] = entry, content, _age_days(day)
+        vec_ranked.append(k)
+
+    arms = {}
+    if kw_ranked:
+        arms["keyword"] = kw_ranked
+    if vec_ranked:
+        arms["vector"] = vec_ranked
+    if not arms:
+        return []
+
+    hits = _fusion.fuse(
+        _fusion.FusionInput(ranked=arms, contents=contents, ages_days=ages),
+        limit=final_limit,
+    )
+    return [(entries[h.key], contents[h.key], h.score) for h in hits]
+
+
+def _facts_block(store, user_text: str, *, limit: int = 3,
+                 chat_id: Optional[int] = None) -> str:
+    """Render the structured-fact layer (MAG layer 4) as its own section.
+
+    Facts are rendered separately from recalled turns rather than merged
+    into them: a curated ``location: City`` is a different KIND of claim
+    from "a chat message", and collapsing the two invites her to
+    quote an old conversation as though it were an established fact.
+
+    Wired by attaching a ``facts_provider(query, limit, chat_id)`` returning
+    ``[(key, value)]`` to the store, the same duck-typed way
+    ``store.semantic`` is attached. Absent provider, no chat_id, or any
+    failure means no block — facts are per-chat, so without a chat_id there
+    is nothing correct to show.
+    """
+    provider = getattr(store, "facts_provider", None)
+    if provider is None or chat_id is None:
+        return ""
+    try:
+        facts = provider(user_text, limit, chat_id) or []
+    except Exception:  # noqa: BLE001
+        return ""
+    rows = [(k, v) for k, v in facts if k and v][:limit]
+    if not rows:
+        return ""
+    lines = ["## Facts on file", ""]
+    lines += [f"- **{k}**: {v}" for k, v in rows]
+    return "\n".join(lines) + "\n"
+
+
 def _merge_semantic(
     store, scored: list, hits: list,
 ) -> list:
     """Blend semantic cosine hits into the keyword-scored list.
+
+    SUPERSEDED by memory_layer.fusion (2026-08-18); reachable only via
+    ``ZARA_MAG_FUSION=0``. Kept as a rollback path, not as the design —
+    the hand-tuned 2.5 below is precisely the scale-coupling that RRF
+    exists to remove, and it silently re-weights itself whenever bm25
+    scaling drifts.
 
     Scale: keyword scores land roughly in 0..4 (3×coverage − bm25 +
     recency).  Cosine on nomic-embed runs ~0.45 (vaguely related) to

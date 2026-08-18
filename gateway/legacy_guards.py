@@ -92,6 +92,100 @@ DIAGNOSTIC_RX = re.compile(
     re.IGNORECASE,
 )
 
+#: An explicit "you do it" from Owner. BOTH delegation guards stand down on
+#: this, and it outranks every other signal including a builder tool.
+#:
+#: Needed because WORK_REQUEST_RX's very first alternative is "write", so
+#: "write it yourself" MATCHED the delegate-to-the-coder cue — the trigger
+#: word was also the escape phrase, and the instruction could not be obeyed.
+#: Observed twice in a row, 2026-08-18 04:44 and 04:45: Owner asked her to
+#: write it herself and got "On it — handing this to Rhea" both times.
+#:
+#: Standing down is the safe direction: the worst case is that she answers
+#: inline, which is what was asked for.
+SELF_DIRECTIVE_RX = re.compile(
+    r"\b(your\s?self|ur\s?self|"
+    r"you (?:do|write|make|build|handle|answer|fix) (?:it|this|that)|"
+    r"do(?:n'?t| not) delegate|no delegation|without delegating|"
+    r"do(?:n'?t| not) (?:hand|pass) (?:it|this|that) (?:off|on|over|to)|"
+    r"khud\s?(?:se\s?)?(?:karo|kar|karna|likho|likh|likhna|banao|bana)|"
+    r"tum\s?khud|tu\s?khud|khudse)\b",
+    re.IGNORECASE,
+)
+
+#: The structured text-reply wrapper built by main_v2.py::_resolve_reply_context.
+_REPLY_WRAPPER_RX = re.compile(
+    r"Their new message is:\s*(.*?)(?:\n\nThe earlier message shows|\Z)",
+    re.DOTALL,
+)
+
+
+def _strip_media_preamble(text: str) -> str:
+    r"""Drop a leading ``[...]`` pipeline preamble, counting bracket depth.
+
+    Every media path in main_v2.py / handlers.py prepends a bracketed
+    instruction block ahead of what Owner actually typed — file, photo,
+    voice, video, reel, sticker and save-video all share the shape
+    ``[ ...our instructions... ]\n\n{his text}``.
+
+    Depth-counting rather than a regex because those preambles embed free
+    text (vision descriptions, voice transcripts, file captions) that can
+    itself contain brackets and blank lines, so neither a greedy nor a
+    non-greedy ``\[.*\]`` cut is safe. Loops because handlers.py can stack
+    a reply preamble and a sticker preamble in one message.
+    """
+    out = text
+    for _ in range(4):              # bounded; preambles never nest deeper
+        s = out.lstrip()
+        if not s.startswith("["):
+            break
+        depth, close = 0, -1
+        for i, ch in enumerate(s):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    close = i
+                    break
+        if close == -1:
+            # Unbalanced — a stray "[" inside a caption. Fall back to the
+            # first "]" that ends a paragraph; if there is none, keep the
+            # text rather than guessing.
+            m = re.search(r"\]\s*\n\n", s)
+            if not m:
+                break
+            close = m.start()
+        out = s[close + 1:]
+    return out
+
+
+def extract_user_message(text: str) -> str:
+    """Return only what Owner actually TYPED.
+
+    Strips the scaffolding we inject ourselves — the structured reply
+    wrapper, any bracketed media preamble, and the ``> `` quote markers —
+    so the delegation guards can never match a work verb that WE wrote.
+
+    This is the whole of bug 1: a file reply injects "To use/read/analyze
+    it, call download_media ...", ``analy[sz]e`` is in WORK_REQUEST_RX, and
+    so a bare "a chat message" on a file reply spawned Sia (2026-08-18 04:46).
+    The text-reply wrapper was already stripped for exactly this reason;
+    the media preambles never were.
+
+    Idempotent — safe to call on already-extracted text.
+    """
+    if not text:
+        return ""
+    out = text
+    m = _REPLY_WRAPPER_RX.search(out)
+    if m:
+        out = m.group(1)
+    out = _strip_media_preamble(out)
+    out = re.sub(r"^\s*>\s?", "", out, flags=re.MULTILINE)
+    return out.strip()
+
+
 # Tools that mean "this turn scheduled work for later" — neither guard
 # should fire an immediate run on top of one of these.
 HANDLED_TOOLS = {
@@ -152,10 +246,16 @@ def pre_engine(
 
     if ((memory_store is not None and recall_fn is not None)):
         try:
-            rr = recall_fn(
-                memory_store, text,
-                ollama_url=getattr(getattr(session, "_owner_config", None), "ollama_url", None),
-            )
+            _url = getattr(getattr(session, "_owner_config", None),
+                           "ollama_url", None)
+            try:
+                rr = recall_fn(memory_store, text, ollama_url=_url,
+                               chat_id=chat_id)
+            except TypeError:
+                # An injected recall_fn (tests, or an older signature) that
+                # does not know about chat_id. Facts need it; recall does
+                # not, so degrade rather than lose the whole recall block.
+                rr = recall_fn(memory_store, text, ollama_url=_url)
             if rr.prompt_block and hasattr(session, "set_extra"):
                 session.set_extra("memory_recall", rr.prompt_block)
         except Exception as e:
@@ -180,6 +280,13 @@ async def enforce_claimed_delegation(
     if "run_agent" in tool_names:
         return False
     if tool_names & HANDLED_TOOLS:
+        return False
+
+    # She must not sneak the hand-off back in by narrating one, either.
+    if SELF_DIRECTIVE_RX.search(extract_user_message(user_text or "")):
+        logger.info(
+            f"delegation guard: standing down, Owner asked her to do it "
+            f"herself for chat {chat_id}")
         return False
 
     text = getattr(result, "assistant_text", "") or ""
@@ -246,18 +353,34 @@ async def enforce_work_delegation(
     # rounds on read_file and returned nothing, while the coder (which has
     # repo_map, the tool built for exactly this) was never asked.
     did_build = bool(tool_names & BUILDER_TOOLS)
-    _txt = user_text or ""
-    work_shaped = bool(WORK_REQUEST_RX.search(_txt)
-                       or DIAGNOSTIC_RX.search(_txt))
+    # Scan ONLY what Owner typed. Everything we inject around it — the
+    # reply wrapper, the media preambles — is our own prose and is full of
+    # work verbs; matching it delegated on trivial acks. See
+    # extract_user_message.
+    scan_txt = extract_user_message(user_text or "")
+    # An explicit "write it yourself" outranks every other signal, builder
+    # tool included: he asked her to do it herself, so let her.
+    if SELF_DIRECTIVE_RX.search(scan_txt):
+        logger.info(
+            f"work-delegation guard: standing down, Owner asked her to do "
+            f"it herself ({scan_txt[:60]!r}) for chat {chat_id}")
+        return False
+    work_shaped = bool(WORK_REQUEST_RX.search(scan_txt)
+                       or DIAGNOSTIC_RX.search(scan_txt))
     if not (did_build or work_shaped):
         return False
-    agent = infer_agent_from_task(user_text) or "coder"
+    # Infer from the extracted text too: the preamble's own words skewed
+    # routing ("analyze" in the file-reply preamble is why 04:46 went to
+    # the reasoner rather than anywhere sensible).
+    agent = infer_agent_from_task(scan_txt) or infer_agent_from_task(user_text) or "coder"
     skill = gateway.registry.get("run_agent")
     if skill is None:
         return False
     task = gateway._compose_delegation_task(user_text, chat_id)
+    _why = ("used a builder tool itself" if did_build
+            else "answered a work request inline")
     logger.info(
-        f"work-delegation guard: gemma used a builder tool itself "
+        f"work-delegation guard: orchestrator {_why} "
         f"instead of delegating — routing to '{agent}' for chat {chat_id}")
     await skill.call({"agent_name": agent, "task": task}, ctx=ctx)
     # Lie suppression: replace the false "I did it" with an honest hand-off.
