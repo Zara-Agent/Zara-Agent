@@ -241,6 +241,29 @@ async def _run_locked(task: str, profile: str) -> dict:
         except Exception as _e:  # noqa: BLE001
             logger.warning("claude_code: harness checks skipped: %s", _e)
 
+        # Render gate. The structural checks above cannot see a page: the
+        # 2026-08-19 portfolio was well-formed, balanced, and completely
+        # blank because its script hid every section and never revealed
+        # them. This loads the page in a real browser, lets the JS settle,
+        # scrolls it, and asks the DOM how much text is actually visible.
+        # Inconclusive (no driver) never fails a delivery.
+        try:
+            from core import render_check as _rc
+            if _rc.available():
+                for _f in files:
+                    if Path(_f).suffix.lower() not in (".html", ".htm"):
+                        continue
+                    _v = _rc.check(Path(path) / _f)
+                    if not _v["conclusive"]:
+                        continue
+                    out = (out or "") + "\n  " + _rc.describe(_v)
+                    if not _v["ok"]:
+                        logger.warning("claude_code: render gate FAILED on %s: %s",
+                                       _f, _v["reason"])
+                        _checks_failed = True
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("claude_code: render gate skipped: %s", _e)
+
         return {
             "output": out or "(no output)",
             # No file changed and no explicit failure is not a success -- it
