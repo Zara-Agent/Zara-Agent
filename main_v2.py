@@ -714,6 +714,22 @@ async def run():
         register_self_fix(gw.registry, gw)
     except Exception as _e:
         logger.warning("self_fix unavailable: %s", _e)
+    # A real browser. She could already FETCH a page but not RENDER one, so
+    # anything client-rendered came back as an empty shell she then reported
+    # as the content. Registers nothing when no browser is installed.
+    try:
+        # Skill imported HERE: main_v2 only imports CallContext at module
+        # level, so referencing Skill would NameError at runtime while still
+        # compiling cleanly — the same trap as the round_budget scope bug.
+        from gateway.skill import Skill as _Skill
+        from tools.browser_tools import build_skills as _browser_skills
+        _bs = _browser_skills(_Skill)
+        for _sk in _bs:
+            gw.registry.add(_sk)
+        if _bs:
+            logger.info("browser skills registered (%d)", len(_bs))
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("browser skills unavailable: %s", _e)
     try:
         import code_graph
         code_graph.register(gw)
