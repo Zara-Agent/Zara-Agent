@@ -1097,7 +1097,14 @@ def _builtin_skills() -> list[Skill]:
                 pet = canonical
             content = (f"[{pet} ({canonical}) finished a delegated task]\n"
                        f"task: {task}\n\n{body}")
-            store.append_turn(day, ts_iso, "assistant", content)
+            from memory_layer.provenance import SourceClass
+            # EXTERNAL_TOOL, not AGENT_AUTHORED: a sub-agent report is
+            # external content wearing an agent's voice. Rhea/Zoya output
+            # routinely embeds scraped pages, search results and API
+            # responses verbatim, and this row is rehydrated into a later
+            # prompt as though Zara had said it.
+            store.append_turn(day, ts_iso, "assistant", content,
+                              source_class=SourceClass.EXTERNAL_TOOL)
             logger.info(
                 f"run_agent: saved {canonical} result to memory ({len(body)} chars)")
         except Exception as e:

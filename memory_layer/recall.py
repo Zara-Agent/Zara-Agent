@@ -39,6 +39,7 @@ from urllib.request import Request, urlopen
 from urllib.error import URLError
 
 from . import fusion as _fusion
+from .provenance import coerce as _coerce_sc, label as _sc_label
 from .pii import redact, scan
 from .store import IndexEntry, Store
 
@@ -513,7 +514,15 @@ def render_prompt_block_rich(
         body = " ".join((content or e.preview).split())
         if len(body) > max_chars_per_entry:
             body = body[: max_chars_per_entry - 1] + "…"
-        lines.append(f"- **{e.day} {time_part}** {e.role}: {body}")
+        # Provenance marker for UNTRUSTED classes only (external tool /
+        # sub-agent output, and the pre-2026-08-18 backlog whose origin was
+        # never recorded). Marking every line would cost ~40 tokens a recall
+        # for no signal; an unmarked line IS the ordinary-conversation case.
+        # Without this the model cannot tell its own words from a web page a
+        # sub-agent pasted in — see memory_layer/provenance.py.
+        mark = _sc_label(_coerce_sc(getattr(e, "source_class", None)))
+        tag = f" _({mark})_" if mark else ""
+        lines.append(f"- **{e.day} {time_part}** {e.role}:{tag} {body}")
     return "\n".join(lines) + "\n"
 
 

@@ -40,6 +40,9 @@ from .paths import index_path, memory_dir, day_path
 # public types
 # ---------------------------------------------------------------------------
 
+from .provenance import SourceClass, coerce as _coerce_sc
+
+
 @dataclass(frozen=True)
 class IndexEntry:
     day: str               # "2026-06-04"
@@ -48,6 +51,25 @@ class IndexEntry:
     start_line: int        # 1-based
     end_line: int          # inclusive
     preview: str           # first ~80 chars of content (single line)
+    #: Provenance. Last field with a default so every existing
+    #: ``IndexEntry(*row)`` call site keeps working; queries append
+    #: source_class at the END of their SELECT list to match.
+    #: "unknown" (not a trusted class) for turns written before
+    #: provenance existed — see memory_layer/provenance.py.
+    source_class: str = SourceClass.UNKNOWN.value
+
+    def __post_init__(self) -> None:
+        """Normalise the column at the boundary.
+
+        Rows written before 2026-08-18 hold NULL, which arrives here as
+        None through ``IndexEntry(*row)``. Leaving it None would make every
+        consumer repeat the same ``or "unknown"`` dance and would let a
+        truthiness check read a legacy row as "no provenance problem".
+        Coercing once here means the invariant holds everywhere: this field
+        is always one of provenance.VALID.
+        """
+        object.__setattr__(self, "source_class",
+                           _coerce_sc(self.source_class).value)
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +132,18 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_turns_ts
                     ON turns(ts);
             """)
+            # Provenance column, added 2026-08-18. ALTER ... ADD COLUMN is
+            # O(1) in sqlite and backward compatible: older code that does
+            # not select it is unaffected, and rows written before today
+            # read back NULL -> SourceClass.UNKNOWN. Deliberately NOT
+            # back-filled from role: guessing would manufacture evidence,
+            # and "assistant" is exactly the label that conflates Zara's
+            # own words with sub-agent and scraped content.
+            cols = {r[1] for r in self._conn.execute(
+                "PRAGMA table_info(turns)")}
+            if "source_class" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE turns ADD COLUMN source_class TEXT")
             if self._has_fts5:
                 self._conn.executescript("""
                     CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts
@@ -154,7 +188,9 @@ class Store:
                 fh.close()
 
     def append_turn(self, day: str, ts_iso: str, role: str,
-                    content: str) -> IndexEntry:
+                    content: str,
+                    source_class: "str | SourceClass | None" = None,
+                    ) -> IndexEntry:
         """Append a turn to ``<day>.md`` and add a row to the index.
 
         Idempotency: if the same ``(day, ts_iso, role)`` triple is
@@ -165,12 +201,24 @@ class Store:
         The idempotency check and the write happen under the same locks,
         so two processes racing the same turn can't both get past the
         check and double-append it.
+
+        ``source_class`` records where the content came from. Omitting it
+        falls back to ``provenance.for_role`` (user -> user_input,
+        assistant -> agent_authored), which is right for a plain chat turn
+        and WRONG for a sub-agent report — those call sites pass
+        EXTERNAL_TOOL explicitly. The fallback exists so an unconverted
+        caller degrades to today's behaviour rather than writing a
+        confident lie into the column.
         """
+        from .provenance import for_role as _for_role
+        sc = (_coerce_sc(source_class) if source_class is not None
+              else _for_role(role)).value
         block = render_turn_block(ts_iso, role, content)
         fpath = day_path_for(self._base, day)
         with self._lock, self._append_flock():
             existing = self._conn.execute(
-                "SELECT day, ts_iso, role, start_line, end_line, preview"
+                "SELECT day, ts_iso, role, start_line, end_line, preview,"
+                " source_class"
                 "  FROM turns WHERE day=? AND ts_iso=? AND role=? LIMIT 1",
                 (day, ts_iso, role),
             ).fetchone()
@@ -196,9 +244,11 @@ class Store:
             preview = _preview(content)
             self._conn.execute(
                 "INSERT INTO turns"
-                "  (day, ts, ts_iso, role, start_line, end_line, preview)"
-                " VALUES (?,?,?,?,?,?,?)",
-                (day, ts_epoch, ts_iso, role, start_line, end_line, preview),
+                "  (day, ts, ts_iso, role, start_line, end_line, preview,"
+                "   source_class)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (day, ts_epoch, ts_iso, role, start_line, end_line, preview,
+                 sc),
             )
             if self._has_fts5:
                 self._conn.execute(
@@ -216,6 +266,7 @@ class Store:
         return IndexEntry(
             day=day, ts_iso=ts_iso, role=role,
             start_line=start_line, end_line=end_line, preview=preview,
+            source_class=sc,
         )
 
     # ── reads ─────────────────────────────────────────────────────────────
@@ -243,13 +294,15 @@ class Store:
         with self._lock:
             if day:
                 rows = self._conn.execute(
-                    "SELECT day, ts_iso, role, start_line, end_line, preview"
+                    "SELECT day, ts_iso, role, start_line, end_line, preview,"
+                " source_class"
                     "  FROM turns WHERE day=? ORDER BY ts",
                     (day,),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT day, ts_iso, role, start_line, end_line, preview"
+                    "SELECT day, ts_iso, role, start_line, end_line, preview,"
+                " source_class"
                     "  FROM turns ORDER BY ts",
                 ).fetchall()
         for r in rows:
@@ -258,7 +311,8 @@ class Store:
     def get_entry(self, day: str, ts_iso: str, role: str) -> Optional[IndexEntry]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT day, ts_iso, role, start_line, end_line, preview"
+                "SELECT day, ts_iso, role, start_line, end_line, preview,"
+                " source_class"
                 "  FROM turns WHERE day=? AND ts_iso=? AND role=? LIMIT 1",
                 (day, ts_iso, role),
             ).fetchone()
@@ -394,7 +448,8 @@ class Store:
         fts_query = " ".join(tokens)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT t.day, t.ts_iso, t.role, t.start_line, t.end_line, t.preview"
+                "SELECT t.day, t.ts_iso, t.role, t.start_line, t.end_line,"
+                " t.preview, t.source_class"
                 "  FROM turns_fts f JOIN turns t"
                 "    ON f.day = t.day AND f.ts_iso = t.ts_iso AND f.role = t.role"
                 " WHERE turns_fts MATCH ?"
@@ -411,7 +466,8 @@ class Store:
             where_parts.append("preview LIKE ?")
             params.append(f"%{t}%")
         sql = (
-            "SELECT day, ts_iso, role, start_line, end_line, preview"
+            "SELECT day, ts_iso, role, start_line, end_line, preview,"
+                " source_class"
             "  FROM turns WHERE " + " AND ".join(where_parts) +
             " ORDER BY ts DESC LIMIT ?"
         )
@@ -443,7 +499,8 @@ class Store:
             with self._lock:
                 rows = self._conn.execute(
                     "SELECT t.day, t.ts_iso, t.role, t.start_line,"
-                    "       t.end_line, t.preview, f.content, t.ts,"
+                    "       t.end_line, t.preview, t.source_class,"
+                    "       f.content, t.ts,"
                     "       bm25(turns_fts) AS rank"
                     "  FROM turns_fts f JOIN turns t"
                     "    ON f.day = t.day AND f.ts_iso = t.ts_iso"
@@ -455,8 +512,8 @@ class Store:
             now = datetime.now(timezone.utc).timestamp()
             scored: list[tuple[IndexEntry, str, float]] = []
             for r in rows:
-                entry = IndexEntry(*r[:6])
-                content, ts, rank = r[6], r[7], r[8]
+                entry = IndexEntry(*r[:7])
+                content, ts, rank = r[7], r[8], r[9]
                 # Three signals, weighted:
                 #   coverage — fraction of distinct query tokens present.
                 #     The main signal: bm25's IDF degenerates to ~0 on a
@@ -481,7 +538,8 @@ class Store:
         with self._lock:
             where = " OR ".join("preview LIKE ?" for _ in tokens)
             rows = self._conn.execute(
-                "SELECT day, ts_iso, role, start_line, end_line, preview"
+                "SELECT day, ts_iso, role, start_line, end_line, preview,"
+                " source_class"
                 f"  FROM turns WHERE {where} ORDER BY ts DESC LIMIT ?",
                 [f"%{t}%" for t in tokens] + [limit * 3],
             ).fetchall()
