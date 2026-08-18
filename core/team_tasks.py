@@ -59,7 +59,16 @@ def _conn() -> sqlite3.Connection:
         " status TEXT NOT NULL DEFAULT 'queued',"
         " result TEXT,"
         " created REAL NOT NULL,"
-        " updated REAL NOT NULL)")
+        " updated REAL NOT NULL,"
+        # How many times this task has been STARTED. _requeue_stale hands a
+        # killed run back to the queue, so without a ceiling a task that
+        # takes the process down with it requeues forever and the bot
+        # crash-loops on it. O(1) ALTER for existing DBs.
+        " attempts INTEGER NOT NULL DEFAULT 0)")
+    cols = {r[1] for r in c.execute("PRAGMA table_info(tasks)")}
+    if "attempts" not in cols:
+        c.execute("ALTER TABLE tasks ADD COLUMN attempts INTEGER NOT NULL"
+                  " DEFAULT 0")
     return c
 
 
@@ -107,11 +116,38 @@ def status_text() -> str:
     return "\n".join(lines)
 
 
+#: How many times a task may be STARTED before we stop retrying it.
+#: A task that kills the process gets handed straight back to the queue by
+#: _requeue_stale, so without this the bot crash-loops on one poisoned row.
+MAX_ATTEMPTS = int(os.environ.get("ZARA_TASK_MAX_ATTEMPTS", "3") or 3)
+
+
 def _requeue_stale(c: sqlite3.Connection) -> None:
-    """A 'running' row older than 30min means a restart killed the run."""
+    """A 'running' row older than 30min means a restart killed the run.
+
+    Retry it — that is the whole point of a durable queue — but only up to
+    MAX_ATTEMPTS. Past that the task is marked failed with an honest reason
+    instead of being retried into a loop, because a task that has already
+    died three times is not going to succeed on the fourth and is much more
+    likely to be the thing doing the killing.
+    """
+    cutoff = time.time() - 1800
+    dead = c.execute(
+        "SELECT id, attempts FROM tasks WHERE status='running' AND updated < ?"
+        " AND attempts >= ?", (cutoff, MAX_ATTEMPTS)).fetchall()
+    for tid, attempts in dead:
+        c.execute(
+            "UPDATE tasks SET status='failed', result=?, updated=? WHERE id=?",
+            (f"[error] interrupted {attempts} times without finishing — not "
+             f"retried again. Re-queue it manually if you still want it.",
+             time.time(), tid))
+    if dead:
+        logger.warning("team_tasks: giving up on %d task(s) after %d attempts: %s",
+                       len(dead), MAX_ATTEMPTS, [t for t, _ in dead])
     n = c.execute(
         "UPDATE tasks SET status='queued', updated=? WHERE status='running'"
-        " AND updated < ?", (time.time(), time.time() - 1800)).rowcount
+        " AND updated < ? AND attempts < ?",
+        (time.time(), cutoff, MAX_ATTEMPTS)).rowcount
     if n:
         logger.info(f"team_tasks: re-queued {n} stale running task(s)")
 
@@ -129,7 +165,8 @@ async def tick(gateway) -> str:
         if row is None:
             return "idle"
         tid, task, agent, chat_id = row
-        c.execute("UPDATE tasks SET status='running', updated=? WHERE id=?",
+        c.execute("UPDATE tasks SET status='running', updated=?,"
+                  " attempts=attempts+1 WHERE id=?",
                   (time.time(), tid))
 
     import importlib

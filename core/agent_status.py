@@ -204,8 +204,14 @@ def reclaim_orphans() -> list:
         return []
 
 
-def describe_orphans(orphans: list) -> str:
+def describe_orphans(orphans: list, requeued: list | None = None) -> str:
     """One message telling Owner what a restart cut off, in Zara's voice.
+
+    ``requeued`` is the team_tasks ids that were handed back to the durable
+    queue. The distinction is the whole point of the message: "it died" and
+    "it died and is already running again" call for very different replies
+    from him, and collapsing them would leave him re-asking for work that
+    is in flight.
 
     Empty string when nothing was lost, so the caller can send-or-skip on
     the return value alone.
@@ -226,7 +232,14 @@ def describe_orphans(orphans: list) -> str:
         lines.append(f"\n• <b>{who}</b>{ago}: {task[:160] or '(no task text)'}")
     if n > 5:
         lines.append(f"\n…aur {n - 5} aur")
-    lines.append("\n\nbol, koi dobara chalau?")
+    if requeued:
+        lines.append(
+            f"\n\n✅ {len(requeued)} dobara queue kar diya — apne aap chalega, "
+            f"result yahin aayega.")
+        if len(requeued) < n:
+            lines.append(" baaki ke liye bol, chalau?")
+    else:
+        lines.append("\n\nbol, koi dobara chalau?")
     return "".join(lines)
 
 

@@ -2079,19 +2079,46 @@ async def run():
     try:
         from core import agent_status as _as
         _orphans = _as.reclaim_orphans()
-        _note = _as.describe_orphans(_orphans)
-        if _note:
+        if _orphans:
+            # Re-queue, don't just mourn. run_agent spawns an in-memory
+            # asyncio task, so an interrupted delegation is simply gone --
+            # but core.team_tasks is a sqlite-backed queue that already
+            # survives restarts (cron drains it @every 1m, and its own
+            # _requeue_stale hands back rows a crash left 'running'). So the
+            # durable path already existed; run_agent just never used it.
+            # Hand the orphan over rather than building a second resume
+            # mechanism that would need its own retry ceiling and its own
+            # bugs. Retries are bounded by team_tasks.MAX_ATTEMPTS.
+            _resume = (_os.environ.get("ZARA_RESUME_JOBS", "1") or "1") != "0"
+            _requeued = []
+            if _resume:
+                from core import team_tasks as _tt
+                for _r in _orphans:
+                    _task = (_r.get("task") or "").strip()
+                    # Skip the ones we cannot honestly re-run: no task text
+                    # means nothing to hand the agent.
+                    if not _task:
+                        continue
+                    try:
+                        _tid, _pos = _tt.enqueue(
+                            _task, _r.get("agent") or "auto", _r.get("chat_id"))
+                        _requeued.append((_r, _tid, _pos))
+                    except Exception as _e:                    # noqa: BLE001
+                        logger.warning("restart: could not re-queue %s: %s",
+                                       _r.get("agent"), _e)
+            _note = _as.describe_orphans(
+                _orphans, requeued=[t for _, t, _p in _requeued])
             _targets = {r.get("chat_id") for r in _orphans if r.get("chat_id")}
             if not _targets and ALLOWED_CHAT_IDS:
                 _targets = {ALLOWED_CHAT_IDS[0]}
             for _cid in _targets:
                 try:
                     await client.send_message(int(_cid), _note, parse_mode="html")
-                    logger.info("restart: reported %d interrupted run(s) to %s",
-                                len(_orphans), _cid)
                 except Exception as _e:
                     logger.warning("restart: could not report orphans to %s: %s",
                                    _cid, _e)
+            logger.info("restart: %d interrupted run(s), %d re-queued",
+                        len(_orphans), len(_requeued))
     except Exception as _e:                                    # noqa: BLE001
         logger.warning("restart reconciliation skipped: %s", _e)
 
