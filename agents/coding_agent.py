@@ -142,6 +142,16 @@ def _ran_verification(result) -> bool:
     return False
 
 
+def _claims_work(result) -> bool:
+    """Does the reply assert an edit or a verification happened?
+
+    Shared with claude_code_backend via agents.fabrication so the two coder
+    backends cannot drift on what counts as a claim.
+    """
+    from agents.fabrication import claims_work as _cw
+    return _cw(getattr(result, "assistant_text", "") or "")
+
+
 def _made_edits(result) -> bool:
     """True if the coder used an edit/write tool this turn (i.e. there's
     something to verify). A read-only/answer task makes no edits."""
@@ -374,10 +384,26 @@ class CodingAgent(BaseSubAgent):
             # nudge below is for.  Skipping the nudge in that case was the
             # second half of the 2026-08-03 silent-success bug: 0 files +
             # 1 error + max-rounds, verify_passes never incremented.
-            if (ran_ok and not had_errors) or (not edited and not had_errors):
+            claims = _claims_work(result)
+            # "no edits + no errors" only means "read-only task, nothing to
+            # verify" when the reply ALSO doesn't claim it changed something.
+            # Without that clause this was the fabrication exit: claim the
+            # fix, make no edit, break, return status="success".
+            if (ran_ok and not had_errors) or (
+                    not edited and not had_errors and not claims):
                 break
             verify_passes += 1
-            if ran_ok and had_errors:
+            if not edited and claims:
+                nudge = (
+                    "STOP. You did NOT call a single edit tool this turn, so "
+                    "you have not changed any file, and you did not run "
+                    "anything, so you have not verified anything either — "
+                    "your reply claims otherwise. If the task needs a change, "
+                    "make it NOW with write_file/edit_file and then verify it "
+                    "with run_command. If it genuinely needs no change, say "
+                    "so plainly and do NOT claim you fixed, changed, ran or "
+                    "verified anything.")
+            elif ran_ok and had_errors:
                 nudge = (
                     "Some of your tool calls errored or you ran out of rounds. "
                     "Find what's still broken, fix it, and re-run the "
@@ -496,7 +522,21 @@ class CodingAgent(BaseSubAgent):
                 "run within the verify budget — treat it as unverified and "
                 "check before relying on it."
             )
-        status = "success" if verified or not edited else "partial"
+        # A no-edit turn used to be "success" unconditionally, so a coder
+        # that claimed a fix it never made reported success to Owner. If it
+        # STILL claims work after the verify passes and no file was touched,
+        # the claim is false: say so, in place, and don't call it success.
+        fabricated = (not edited) and not written and _claims_work(result)
+        if fabricated:
+            logger.warning(
+                "coding_agent: reply claims work but ZERO edits were made "
+                "(chat=%s): %r", chat_id, out[:200])
+            out = (
+                "⚠️ I did NOT change any file — nothing was fixed and nothing "
+                "was verified. My summary below is not backed by any edit or "
+                "run, so treat it as wrong:\n\n" + out)
+        status = ("partial" if fabricated
+                  else ("success" if verified or not edited else "partial"))
         # Attach the files the coder produced so they're delivered (download
         # links / native attachments), not just named.
         import os as _os

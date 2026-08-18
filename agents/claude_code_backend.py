@@ -22,6 +22,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+
+from agents.fabrication import (  # noqa: E402
+    FABRICATION_BANNER, claims_work,
+)
 import os
 import shutil
 import time
@@ -193,6 +197,21 @@ async def _run_locked(task: str, profile: str) -> dict:
         ms = int((time.perf_counter() - started) * 1000)
         logger.info("claude_code: %d file(s) changed on %s in %dms",
                     len(files), branch, ms)
+
+        # Fabrication gate. `files` is git ground truth for this worktree, so
+        # "zero changed" is not a guess. status was already downgraded to
+        # "partial" below, but the OUTPUT was handed back verbatim -- so a
+        # reply reading "Fixed the add() function ... Verified by running the
+        # script, which prints 'OK add(2,3)=5'" reached Owner unmarked while
+        # the file was untouched (coder eval, 2026-08-18, reproduced twice).
+        # A wrong status is survivable; a confident wrong ANSWER is not.
+        if not files and profile != "read" and claims_work(out):
+            logger.warning(
+                "claude_code: reply claims work but git shows 0 changed "
+                "files on %s -- prefixing the correction. reply=%r",
+                branch, (out or "")[:200])
+            out = FABRICATION_BANNER + (out or "")
+
         return {
             "output": out or "(no output)",
             # No file changed and no explicit failure is not a success -- it
