@@ -2067,6 +2067,18 @@ async def run():
     print("║  Use /v2status   to see the gateway's registry            ║")
     print("╚════════════════════════════════════════════════════════════╝")
 
+    # ── MCP client ──────────────────────────────────────────────────────
+    # Zara has served MCP since the start but could never consume it. Each
+    # configured server's tools are discovered here and registered as normal
+    # gateway Skills, so the registry, the long-tail promotion and the
+    # honesty gates all treat them like her own. Absent config = no cost.
+    # Held on the gateway so the sessions stay open for the process life.
+    try:
+        from core import mcp_client as _mcp
+        gw._mcp_client = await _mcp.attach(gw)
+    except Exception as _e:                                    # noqa: BLE001
+        logger.warning("mcp client: attach skipped: %s", _e)
+
     # ── restart reconciliation ──────────────────────────────────────────
     # A delegation is an asyncio task; it dies with the process. Until now
     # that was SILENT — the job vanished, nothing called mark_done, and
