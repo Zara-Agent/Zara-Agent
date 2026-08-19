@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import secrets
 import time
 from pathlib import Path
@@ -121,6 +122,26 @@ def is_previewable(path) -> bool:
 def content_type_for(path) -> Optional[str]:
     """Inline Content-Type, or None if this must not be served inline."""
     return _INLINE_TYPES.get(Path(path).suffix.lower())
+
+
+#: Artifacts are served from the AGENT host, not the PWA host. Both tunnel
+#: to this Pi, but they are different origins: PUBLIC_BASE_URL
+#: (example.com -> :8090) is the PWA, and a page Zara authors has no
+#: business sharing an origin with a dashboard behind a passkey login.
+ARTIFACT_BASE_URL = os.environ.get(
+    "ZARA_ARTIFACT_BASE_URL", "https://example.com").rstrip("/")
+
+
+def artifact_url(token: str) -> str:
+    return f"{ARTIFACT_BASE_URL}/p/{token}"
+
+
+def artifact(path, ttl_hours=None):
+    """Register ``path`` and return a URL on the agent host that RENDERS it."""
+    if not is_previewable(path):
+        return None
+    token = register(path, ttl_hours=ttl_hours)
+    return artifact_url(token) if token else None
 
 
 def preview_url(token: str) -> str:

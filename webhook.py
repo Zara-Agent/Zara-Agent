@@ -793,6 +793,53 @@ def _make_router() -> web.RouteTableDef:
                     "; ".join(res.get("changes", []))[:160])
         return web.json_response(out)
 
+    @router.get("/p/{token}")
+    async def artifact_preview(request: web.Request):
+        """Render an artifact by token, INLINE.
+
+        No X-Secret here on purpose: a tapped link cannot send a header, so
+        the unguessable token IS the secret — the same model /dl/ has always
+        used. filelinks.resolve validates it, enforces the expiry, and
+        refuses sensitive paths, and only the deliberate type allowlist is
+        served inline (everything else falls back to a download rather than
+        being executed by the browser).
+        """
+        try:
+            from core import filelinks
+            path = filelinks.resolve(request.match_info.get("token", ""))
+        except Exception as e:  # noqa: BLE001
+            return web.Response(text=f"preview error: {e}", status=500)
+        if path is None:
+            return web.Response(text="link expired or not found", status=404)
+        ctype = None
+        try:
+            from core import filelinks as _fl
+            ctype = _fl.content_type_for(path)
+        except Exception:  # noqa: BLE001
+            ctype = None
+        if not ctype:
+            return web.FileResponse(path, headers={
+                "Content-Disposition": f'attachment; filename="{path.name}"'})
+        return web.FileResponse(path, headers={
+            "Content-Type": ctype,
+            "Content-Disposition": f'inline; filename="{path.name}"',
+            "Cache-Control": "no-store",
+            "X-Frame-Options": "SAMEORIGIN",
+        })
+
+    @router.get("/dl/{token}")
+    async def artifact_download(request: web.Request):
+        """Same token store, forced as a download."""
+        try:
+            from core import filelinks
+            path = filelinks.resolve(request.match_info.get("token", ""))
+        except Exception as e:  # noqa: BLE001
+            return web.Response(text=f"download error: {e}", status=500)
+        if path is None:
+            return web.Response(text="link expired or not found", status=404)
+        return web.FileResponse(path, headers={
+            "Content-Disposition": f'attachment; filename="{path.name}"'})
+
     @router.get("/ping")
     async def ping(request: web.Request):
         return web.json_response({"status": "alive", "time": datetime.now().isoformat()})
