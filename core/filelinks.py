@@ -133,14 +133,50 @@ ARTIFACT_BASE_URL = os.environ.get(
 
 
 def artifact_url(token: str) -> str:
-    return f"{ARTIFACT_BASE_URL}/p/{token}"
+    return f"{ARTIFACT_BASE_URL}/a/{token}"
 
 
-def artifact(path, ttl_hours=None):
-    """Register ``path`` and return a URL on the agent host that RENDERS it."""
+#: Readable artifact tokens: "<slug>-<random>".
+#:
+#: The bare 32-char token is correct and unshareable-looking —
+#: /p/X7jYgQqD0chhkyGcItJ4MfemuIXMGw2U tells a human nothing and reads as
+#: spam next to a real link. But the token IS the secret here (a tapped
+#: link cannot send a header), so a clean /a/portfolio would be guessable
+#: by anyone who knows what Zara builds.
+#:
+#: So: keep the entropy, prepend meaning. 12 chars of lowercase+digits is
+#: ~62 bits — far past guessing, and paired with DOWNLOAD_LINK_TTL_H the
+#: window is small anyway. The slug carries no authority; it is there for
+#: the human reading the URL.
+_SLUG_ALPHABET = "abcdefghijkmnopqrstuvwxyz23456789"   # no l/1/0/o
+_SLUG_RANDOM_LEN = 12
+
+
+def _slugify(path) -> str:
+    stem = Path(path).stem.lower()
+    out, prev_dash = [], False
+    for ch in stem:
+        if ch.isalnum():
+            out.append(ch); prev_dash = False
+        elif not prev_dash:
+            out.append("-"); prev_dash = True
+    return ("".join(out).strip("-") or "artifact")[:28]
+
+
+def artifact(path, ttl_hours=None, slug: Optional[str] = None):
+    """Register ``path`` and return a readable URL on the agent host.
+
+    The URL looks like
+        https://example.com/a/portfolio-h7k2m9qx4d3f
+    instead of a bare 32-char blob, so it survives being pasted into a chat
+    without looking like something you should not click.
+    """
     if not is_previewable(path):
         return None
-    token = register(path, ttl_hours=ttl_hours)
+    name = _slugify(slug or path)
+    suffix = "".join(secrets.choice(_SLUG_ALPHABET)
+                     for _ in range(_SLUG_RANDOM_LEN))
+    token = register(path, ttl_hours=ttl_hours, token=f"{name}-{suffix}")
     return artifact_url(token) if token else None
 
 
@@ -161,7 +197,8 @@ def public_url(token: str) -> str:
     return f"{PUBLIC_BASE_URL}/dl/{token}"
 
 
-def register(path, ttl_hours: Optional[float] = None) -> Optional[str]:
+def register(path, ttl_hours: Optional[float] = None,
+             token: Optional[str] = None) -> Optional[str]:
     """Register ``path`` for download and return its token, or None if the
     file is missing or too sensitive to share over the tunnel."""
     p = Path(path).expanduser()
@@ -176,7 +213,7 @@ def register(path, ttl_hours: Optional[float] = None) -> Optional[str]:
         logger.warning("filelinks: refusing to share sensitive path %s", p)
         return None
     ttl = float(ttl_hours if ttl_hours is not None else DOWNLOAD_LINK_TTL_H)
-    token = secrets.token_urlsafe(24)
+    token = token or secrets.token_urlsafe(24)
     data = _prune(_load())
     data[token] = {
         "path": str(p),

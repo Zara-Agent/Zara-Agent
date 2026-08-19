@@ -793,6 +793,7 @@ def _make_router() -> web.RouteTableDef:
                     "; ".join(res.get("changes", []))[:160])
         return web.json_response(out)
 
+    @router.get("/a/{token}")
     @router.get("/p/{token}")
     async def artifact_preview(request: web.Request):
         """Render an artifact by token, INLINE.
