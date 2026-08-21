@@ -37,8 +37,40 @@ logger = logging.getLogger(__name__)
 REPO = os.environ.get("ZARA_REPO", "/opt/zara")
 CLAUDE_BIN = os.environ.get(
     "CLAUDE_CODE_BIN", "/opt/zara-data/.npm-global/bin/claude")
+
+# ── provider ───────────────────────────────────────────────────────────────
+# Rhea talks the native Anthropic Messages API. Two ways to serve it:
+#
+#   PRIMARY   agentrouter.org, which speaks /v1/messages natively. No
+#             translation layer, no thinking-suppression hack, and Claude
+#             Code stops printing `unrecognized_model` because the model
+#             really is a Claude id.
+#   FALLBACK  anthropic_shim.py on :11436, which translates Anthropic ->
+#             OpenAI and forwards to NVIDIA NIM (nemotron). Kept because
+#             agentrouter is a single external dependency and losing it
+#             would otherwise take Rhea out entirely; the shim runs on the
+#             box and only needs NIM to be up.
+#
+# Provider choice is made per run by _pick_provider(), which probes the
+# primary cheaply. ZARA_CODER_PROVIDER=shim|agentrouter|auto (default auto)
+# forces one, which is also the revert path.
+AR_URL = os.environ.get("AGENTROUTER_URL", "https://agentrouter.org").rstrip("/")
+AR_MODEL = os.environ.get("AGENTROUTER_MODEL", "claude-opus-5")
+
 SHIM_URL = os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:11436")
 MODEL = os.environ.get("ANTHROPIC_MODEL", "nvidia/nemotron-3-super-120b-a12b")
+
+
+def _ar_key() -> str:
+    return (os.environ.get("AGENTROUTER_API_KEY") or "").strip()
+
+
+#: agentrouter rejects unknown clients with 401 "unauthorized client
+#: detected" -- it gates on User-Agent, not just the key. The real CLI sends
+#: its own claude-cli UA and passes; our own health probe has to say so
+#: explicitly or it will look like a bad key. Cost us a wrong diagnosis once.
+_AR_UA = os.environ.get("AGENTROUTER_UA", "claude-cli/2.1.0 (external, cli)")
+
 # 900s let a doomed run burn 15 minutes of quota unnoticed on 2026-08-16.
 # Fail fast; raise per-task for something genuinely large.
 TIMEOUT = int(os.environ.get("ZARA_CODER_TIMEOUT", "420"))
@@ -95,6 +127,70 @@ def available() -> bool:
     return bool(CLAUDE_BIN) and Path(CLAUDE_BIN).exists()
 
 
+async def _ar_healthy(timeout: float = 8.0) -> bool:
+    """Is agentrouter reachable, authorised, and still serving our model?
+
+    Checks the model is actually listed rather than just that the endpoint
+    answers. agentrouter serves 3 models and they are 'custom' entries that
+    can change; a 200 on /v1/models with our id absent means the next run
+    would fail on every request instead of once here.
+    """
+    key = _ar_key()
+    if not key:
+        return False
+    try:
+        import aiohttp
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(
+                f"{AR_URL}/v1/models",
+                headers={"Authorization": f"Bearer {key}",
+                         "User-Agent": _AR_UA},
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as r:
+                if r.status != 200:
+                    logger.warning("claude_code: agentrouter /v1/models -> %s",
+                                   r.status)
+                    return False
+                data = await r.json()
+        ids = {m.get("id") for m in (data.get("data") or [])}
+        if AR_MODEL not in ids:
+            logger.warning(
+                "claude_code: agentrouter is up but %r is not in its model "
+                "list (%s) -- falling back to the shim",
+                AR_MODEL, ", ".join(sorted(i for i in ids if i)) or "none")
+            return False
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning("claude_code: agentrouter probe failed (%s)", e)
+        return False
+
+
+async def _pick_provider() -> tuple[str, str, str]:
+    """Return (label, base_url, model) for this run.
+
+    Probed per run, not cached: a run is minutes long and costs a lot more
+    than an 8s check, and a stale 'agentrouter is fine' would fail every
+    request in the run rather than one probe.
+    """
+    forced = (os.environ.get("ZARA_CODER_PROVIDER") or "auto").strip().lower()
+    if forced == "shim":
+        return "shim", SHIM_URL, MODEL
+    if forced == "agentrouter":
+        # Explicitly forced: honour it and let the run fail loudly rather
+        # than silently serving a different model than was asked for.
+        return "agentrouter", AR_URL, AR_MODEL
+    if forced not in ("auto", ""):
+        logger.warning("claude_code: unknown ZARA_CODER_PROVIDER %r, using "
+                       "auto", forced)
+    if await _ar_healthy():
+        return "agentrouter", AR_URL, AR_MODEL
+    logger.info("claude_code: agentrouter unavailable -> anthropic_shim/NIM")
+    return "shim", SHIM_URL, MODEL
+
+
 async def _sh(*args, cwd: str | None = None, timeout: int = 120) -> tuple[int, str]:
     p = await asyncio.create_subprocess_exec(
         *args, cwd=cwd,
@@ -147,16 +243,35 @@ async def run_task(task: str, *, profile: str = "write") -> dict:
 async def _run_locked(task: str, profile: str) -> dict:
     tag = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     path, branch = await _make_worktree(tag)
+    provider, base_url, model = await _pick_provider()
+    if provider == "agentrouter":
+        auth = _ar_key()
+    else:
+        auth = os.environ.get("ANTHROPIC_AUTH_TOKEN", "dummy")
     env = {
         **os.environ,
-        "ANTHROPIC_BASE_URL": SHIM_URL,
-        "ANTHROPIC_AUTH_TOKEN": os.environ.get("ANTHROPIC_AUTH_TOKEN", "dummy"),
-        "ANTHROPIC_MODEL": MODEL,
+        "ANTHROPIC_BASE_URL": base_url,
+        "ANTHROPIC_AUTH_TOKEN": auth,
+        # Claude Code reads the key from either name depending on version;
+        # set both so a CLI upgrade cannot silently fall back to an
+        # unauthenticated request (which agentrouter answers with a 401 that
+        # reads like a client problem).
+        "ANTHROPIC_API_KEY": auth,
+        "ANTHROPIC_MODEL": model,
+    }
+    if provider == "agentrouter":
+        # A real Claude id, so let Claude Code use the model's own context
+        # window instead of the nemotron clamp below. Drop any inherited
+        # override rather than leaving the 60k cap in place.
+        env.pop("CLAUDE_CODE_MAX_CONTEXT_TOKENS", None)
+        env.pop("CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT", None)
+    else:
         # The shim's backend is not a model Claude Code knows, so it would
         # otherwise refuse to assume a context window.
-        "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT": "1",
-        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": MAX_CONTEXT,
-    }
+        env["CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT"] = "1"
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = MAX_CONTEXT
+    logger.info("claude_code: provider=%s model=%s branch=%s",
+                provider, model, branch)
     started = time.perf_counter()
     try:
         # An allowlist does not deny what it omits -- it only withholds
@@ -164,6 +279,7 @@ async def _run_locked(task: str, profile: str) -> dict:
         # wrote a file on the "read" profile because of exactly that. Deny
         # writes explicitly and drop the blanket edit approval.
         _args = [CLAUDE_BIN, "-p", task + _SCOPE_HINT,
+                 "--model", model,
                  "--allowedTools", PROFILES.get(profile, ALLOWED_TOOLS)]
         if profile == "read":
             _args += ["--permission-mode", "default",
