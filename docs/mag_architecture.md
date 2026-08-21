@@ -222,14 +222,89 @@ Defined once in `memory_layer/fusion.py` and asserted against this table by
 
 | Parameter | Value | Rationale |
 |-----------|-------|-----------|
-| `RRF_K` | 60 | Damps the head; rewards agreement between arms |
+| `RRF_K` | 2 | Sized for ~35 candidates. 60 (the TREC default) left rank 1 only 1.6% ahead of rank 2 |
 | `MMR_LAMBDA` | 0.7 | Relevance stays in charge; breaks up near-duplicates |
 | `RECENCY_HALF_LIFE_DAYS` | 30 | A real half-life, not an `exp` rate |
+| `RECENCY_WEIGHT` | 0.2 | A tiebreak among comparably relevant memories. At 1.0 it outranked relevance outright |
 | recency mode | `boost` | Never zeroes an old but perfect match |
 | final limit | 5 | ~1.5k chars of prompt |
 | vector top-k | 15 → fused | Over-fetch so MMR has room |
 | facts in block | 3 | The table is thin; more would be padding |
-| `min_cos` | 0.45 | Below this, cosine is noise |
+| `min_cos` | 0.45 | Below this, cosine is noise. Measured 2026-08-21: 0 of 52 empty-arm cases were caused by this threshold |
+| `ZARA_SEM_SEARCH_TIMEOUT` | 1.5 s | Captures 95% of query embeds. At 0.6 s the vector arm was silently absent on 21–57% of turns |
+
+### Why `RRF_K` and `RECENCY_WEIGHT` were retuned (2026-08-21)
+
+The first fusion release measured **−11.7 points of recall@5** against the
+blend it replaced, and the cause was the interaction of two constants that
+were each defensible alone.
+
+RRF scores `1/(k + rank)`. With `k = 60` on the ~35 candidates recall
+actually produces, rank 1 scores `1/61` and rank 2 scores `1/62` — a 1.6%
+edge — and the *entire* 35-item ordering spans 1.557×. Recency in `boost`
+mode multiplies by `1 + weight·2^(-age/half_life)`, so at `weight = 1.0` it
+spanned 2.0× (1.705× across the store's real 76-day range).
+
+Recency therefore had **more dynamic range than the whole relevance
+ordering**: at `k = 60` the last item in a 35-candidate list could overtake
+rank 1 on freshness alone, making the output effectively "a chat message"
+
+Measured on the live store, candidate sets frozen so ranking is the only
+variable (n=121 known-item, n=80 paraphrase):
+
+| config | known-item | paraphrase |
+|--------|-----------|------------|
+| keyword only | 83.5% / .787 | 3.8% / .023 |
+| `k=60, rec=1.0, +mmr` (first release) | 74.4% / .627 | 6.2% / .024 |
+| `k=2, rec=0.2` (now) | 81.0% / .748 | **15.0% / .092** |
+
+Paired exact McNemar on the same queries: the known-item difference is 2–3
+queries and **not significant** (p = 0.25–0.50); the paraphrase gain is 10
+gained / 0 lost, **p = 0.002**. `k` in [1, 5] measured within noise of each
+other, so 2 is the middle of a plateau, not an optimum.
+
+Two things this cost, recorded so they are not relearned:
+
+- **A confidence gate was tried and removed.** It bypassed fusion when
+  bm25's top hit led by a margin. It measured as a no-op on known-item
+  recall (0 gained, 0 lost) and a *loss* on paraphrase (15.0% → 11.2%) —
+  because on a paraphrase bm25 is confidently *wrong*, so gating on its
+  confidence gates on the wrong signal.
+- **Slot reservation was tried and not shipped.** Reserving one slot per
+  arm gave identical recall on both shapes and only traded MRR between
+  them (known +0.020, paraphrase −0.018). A wash, so the mechanism was not
+  worth the complexity.
+
+The harness lives in `/opt/zara-data/eval_recall/` (`known_item.py`,
+`exploratory.py`, `decide.py`, `sem_diag.py`, `embed_latency.py`). It
+caches candidate sets to disk, verifies its own replica against the real
+`_fuse_arms` before reporting, and refuses to report a shape whose
+*ceiling* — was the target retrievable at all? — is too low to measure.
+
+Four ways the measurement lied before it told the truth, all of which
+produced a plausible number:
+
+1. **Sampling the wrong half.** `sorted(iter_days(descending=True))`
+   re-sorts *ascending*, so the first stratified sample covered only the
+   oldest half of the store. The two most recent age buckets were empty and
+   recency was being judged on data where it could only lose. Caught by an
+   empty column in the output, not by reading the code.
+2. **Changing two variables in one probe.** The first attempt to explain
+   the empty vector arm relaxed the timeout *and* the `min_cos` threshold
+   together, then blamed the threshold. One variable at a time showed it
+   was 100% timeout and 0% threshold — opposite fixes.
+3. **A ladder inheriting production defaults.** Rows labelled `k=60` read
+   `fusion.py`'s constants instead of pinning them, so the moment the
+   defaults were retuned those rows silently became `k=2` and the ladder
+   printed a baseline that no longer existed. Every config is now pinned.
+4. **A cache making the slow path look free.** With both timeout arms built
+   in one process, the 0.6 s pass hit query embeddings the 1.5 s pass had
+   already cached, so the timeout appeared to cost nothing. The arms must
+   run in separate processes.
+
+A shape whose queries are substrings of their own source turns is also
+unmeasurable — `_filter_candidates` drops them as self-echo, which is why
+an earlier second shape scored 0.0% for every config and meant nothing.
 
 ## Verification
 

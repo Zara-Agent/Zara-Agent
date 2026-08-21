@@ -34,8 +34,10 @@ import array
 import json
 import logging
 import math
+import os
 import sqlite3
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.request import Request, urlopen
@@ -51,6 +53,36 @@ except Exception:  # noqa: BLE001
     _np = None
 
 EMBED_MODEL = "nomic-embed-text"
+
+
+def _search_timeout_default() -> float:
+    """Budget for the query embed in :meth:`SemanticIndex.search`.
+
+    1.5 s, not the original 0.6 s. See the docstring on ``search`` for the
+    measurement: the embed is bimodal (median 104 ms, but a ~1187 ms slow
+    mode caused by embedder eviction under OLLAMA_MAX_LOADED_MODELS=1), and
+    600 ms silently dropped the vector arm on 21–57% of queries. A bad
+    value here degrades recall invisibly, so a malformed override falls
+    back to the default loudly rather than becoming 0 and disabling the
+    arm entirely.
+    """
+    raw = os.environ.get("ZARA_SEM_SEARCH_TIMEOUT")
+    if not raw:
+        return 1.5
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        logger.warning("semantic: bad ZARA_SEM_SEARCH_TIMEOUT %r, using 1.5",
+                       raw)
+        return 1.5
+    if not (0.05 <= v <= 30.0):
+        logger.warning("semantic: ZARA_SEM_SEARCH_TIMEOUT %s out of range "
+                       "[0.05, 30], using 1.5", v)
+        return 1.5
+    return v
+
+
+SEARCH_TIMEOUT = _search_timeout_default()
 
 
 # ---------------------------------------------------------------------------
@@ -137,6 +169,13 @@ class SemanticIndex:
         self._lock = threading.Lock()
         # Cached (keys, matrix) for the numpy scan; invalidated on write.
         self._cache: Optional[tuple] = None
+        # Query-embed cache. Ollama does not cache embeds -- re-embedding a
+        # byte-identical query measured 72ms, the same as a cold one -- and
+        # recall re-embeds the user's text on every turn, so a follow-up that
+        # repeats a phrase pays the full price again. Small, bounded, and it
+        # turns the worst case (a ~1.2s reload, see search()) into a hit.
+        self._qcache: "OrderedDict[str, list[float]]" = OrderedDict()
+        self._qcache_max = 256
         self._conn = sqlite3.connect(str(self._base / "vectors.sqlite"),
                                      check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -225,12 +264,13 @@ class SemanticIndex:
     # ── search ────────────────────────────────────────────────────────────
 
     def search(
-        self, query: str, *, limit: int = 10, timeout: float = 0.6,
+        self, query: str, *, limit: int = 10,
+        timeout: float = SEARCH_TIMEOUT,
         min_cos: float = 0.45,
     ) -> list[tuple[str, str, str, float]]:
         """Return ``[(day, ts_iso, role, cosine)]`` best-first.
 
-        The query embed has a tight timeout — if the model is cold or
+        The query embed has a bounded timeout — if the model is cold or
         slow, we return [] and recall stays keyword-only for this turn.
         The scan is one matrix-vector product. That comment used to read
         "a few thousand 768-dim dots is ~ms in pure python"; measured on
@@ -240,13 +280,48 @@ class SemanticIndex:
         ZARA_SEMANTIC_MEMORY switched off. (The embed call is 68 ms.)
         numpy does the same work in single-digit ms.
 
+        The 600 ms budget then became the next silent failure. Measured
+        uncensored on 2026-08-21 the embed is **bimodal**: 52 of 60 calls
+        at a median of 104 ms, and 8 at a median of **1187 ms**, with a
+        435 ms empty gap between the clusters. The slow mode is a model
+        reload — ``OLLAMA_MAX_LOADED_MODELS=1`` (deliberate: without it
+        three pinned models filled 12.8 G of 15 G and prompt eval fell
+        26.9 → 9.3 tok/s) means any other local model evicts the embedder.
+        So the reload cannot be prevented here and must be survived.
+
+        At 600 ms the vector arm was silently absent on **21–57%** of
+        queries across repeated runs — the rate swings with load, which is
+        itself the argument against a budget sitting inside the tail. Every
+        fusion measurement taken before this was found had been made with
+        one arm missing part of the time. The recall cost of that dropout
+        measured 1.2–7.5 points on paraphrase queries depending on load;
+        the dropout rate is the stable number, not the point estimate.
+
+        1.5 s captures 95% of calls (p50 is unchanged at ~108 ms, so the
+        typical turn pays nothing) while still bounding the worst case
+        well inside a chat reply. Overridable via ZARA_SEM_SEARCH_TIMEOUT.
+
         The matrix is cached in memory and rebuilt only after a write.
         At 768 dims that is ~4 MB per 1000 vectors.
         """
-        try:
-            qvec = self._embed([query], timeout=timeout)[0]
-        except Exception:  # noqa: BLE001
-            return []
+        qvec = None
+        ck = (query or "").strip()
+        if ck:
+            with self._lock:
+                hit = self._qcache.get(ck)
+                if hit is not None:
+                    self._qcache.move_to_end(ck)
+                    qvec = hit
+        if qvec is None:
+            try:
+                qvec = self._embed([query], timeout=timeout)[0]
+            except Exception:  # noqa: BLE001
+                return []
+            if ck:
+                with self._lock:
+                    self._qcache[ck] = qvec
+                    while len(self._qcache) > self._qcache_max:
+                        self._qcache.popitem(last=False)
         q = _normalize(qvec)
         if _np is not None:
             hits = self._scan_numpy(q, min_cos=min_cos)

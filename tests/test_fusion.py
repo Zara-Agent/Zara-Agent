@@ -12,7 +12,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from memory_layer.fusion import (  # noqa: E402
-    MMR_LAMBDA, RECENCY_HALF_LIFE_DAYS, RRF_K, FusedHit, FusionInput,
+    MMR_LAMBDA, RECENCY_HALF_LIFE_DAYS, RECENCY_WEIGHT, RRF_K, FusedHit,
+    FusionInput,
     apply_recency, explain, fuse, jaccard, mmr_select, recency_factor,
     reciprocal_rank_fusion, token_set,
 )
@@ -72,9 +73,14 @@ def test_rrf_zero_weight_arm_is_dropped():
 
 
 def test_rrf_an_arm_cannot_vote_twice_for_one_key():
+    # Asserts the PROPERTY (a duplicate does not consume a rank slot), not
+    # the arithmetic for one value of k. This used to read 1/61 and 1/62,
+    # which silently encoded RRF_K=60 into a test about deduplication and
+    # broke when k was retuned to 2 on 2026-08-21.
     out = reciprocal_rank_fusion({"kw": ["a", "a", "b"]})
-    assert math.isclose(out["a"], 1 / 61)
-    assert math.isclose(out["b"], 1 / 62)   # dupe did not consume a rank
+    assert math.isclose(out["a"], 1 / (RRF_K + 1))
+    assert math.isclose(out["b"], 1 / (RRF_K + 2))   # dupe did not consume a rank
+    assert out["a"] > out["b"]
 
 
 def test_rrf_empty_and_degenerate_inputs():
@@ -348,8 +354,12 @@ def test_knobs_match_the_architecture_doc():
     if not doc.exists():                     # doc is optional in a bare checkout
         return
     text = doc.read_text()
+    # RECENCY_WEIGHT was absent from this list until 2026-08-21 -- and it was
+    # the knob that did the most damage (1.0 let recency outrank relevance
+    # outright). An unlisted knob is an undocumented one, so it is checked now.
     for name, value in (("RRF_K", RRF_K),
                         ("MMR_LAMBDA", MMR_LAMBDA),
+                        ("RECENCY_WEIGHT", RECENCY_WEIGHT),
                         ("RECENCY_HALF_LIFE_DAYS", RECENCY_HALF_LIFE_DAYS)):
         row = [ln for ln in text.splitlines()
                if ln.startswith("|") and f"`{name}`" in ln]

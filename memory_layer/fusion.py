@@ -44,10 +44,44 @@ from typing import Callable, Hashable, Iterable, Mapping, Optional, Sequence
 
 # Defaults come from the "Zara-Specific Tuning Knobs" table in
 # docs/mag_architecture.md so the doc and the code cannot drift apart.
-RRF_K = 60
+#
+# RRF_K was 60 -- the value from Cormack et al., where it is tuned for TREC
+# runs of thousands of documents. Recall hands fusion ~35 candidates, and at
+# that length k=60 does not merely discard score magnitude (which is RRF's
+# whole point), it flattens RANK too: rank 1 scores 1/61 and rank 2 scores
+# 1/62, a 1.6% edge, and the entire 35-item ordering spans just 1.557x.
+#
+# That collides with RECENCY_WEIGHT, which was 1.0 -- a boost multiplier
+# over (1, 2], so 2.0x for a turn from today. Measured against the real
+# store's 76-day span the recency multiplier spans 1.705x, i.e. MORE
+# dynamic range than the whole relevance ordering. The consequence was
+# exact and checkable: at k=60 the LAST item in a 35-candidate list could
+# overtake rank 1 on recency alone, so the output was effectively sorted by
+# age and tie-broken by relevance.
+#
+# Measured on the live store 2026-08-21 (n=121 known-item + n=80 paraphrase
+# queries, candidate sets frozen so ranking is the only variable):
+#
+#                            known-item        paraphrase
+#   keyword only             83.5% / .787      3.8% / .023
+#   k=60, rec=1.0, mmr       74.4% / .627      6.2% / .024   <- was shipped
+#   k=2,  rec=0.2            81.0% / .748     15.0% / .092   <- now
+#
+# Paired exact McNemar, same queries both sides: the known-item difference
+# is 2-3 queries and NOT significant (p=0.25..0.50); the paraphrase gain is
+# 10 gained / 0 lost, p=0.002. So the repair costs nothing measurable on
+# lexical lookups and roughly quadruples recall when the user's words are
+# not the stored words -- which is the case fusion exists to serve.
+#
+# k in [1, 5] all measured within noise of each other; 2 is the middle of
+# that plateau rather than an optimum, so do not read precision into it.
+RRF_K = 2
 MMR_LAMBDA = 0.7
 RECENCY_HALF_LIFE_DAYS = 30.0
-RECENCY_WEIGHT = 1.0
+# Was 1.0. At 0.2 the multiplier spans (1, 1.2] -- a tiebreak among
+# comparably relevant memories, which is what recency should be, rather
+# than a term that outranks relevance. 0.1 and 0.2 measured identically.
+RECENCY_WEIGHT = 0.2
 
 
 # ---------------------------------------------------------------------------
