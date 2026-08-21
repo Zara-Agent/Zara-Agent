@@ -81,7 +81,8 @@ class SubAgentResult:
         re.I)
 
     def __init__(self, output: str, status: str = "success", files: Optional[List[str]] = None,
-                 tool_calls: Optional[int] = None, rounds: int = 0):
+                 tool_calls: Optional[int] = None, rounds: int = 0,
+                 branch: Optional[str] = None):
         self.output = output
         # status defaults to "success", so a run whose own output says it
         # failed used to be reported as a success — you had to check the
@@ -111,6 +112,19 @@ class SubAgentResult:
         # explicit 0 is a signal.
         self.tool_calls = tool_calls
         self.rounds = rounds
+        # Git branch a worktree-isolated agent left its work on, or None.
+        #
+        # This exists so a caller can VERIFY the work instead of reading the
+        # agent's account of it. The coder runs in a throwaway worktree that
+        # is dropped when the run ends, so the only durable evidence is the
+        # branch -- `git show <branch>:<path>` is ground truth, and the main
+        # working tree is not: it never sees the edit at all.
+        #
+        # It was previously appended to the output text, and only when files
+        # changed. That is precisely backwards: the case where you most need
+        # to check what happened is the case where nothing appears to have
+        # happened, and there the branch was absent.
+        self.branch = branch
 
 class BaseSubAgent:
     name: str = ""

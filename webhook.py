@@ -650,8 +650,16 @@ def _make_router() -> web.RouteTableDef:
                 logger.warning("agent/run: could not deliver to telegram")
         logger.info("Webhook: agent/run %s -> %s (%d chars)",
                     agent, status, len(out))
+        # `branch` lets a caller VERIFY rather than believe. A worktree agent's
+        # edits never touch the main working tree and the worktree itself is
+        # dropped when the run ends, so `git show <branch>:<path>` is the only
+        # ground truth available afterwards. coder_eval read the main tree and
+        # therefore scored every run as "not fixed" no matter what happened.
         return web.json_response({"ok": status != "error", "agent": agent,
-                                  "status": status, "output": out})
+                                  "status": status, "output": out,
+                                  "branch": getattr(res, "branch", None),
+                                  "files": list(getattr(res, "files", None)
+                                                or [])})
 
     @router.post("/resume/tailor")
     async def resume_tailor(request: web.Request):

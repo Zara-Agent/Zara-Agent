@@ -296,7 +296,8 @@ class CodingAgent(BaseSubAgent):
                 # preview. The backend now hands back durable copies.
                 return SubAgentResult(output=_out,
                                       status=_r.get("status", "success"),
-                                      files=_r.get("artifacts") or [])
+                                      files=_r.get("artifacts") or [],
+                                      branch=_r.get("branch"))
             except Exception as _e:  # noqa: BLE001
                 logger.warning(
                     "claude_code backend failed (%s: %s) — falling back to "

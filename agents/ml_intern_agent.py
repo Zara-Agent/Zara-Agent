@@ -136,7 +136,8 @@ class MLInternAgent(BaseSubAgent):
                              + f"\nbranch: {_r.get('branch')}")
                 return SubAgentResult(output=_out,
                                       status=_r.get("status", "success"),
-                                      files=[])
+                                      files=[],
+                                      branch=_r.get("branch"))
             except Exception as _e:  # noqa: BLE001
                 logger.warning(
                     "claude_code backend failed for Nova (%s: %s) — falling "
