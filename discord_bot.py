@@ -66,8 +66,8 @@ async def _build_gateway():
     per-day markdown Store + semantic recall, bootstrap memory, write-gate.
     Shares ``~/files/.memory`` with main_v2 + the PWA (same cwd). Mirrors
     main_v2._build_gateway minus the telethon-only tools. All None-safe."""
-    from gateway.gateway import Gateway, GatewayConfig
-    from gateway.agent_loop import round_budget, ollama_llm
+    from gateway.gateway import Gateway, GatewayConfig, ollama_llm
+    from gateway.agent_loop import round_budget
     from core.system_prompt import build_system_prompt
 
     cfg = GatewayConfig(
