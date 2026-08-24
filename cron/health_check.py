@@ -50,7 +50,12 @@ _BACKUP_BRANCH = os.environ.get("ZARA_BACKUP_BRANCH", "memory-auto-sync")
 # the runtime DB directory, a different thing with a confusingly similar name.
 _BACKUP_REPO_DIR = os.environ.get(
     "ZARA_BACKUP_REPO_DIR", "/opt/zara-data/repos/zara_memory")
-_DISK_MIN_GB = 2.0
+# 2026-08-24: 2.0 -> 0.8. Root is a 6.9G SD card, so 2.0GB is 29% of the
+# whole disk -- the check reported "low disk" in the perfectly healthy
+# state and shared a channel with the cron-failure alerts that matter.
+# 0.8 leaves real headroom on a 7G card and sits ABOVE the storage
+# guardian's 0.4 auto-clean trigger, so the order is warn-then-clean.
+_DISK_MIN_GB = float(os.environ.get("ZARA_DISK_MIN_GB", "0.8"))
 
 # --- cloud-auth watchdog tuning -------------------------------------------
 _AUTH_STATE = Path.home() / ".agent_data" / "auth_health.json"

@@ -79,6 +79,18 @@ def _install_fake_subagents(monkey_result=None, *, delay=0.0, raises=False):
     fake._AGENT_ALIASES = {"rhea": "coder", "sia": "reasoner"}
     fake.pet_name = _pet
     fake.format_agent_delivery = format_agent_delivery
+
+    # gateway._deliver_agent_result delegates the TEXT send to this. Without
+    # it the background job raises AttributeError and every delivery
+    # assertion in this file fails with an empty inbox.
+    async def deliver_agent_result(client, chat_id, canonical,
+                                   output, status="success"):
+        if client is None or not chat_id:
+            return
+        await client.send_message(
+            int(chat_id), format_agent_delivery(canonical, output, status))
+
+    fake.deliver_agent_result = deliver_agent_result
     fake.telethon_client = FakeClient()
     sys.modules["agents.subagent_base"] = fake
     return fake, prior
@@ -97,12 +109,24 @@ def _run_agent_skill(gw):
 
 
 async def _drain(gw):
-    """Await all in-flight background agent jobs."""
+    """Await all in-flight background agent jobs, re-raising any failure.
+
+    This used to gather(return_exceptions=True) and drop what it caught, so
+    a background job that died looked exactly like one that delivered
+    nothing. That hid an AttributeError in the delivery path for weeks and
+    made three tests here fail for a reason none of them named. A job that
+    raises should fail the test with ITS traceback.
+    """
     for _ in range(200):
         tasks = [t for t in gw._agent_tasks if not t.done()]
         if not tasks:
             return
-        await asyncio.gather(*tasks, return_exceptions=True)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for r in results:
+            if isinstance(r, BaseException):
+                raise AssertionError(
+                    "background agent job raised: %s: %s" % (type(r).__name__, r)
+                ) from r
     raise AssertionError("background jobs never finished")
 
 
