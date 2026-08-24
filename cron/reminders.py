@@ -210,6 +210,12 @@ def cancel_reminder(reminder_id: str, chat_id: Optional[int] = None) -> bool:
 # Tick (the cron callable)
 # ---------------------------------------------------------------------------
 
+#: Consecutive send failures before a reminder is disabled. A
+#: permanently unreachable chat would otherwise re-fire every
+#: minute forever, now that a failure no longer drops it.
+_MAX_SEND_FAILS = 3
+
+
 async def tick() -> str:
     """Cron callable: fire any due reminders, reschedule recurring ones.
     Also rides the scheduled-agents + daily health watchdog on the same
@@ -221,29 +227,64 @@ async def tick() -> str:
     now = time.time()
     fired = 0
     changed = False
-    send_coroutines = []  # List to collect send_message coroutines
     drop_ids: list[str] = []
+
+    # Collect what is due. NOT coroutines: an un-awaited coroutine leaks a
+    # RuntimeWarning if we ever decide to skip one.
+    due: list[tuple[dict, int, str]] = []
     for r in items:
         if not r.get("enabled", True):
             continue
         if now < r.get("next_fire", 0):
             continue
-        # Due — send it.
         chat_id = r.get("chat_id")
         text = r.get("text", "")
-        if telethon_client is not None and chat_id is not None:
-            # Collect the coroutine for sending the message
-            send_coroutines.append(telethon_client.send_message(int(chat_id), f"⏰ {text}"))
-        else:
+        if telethon_client is None or chat_id is None:
             logger.warning(
                 f"reminders: no telethon_client; cannot fire {r.get('id')}"
             )
+            continue
+        due.append((r, int(chat_id), text))
+
+    # Send BEFORE persisting. _save() used to run first, so a one-shot was
+    # deleted and a recurring one advanced whether or not the send landed --
+    # a failure lost the reminder outright with nothing left to retry.
+    results = []
+    if due:
+        results = await asyncio.gather(
+            *(telethon_client.send_message(cid, f"⏰ {txt}")
+              for _r, cid, txt in due),
+            return_exceptions=True)
+
+    for (r, _cid, _txt), outcome in zip(due, results):
+        if isinstance(outcome, BaseException):
+            # exc_info explicitly: logger.exception() outside an except block
+            # records "NoneType: None" and no traceback, and the old message
+            # did not even name which reminder failed.
+            fails = int(r.get("fail_count", 0)) + 1
+            r["fail_count"] = fails
+            changed = True
+            logger.error("reminders: send failed for %r (attempt %d): %s",
+                         r.get("id"), fails, outcome,
+                         exc_info=(type(outcome), outcome,
+                                   outcome.__traceback__))
+            if fails >= _MAX_SEND_FAILS:
+                r["enabled"] = False
+                logger.error(
+                    "reminders: %r disabled after %d consecutive send "
+                    "failures — re-enable it once the chat is reachable",
+                    r.get("id"), fails)
+            # next_fire untouched: it stays due and retries on the next tick.
+            continue
+
+        fired += 1
+        if r.pop("fail_count", None) is not None:
+            changed = True
         if r.get("once"):
-            # One-shot: fire once, then delete.
+            # One-shot: fire once, then delete. Only now that it HAS fired.
             drop_ids.append(r.get("id"))
             changed = True
             continue
-        # Recurring: reschedule for the next occurrence after now.
         try:
             r["next_fire"] = _compute_next_fire(r["schedule"], after=now)
             changed = True
@@ -253,19 +294,11 @@ async def tick() -> str:
             logger.warning(
                 f"reminders: bad schedule on {r.get('id')!r}; disabled it"
             )
+
     if drop_ids:
         items = [r for r in items if r.get("id") not in drop_ids]
     if changed:
         _save(items)
-
-    # Send all collected messages in parallel
-    if send_coroutines:
-        results = await asyncio.gather(*send_coroutines, return_exceptions=True)
-        for result in results:
-            if isinstance(result, Exception):
-                logger.exception("reminders: send failed for one of the reminders")
-            else:
-                fired += 1
 
     rem_status = f"fired {fired}" if fired else "none due"
 
