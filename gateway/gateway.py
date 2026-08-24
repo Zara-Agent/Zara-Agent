@@ -274,6 +274,15 @@ async def _notify_agent_done(pet: str, canonical: str, status: str,
     if os.environ.get("ZARA_DISABLE_AGENT_PUSH", "").strip() in ("1", "true", "yes"):
         logger.debug("agent-done push disabled by ZARA_DISABLE_AGENT_PUSH")
         return
+    # Second layer, deliberately not just the env var. The switch above was
+    # added 2026-08-05 for exactly this and then nothing ever set it (no
+    # conftest existed), so the fixture pushes kept arriving for weeks. A
+    # conftest also only covers pytest runs rooted where it lives; this
+    # cannot be bypassed by running a test file from somewhere else.
+    import sys as _sys
+    if "pytest" in _sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
+        logger.debug("agent-done push suppressed: running under pytest")
+        return
     try:
         from core.config import WEBHOOK_SECRET
         import aiohttp
