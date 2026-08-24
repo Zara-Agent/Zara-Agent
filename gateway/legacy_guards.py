@@ -131,6 +131,12 @@ RECENCY_RX = re.compile(
 
 #: Only fires on a question ABOUT something that moves. Paired with
 #: RECENCY_RX so "a chat message" (a want, not a lookup) is ignored.
+#: How many result pages the recency guard actually reads. Two is enough to
+#: cross-check a date and cheap enough for a chat turn.
+_RECENCY_FETCH_N = 2
+
+_RECENCY_URL_RX = re.compile(r"https?://[^\s)\]\"'>]+")
+
 RECENCY_SUBJECT_RX = re.compile(
     r"\b(episode|ep|chapter|ch|season|cour|volume|release|update|version|"
     r"news|score|price|rate|weather|match|patch|model|launch|trailer|"
@@ -421,6 +427,33 @@ async def enforce_work_delegation(
     return True
 
 
+def _recency_citation(urls: list) -> str:
+    """A one-line receipt for a re-answered turn.
+
+    The guard's synthesis is not reliable enough to stand unattributed --
+    three prompt versions gave three different answers on the same sources,
+    which mix per-cour and overall episode numbering. Showing the page it
+    read turns a silent wrong answer into a checkable one.
+
+    Appended in code rather than requested in the prompt: asking the model
+    to cite is asking the same component that got the fact wrong.
+    """
+    if not urls:
+        return ""
+    try:
+        from urllib.parse import urlparse
+        hosts = []
+        for u in urls[:2]:
+            h = (urlparse(u).netloc or "").replace("www.", "")
+            if h and h not in hosts:
+                hosts.append(h)
+        if not hosts:
+            return ""
+        return "\n\n_(abhi " + " + ".join(hosts) + " se dekha)_"
+    except Exception:                                          # noqa: BLE001
+        return ""
+
+
 async def enforce_recency(
     *,
     gateway: Any,
@@ -464,6 +497,31 @@ async def enforce_recency(
     logger.info("recency guard: %r was answered with 0 tools — searched and "
                 "re-answering for chat %s", scan[:60], chat_id)
 
+    # Snippets are not enough. web_search returns title + source + CRAWL
+    # date and almost no body, and answering from that produced air dates a
+    # week off -- the model read "GamesRadar schedule (17 Aug)" as an air
+    # date when it was an indexing date. Read the actual pages.
+    bodies = []
+    read_urls: list[str] = []
+    for url in _RECENCY_URL_RX.findall(found)[:_RECENCY_FETCH_N]:
+        fetch = gateway.registry.get("web_fetch")
+        if fetch is None:
+            break
+        try:
+            page = await fetch.call({"url": url}, ctx=ctx)
+        except Exception as e:                                 # noqa: BLE001
+            logger.debug("recency guard: fetch failed for %s (%s)", url, e)
+            continue
+        page = (str(page) if page is not None else "").strip()
+        if page and not page.startswith("[error]"):
+            bodies.append("SOURCE " + url + "\n" + page[:2500])
+            read_urls.append(url)
+    if bodies:
+        found = found + "\n\nPAGE CONTENT:\n" + "\n\n".join(bodies)
+    else:
+        logger.info("recency guard: no page body fetched — answering from "
+                    "snippets only, which is less reliable")
+
     llm = getattr(getattr(gateway, "loop", None), "llm", None)
     old = getattr(result, "assistant_text", "") or ""
     if llm is None:
@@ -476,16 +534,33 @@ async def enforce_recency(
 
     try:
         from .agent_loop import LLMRequest
+        import datetime as _dt
+        _today = _dt.datetime.now().strftime("%A, %d %B %Y")
         prompt = (
+            "TODAY IS " + _today + ".\n\n"
             "Owner asked: " + scan + "\n\n"
             "You answered this from memory, without searching, and your "
-            "training data is out of date. Here are FRESH web results:\n\n"
-            + found[:6000] + "\n\n"
-            "Answer his question again using ONLY these results. Same voice "
-            "as always — casual Hinglish, short. Do NOT mention that you "
-            "searched again or that you were wrong; just give the current "
-            "answer. If the results genuinely do not answer it, say you "
-            "could not find it rather than guessing."
+            "training data is out of date. Here is what is actually on the "
+            "web right now:\n\n" + found[:9000] + "\n\n"
+            "Answer using ONLY the above. Rules:\n"
+            "- A date AFTER today means it has NOT happened yet. Never call "
+            "that the latest.\n"
+            "- The latest is the most recent thing dated ON or BEFORE "
+            "today.\n"
+            "- Prefer dates stated in the PAGE CONTENT. A date next to a "
+            "search result is when the crawler saw the page, NOT when the "
+            "thing happened — do not read it as an air/release date.\n"
+            "- Sources mix numbering schemes (per-cour vs overall count). "
+            "Say which one you mean and give the date, so it is "
+            "unambiguous.\n"
+            "- A release date on or before today means it IS out. Do "
+            "not hedge that you cannot confirm it happened just "
+            "because no page says so afterwards — a passed release "
+            "date is the answer, unless a source says it slipped.\n"
+            "- If the sources do not clearly say, tell him you could not "
+            "confirm it. Do NOT guess.\n"
+            "Same voice as always — casual Hinglish, short. Do NOT mention "
+            "that you searched again or that you were wrong."
         )
         resp = await llm(LLMRequest(
             model=getattr(gateway.config, "model", "") or "",
@@ -497,7 +572,7 @@ async def enforce_recency(
         fixed = ""
 
     if fixed and hasattr(result, "assistant_text"):
-        result.assistant_text = fixed
+        result.assistant_text = fixed + _recency_citation(read_urls)
     elif hasattr(result, "assistant_text"):
         result.assistant_text = (
             old + "\n\n— ruko, ye abhi search kiya —\n" + found[:1200])
