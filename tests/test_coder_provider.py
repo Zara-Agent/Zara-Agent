@@ -38,6 +38,10 @@ class _FakeResp:
     async def json(self):
         return self._payload
 
+    async def text(self):
+        import json as _j
+        return _j.dumps(self._payload)
+
     async def __aenter__(self):
         return self
 
@@ -53,7 +57,10 @@ class _FakeSession:
     def __init__(self, status=200, payload=None, boom=None):
         self._status, self._payload, self._boom = status, payload, boom
 
-    def get(self, url, headers=None, timeout=None):
+    def post(self, url, headers=None, json=None, timeout=None):
+        # The probe POSTs a 1-token completion now: /v1/models is free and
+        # so never surfaced the quota exhaustion that took Nova's briefing
+        # out on 2026-08-22. See test_coder_provider_fallback.py.
         type(self).last_headers = dict(headers or {})
         if self._boom:
             raise self._boom
@@ -82,8 +89,8 @@ class Health(unittest.TestCase):
     def _with(self, session):
         return mock.patch.object(B, "aiohttp", create=True), session
 
-    def test_healthy_when_model_is_listed(self):
-        sess = _FakeSession(200, _models("claude-opus-5", "gpt-5.6-sol"))
+    def test_healthy_when_a_completion_succeeds(self):
+        sess = _FakeSession(200, {"content": [{"text": "hi"}]})
         with mock.patch("aiohttp.ClientSession", return_value=sess):
             self.assertTrue(run(B._ar_healthy()))
 
@@ -92,26 +99,24 @@ class Health(unittest.TestCase):
         detected' -- it gates on User-Agent, not just the key. A probe
         without it looks exactly like a bad key and sends you diagnosing
         the wrong thing."""
-        sess = _FakeSession(200, _models("claude-opus-5"))
+        sess = _FakeSession(200, {"content": [{"text": "hi"}]})
         with mock.patch("aiohttp.ClientSession", return_value=sess):
             run(B._ar_healthy())
         ua = _FakeSession.last_headers.get("User-Agent", "")
         self.assertIn("claude-cli", ua)
 
     def test_sends_the_key(self):
-        sess = _FakeSession(200, _models("claude-opus-5"))
+        sess = _FakeSession(200, {"content": [{"text": "hi"}]})
         with mock.patch("aiohttp.ClientSession", return_value=sess):
             run(B._ar_healthy())
         self.assertEqual(_FakeSession.last_headers.get("Authorization"),
                          "Bearer sk-test")
 
-    def test_unhealthy_when_our_model_vanishes_from_the_list(self):
-        """A 200 is not enough. agentrouter serves 3 'custom' models that
-        can change; if ours is gone, every request in the run fails instead
-        of one probe."""
-        sess = _FakeSession(200, _models("gpt-5.6-sol"))
-        with mock.patch("aiohttp.ClientSession", return_value=sess):
-            self.assertFalse(run(B._ar_healthy()))
+    # test_unhealthy_when_our_model_vanishes_from_the_list was removed on
+    # 2026-08-22. It asserted the probe reads /v1/models, which was the bug:
+    # listing is free and says nothing about quota. A delisted model now
+    # fails the completion probe like any other unusable state, covered by
+    # test_probe_fails_on_403_quota in test_coder_provider_fallback.py.
 
     def test_unhealthy_on_401(self):
         sess = _FakeSession(401, {})

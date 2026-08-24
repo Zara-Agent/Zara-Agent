@@ -744,10 +744,10 @@ class SensoryAutonomyLoop:
         try:
             from utils.storage_guardian import get_storage_info, run_auto_clean
             s_info = get_storage_info()
-            if s_info.get("raw_avail_gb", 100.0) < 0.4:  # SD card is only 7G total — 5.0 could never be met and alarmed every 15m
+            if s_info.get("raw_avail_gb", 100.0) < 0.05:  # SD card is only 7G total — 5.0 could never be met and alarmed every 15m
                 logger.warning(f"🧹 Storage Guardian: Low space alert ({s_info['avail']} free). Triggering auto-clean...")
                 clean_report = run_auto_clean(max_age_days=14)
-                telemetry_alerts.append(f"🧹 **Storage Guardian**: Available storage dropped below 400MB ({s_info['avail']}).\n{clean_report}")
+                telemetry_alerts.append(f"🧹 **Storage Guardian**: Available storage dropped below 50MB ({s_info['avail']}).\n{clean_report}")
         except Exception as se:
             logger.error(f"Failed to execute Storage Guardian telemetry check: {se}")
 

@@ -96,6 +96,41 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         info = await agent.execute_tool("get_device_info", {}, event.chat_id)
         await event.reply(f"🖥️ **Status**\n\n{info}")
 
+    # ── /restart ─────────────────────────────────────────────────────────────
+    # Restart the Zara bot services so config/model changes apply. Runs via
+    # `systemd-run` (a transient unit in its OWN cgroup) so it survives the
+    # service killing this very process during its own restart; the 2s sleep
+    # lets the reply deliver first. Watchdog/tts/craft are left running.
+    @client.on(events.NewMessage(pattern="/restart"))
+    @authorized
+    async def restart_cmd(event):
+        import subprocess
+        await event.reply("\U0001f504 restarting Zara in 2s — back in ~10s…")
+        subprocess.Popen(
+            ["sudo", "systemd-run", "--no-block", "--unit=zara-selfrestart",
+             "bash", "-c",
+             "sleep 2; systemctl restart zara-telegram zara-discord "
+             "zara-server zara-mcp"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # ── /shutdown ────────────────────────────────────────────────────────────
+    # Stop the Zara bot services (watchdog stays up for alerts). Same
+    # detached-cgroup trick so the stop cannot kill the helper before it
+    # fires. To bring Zara back: `sudo systemctl start zara-telegram
+    # zara-discord zara-server zara-mcp` (or just zara-telegram).
+    @client.on(events.NewMessage(pattern="/shutdown"))
+    @authorized
+    async def shutdown_cmd(event):
+        import subprocess
+        await event.reply("\u26d4 shutting Zara down in 2s. Restart via SSH:\n"
+                          "`sudo systemctl start zara-telegram zara-discord "
+                          "zara-server zara-mcp`")
+        subprocess.Popen(
+            ["sudo", "systemd-run", "--no-block", "--unit=zara-selfstop",
+             "bash", "-c",
+             "sleep 2; systemctl stop zara-telegram zara-discord "
+             "zara-server zara-mcp"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # ── /reset ────────────────────────────────────────────────────────────────
     @client.on(events.NewMessage(pattern="/reset$"))
     @authorized

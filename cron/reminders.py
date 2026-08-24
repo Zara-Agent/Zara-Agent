@@ -22,6 +22,7 @@ The Telethon client is injected by ``main_v2`` (``reminders.telethon_client
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -220,6 +221,7 @@ async def tick() -> str:
     now = time.time()
     fired = 0
     changed = False
+    send_coroutines = []  # List to collect send_message coroutines
     drop_ids: list[str] = []
     for r in items:
         if not r.get("enabled", True):
@@ -230,11 +232,8 @@ async def tick() -> str:
         chat_id = r.get("chat_id")
         text = r.get("text", "")
         if telethon_client is not None and chat_id is not None:
-            try:
-                await telethon_client.send_message(int(chat_id), f"⏰ {text}")
-                fired += 1
-            except Exception:
-                logger.exception(f"reminders: send failed for {r.get('id')}")
+            # Collect the coroutine for sending the message
+            send_coroutines.append(telethon_client.send_message(int(chat_id), f"⏰ {text}"))
         else:
             logger.warning(
                 f"reminders: no telethon_client; cannot fire {r.get('id')}"
@@ -258,6 +257,16 @@ async def tick() -> str:
         items = [r for r in items if r.get("id") not in drop_ids]
     if changed:
         _save(items)
+
+    # Send all collected messages in parallel
+    if send_coroutines:
+        results = await asyncio.gather(*send_coroutines, return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception):
+                logger.exception("reminders: send failed for one of the reminders")
+            else:
+                fired += 1
+
     rem_status = f"fired {fired}" if fired else "none due"
 
     # Ride the same 1-minute job to drive scheduled-AGENT tasks (run an

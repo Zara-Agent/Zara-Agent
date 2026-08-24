@@ -141,6 +141,9 @@ def render(data: dict, overrides: dict | None = None, *,
     if d.get("open_source"):
         parts.append(r"\section*{Open Source}" + "\n" + _bullets(d["open_source"]))
 
+    if d.get("certifications"):
+        parts.append(r"\section*{Certifications and Achievements}" + "\n" + _bullets(d["certifications"]))
+
     body = "\n\n".join(parts)
     # extarticle, not article: article silently ignores anything but 10/11/12pt,
     # so the shrink loop below would do nothing. extsizes gives us 8pt and 9pt.
@@ -228,6 +231,9 @@ _FITS = ((10, 1.4), (10, 1.2), (9, 1.2), (9, 1.0), (8, 1.0))
 def build(overrides: dict | None = None, out_path: str | None = None, *,
           one_page: bool = True) -> str:
     """resume.json (+ tailoring overrides) -> PDF path, shrunk to one page."""
+    from core.resume_build import _data_path
+    if out_path is None:
+        out_path = str(_data_path().with_name("Owner_Resume.pdf"))
     data = load()
     if not one_page:
         return compile_pdf(render(data, overrides), out_path)

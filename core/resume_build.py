@@ -160,6 +160,10 @@ def build(out_path: str | None = None, scale: float = 1.0) -> str:
         section("Open Source")
         bullets(d["open_source"])
 
+    if d.get("certifications"):
+        section("Certifications and Achievements")
+        bullets(d["certifications"])
+
     if d.get("projects"):
         section("Projects")
         for p in d["projects"]:
