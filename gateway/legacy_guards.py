@@ -113,6 +113,32 @@ SELF_DIRECTIVE_RX = re.compile(
     re.IGNORECASE,
 )
 
+#: "What is the CURRENT state of X?" -- the question class that must never be
+#: answered from training data. English + Hinglish, because the live misses
+#: were "a chat message" and "kab aaya".
+#:
+#: Deliberately about RECENCY, not about topics: it asks when/what-now, so a
+#: factual question with a stable answer ("who wrote Bleach") does not match
+#: and does not pay for a search.
+RECENCY_RX = re.compile(
+    r"\b(latest|newest|most recent|currently|right now|so far|"
+    r"up to date|as of now|this (?:week|month|year)|"
+    r"today'?s?|new(?:est)? (?:episode|chapter|version|release)|"
+    r"kab (?:aa?ya|aayega|release|nikla)|kaunsa|konsa|kaun sa|"
+    r"abhi tak|ab tak|naya|nayi|latest wala)\b",
+    re.IGNORECASE,
+)
+
+#: Only fires on a question ABOUT something that moves. Paired with
+#: RECENCY_RX so "a chat message" (a want, not a lookup) is ignored.
+RECENCY_SUBJECT_RX = re.compile(
+    r"\b(episode|ep|chapter|ch|season|cour|volume|release|update|version|"
+    r"news|score|price|rate|weather|match|patch|model|launch|trailer|"
+    r"anime|manga|manhwa|movie|film|series)\b",
+    re.IGNORECASE,
+)
+
+
 #: The structured text-reply wrapper built by main_v2.py::_resolve_reply_context.
 _REPLY_WRAPPER_RX = re.compile(
     r"Their new message is:\s*(.*?)(?:\n\nThe earlier message shows|\Z)",
@@ -395,6 +421,89 @@ async def enforce_work_delegation(
     return True
 
 
+async def enforce_recency(
+    *,
+    gateway: Any,
+    result: Any,
+    user_text: str,
+    ctx: Any,
+    chat_id: int,
+) -> bool:
+    """A "what's the latest X" answered with ZERO tools is not an answer.
+
+    Searches, then re-answers from the result. Returns True if it fired.
+
+    Narrow on purpose -- it only fires when NOTHING ran this turn. If she
+    used any tool at all she was doing something, and second-guessing that
+    would throw away real work.
+    """
+    if not chat_id:
+        return False
+    if _tool_names(getattr(result, "tool_calls", None) or []):
+        return False                      # she used tools; leave her alone
+
+    scan = extract_user_message(user_text or "")
+    if not (RECENCY_RX.search(scan) and RECENCY_SUBJECT_RX.search(scan)):
+        return False
+
+    skill = gateway.registry.get("web_search")
+    if skill is None:
+        return False
+
+    try:
+        found = await skill.call({"query": scan, "max_results": 5}, ctx=ctx)
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("recency guard: web_search failed (%s: %s)",
+                       type(e).__name__, e)
+        return False
+    found = (str(found) if found is not None else "").strip()
+    if not found or found.startswith("[error]"):
+        logger.warning("recency guard: no usable results for %r", scan[:60])
+        return False
+
+    logger.info("recency guard: %r was answered with 0 tools — searched and "
+                "re-answering for chat %s", scan[:60], chat_id)
+
+    llm = getattr(getattr(gateway, "loop", None), "llm", None)
+    old = getattr(result, "assistant_text", "") or ""
+    if llm is None:
+        # No model to rewrite with: append the facts rather than silently
+        # leaving the stale answer standing.
+        if hasattr(result, "assistant_text"):
+            result.assistant_text = (
+                old + "\n\n— ruko, ye abhi search kiya —\n" + found[:1200])
+        return True
+
+    try:
+        from .agent_loop import LLMRequest
+        prompt = (
+            "Owner asked: " + scan + "\n\n"
+            "You answered this from memory, without searching, and your "
+            "training data is out of date. Here are FRESH web results:\n\n"
+            + found[:6000] + "\n\n"
+            "Answer his question again using ONLY these results. Same voice "
+            "as always — casual Hinglish, short. Do NOT mention that you "
+            "searched again or that you were wrong; just give the current "
+            "answer. If the results genuinely do not answer it, say you "
+            "could not find it rather than guessing."
+        )
+        resp = await llm(LLMRequest(
+            model=getattr(gateway.config, "model", "") or "",
+            messages=[{"role": "user", "content": prompt}]))
+        fixed = (getattr(resp, "content", "") or "").strip()
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("recency guard: re-answer failed (%s: %s)",
+                       type(e).__name__, e)
+        fixed = ""
+
+    if fixed and hasattr(result, "assistant_text"):
+        result.assistant_text = fixed
+    elif hasattr(result, "assistant_text"):
+        result.assistant_text = (
+            old + "\n\n— ruko, ye abhi search kiya —\n" + found[:1200])
+    return True
+
+
 def enforce_memory_intent(
     *,
     chat_id: int,
@@ -528,6 +637,18 @@ async def apply_async_guards(
                     report["delegation_fired"] = "work"
         except Exception as e:
             logger.exception(f"delegation guard wrapper failed: {e}")
+
+    # After delegation: if that fired, the reply is already an honest
+    # hand-off and there is nothing stale to correct.
+    if not report.get("delegation_fired"):
+        try:
+            if await enforce_recency(
+                gateway=gateway, result=result, user_text=text,
+                ctx=ctx, chat_id=chat_id,
+            ):
+                report["recency_fired"] = True
+        except Exception as e:
+            logger.exception(f"recency guard wrapper failed: {e}")
 
     if bootstrap_store := getattr(gateway, "bootstrap_store", None):
         try:
