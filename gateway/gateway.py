@@ -456,6 +456,31 @@ def _thinking_models() -> set:
     return {m.strip() for m in raw.split(",") if m.strip()}
 
 
+def _delegation_tools_block(messages) -> str:
+    """The run_agent spec lifted out of the real system prompt, or "".
+
+    Tools reach the model as a <tools> JSON-lines block inside the system
+    message (protocol.tools_schema.tools_to_block), so the degrade path --
+    which swaps that whole message for _degraded_note -- silently removed
+    every tool. Carrying ONE across keeps delegation alive on a degraded
+    turn without handing a 0.6b model 105 schemas.
+    """
+    try:
+        for m in messages or []:
+            if not isinstance(m, dict) or m.get("role") != "system":
+                continue
+            body = m.get("content") or ""
+            if "<tools>" not in body:
+                continue
+            inner = body.split("<tools>", 1)[1].split("</tools>", 1)[0]
+            for line in inner.splitlines():
+                if '"name":"run_agent"' in line.replace(" ", ""):
+                    return "<tools>\n" + line.strip() + "\n</tools>"
+    except Exception:                                          # noqa: BLE001
+        pass
+    return ""
+
+
 def _wants_thinking(model: str) -> bool:
     return (model or "").strip() in _thinking_models()
 
@@ -520,8 +545,12 @@ async def ollama_llm(url: str, *,
         "ollama.com sign-out, or the Ollama weekly quota.\n"
         "You are Zara, Owner's AI companion. Reply in his style: casual Hinglish, warm, short. "
         "You are running on a tiny local model right now because the cloud is down, so you "
-        "CANNOT use tools, read files, search, or run anything — say so plainly if he asks "
-        "for those. Never pretend an action happened. Keep it to a couple of lines."
+        "CANNOT read files, search, or run anything — say so plainly if he asks "
+        "for those. Never pretend an action happened. Keep it to a couple of lines.\n"
+        "ONE exception: if Owner is asking for real WORK (build/code/research/"
+        "fix), you may still hand it to a specialist by calling run_agent — the "
+        "sub-agent runs on its own model and does not need the cloud brain you "
+        "lost. Prefer that over telling him it cannot be done."
     )
 
     async def call(req: LLMRequest, on_token=None) -> LLMResponse:
@@ -621,7 +650,11 @@ async def ollama_llm(url: str, *,
                     pass
                 _convo = [m for m in req.messages
                           if isinstance(m, dict) and m.get("role") != "system"]
-                degraded = [{"role": "system", "content": _degraded_note},
+                _sys = _degraded_note
+                _tb = _delegation_tools_block(req.messages)
+                if _tb:
+                    _sys = _sys + "\n\n" + _tb
+                degraded = [{"role": "system", "content": _sys},
                             *_convo[-6:]]
                 data = await _post_stream(fallback_model, degraded, on_token)
                 used = fallback_model
@@ -637,7 +670,18 @@ async def ollama_llm(url: str, *,
 
         used = req.model
         try:
-            data = await _post(req.model, req.messages)
+            try:
+                data = await _post(req.model, req.messages)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as _e1:
+                # Retry the PRIMARY before giving up on it. Measured
+                # 2026-08-24: the real payload (19k prompt + 105 tools) 500s
+                # on ~1 call in 5, and every one of those became a toolless
+                # degraded reply that legacy_guards had to rescue. One retry
+                # takes that from ~20% to ~4%.
+                logger.warning("ollama %s failed (%s) — retrying primary once",
+                               req.model, type(_e1).__name__)
+                await asyncio.sleep(1.0)
+                data = await _post(req.model, req.messages)
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             # Cloud model unreachable (auth drop / outage / timeout). Degrade to
             # the local model so Zara still answers while the health_check
@@ -658,7 +702,11 @@ async def ollama_llm(url: str, *,
             # is the whole job here.
             _convo = [m for m in req.messages
                       if isinstance(m, dict) and m.get("role") != "system"]
-            degraded = [{"role": "system", "content": _degraded_note}, *_convo[-6:]]
+            _sys = _degraded_note
+            _tb = _delegation_tools_block(req.messages)
+            if _tb:
+                _sys = _sys + "\n\n" + _tb
+            degraded = [{"role": "system", "content": _sys}, *_convo[-6:]]
             data = await _post(fallback_model, degraded)
             used = fallback_model
         msg = data.get("message", {})
