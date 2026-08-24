@@ -246,7 +246,7 @@ class HiringAgent(BaseSubAgent):
             logger.warning(f"recruiter: missing tools {missing}")
 
         try:
-            llm = await ollama_llm(OLLAMA_URL)
+            llm = await ollama_llm(OLLAMA_URL, fallback_model=None)  # no qwen3:0.6b degrade
         except Exception as e:
             return SubAgentResult(output=f"[error] failed to init recruiter LLM: {e}", status="error")
 

@@ -443,7 +443,15 @@ _FALLBACK_MODELS: Dict[str, List[str]] = {
     # access to news...") on ml_intern's news-brief payload — not a hard
     # empty, but useless. Put kimi-k2.5 first so a single failure retries
     # the working model before falling through to the refusaler.
-    "ml_intern": ["gpt-oss:120b-cloud", "kimi-k2.6:cloud"],
+    # 2026-08-23: moved OFF :cloud entirely. The whole ollama.com
+    # account is weekly-capped, and this ladder is what sent Nova to
+    # gpt-oss:120b-cloud at 22:10, which 502'd mid-run and triggered
+    # the qwen3:0.6b degrade that shipped a 93-char stub as her
+    # briefing. super-120b is the OTHER entitled NIM model (the
+    # primary is nemotron-3-ultra-550b) -- verified tool-calling on
+    # the shim the same day. The other agents' ladders are still all
+    # :cloud and still dead; not fixed here.
+    "ml_intern": ["nvidia/nemotron-3-super-120b-a12b"],
     "recruiter": ["kimi-k2.6:cloud"],
     # 2026-07-30: researcher had NO ladder, so a single empty synthesis was
     # terminal and got archived as a successful (empty) report.
@@ -470,7 +478,26 @@ def _looks_empty(result) -> bool:
         # burned its one attempt and the empty run was recorded as a success.
         "research synthesis failed",
         "synthesis failed",
-    ))
+    )) or _leaked_tool_call(out)
+
+
+def _leaked_tool_call(out: str) -> bool:
+    """True if the reply IS a tool call the model emitted as prose.
+
+    nemotron-3-ultra ended Nova's 2026-08-23 22:00 run by writing
+        <tool_call>{"name": "web_fetch", "arguments": {...}}</tool_call>
+    as its final assistant text after burning all 24 rounds. That is
+    never a valid answer, so it is worth a retry on another model.
+
+    Deliberately anchored to the START of the reply: an agent quoting
+    tool-call syntax while explaining itself is legitimate, and must
+    not be thrown away.
+    """
+    head = (out or "").strip()[:200].lower()
+    return (head.startswith("<tool_call>")
+            or head.startswith("<function_call>")
+            or head.startswith('{"name":')
+            or head.startswith('{"name" :'))
 
 
 def save_result_to_memory(store, canonical, task, result):

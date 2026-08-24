@@ -437,7 +437,33 @@ def register_web_skills(gw) -> None:
 # Built-in LLM client (Ollama)
 # ---------------------------------------------------------------------------
 
-async def ollama_llm(url: str) -> LLMCallable:
+_FALLBACK_FROM_ENV = "__from_env__"
+
+
+def _thinking_models() -> set:
+    """Models that must be called with thinking ENABLED.
+
+    Everything else keeps think=False -- disabling it is what stops thinking
+    models from returning an empty content field (2026-07-03). kimi-k3 is the
+    exception because its tool calling collapses without it.
+
+    Read from the env each call so it is tunable without a code edit:
+    ZARA_THINKING_MODELS, comma-separated. Set it empty to restore the old
+    global-False behaviour.
+    """
+    import os as _o
+    raw = _o.environ.get("ZARA_THINKING_MODELS", "moonshotai/kimi-k3")
+    return {m.strip() for m in raw.split(",") if m.strip()}
+
+
+def _wants_thinking(model: str) -> bool:
+    return (model or "").strip() in _thinking_models()
+
+
+
+async def ollama_llm(url: str, *,
+                     fallback_model=_FALLBACK_FROM_ENV
+                     ) -> LLMCallable:
     """Return an LLMCallable that POSTs to Ollama's /api/chat.
 
     Uses the chat endpoint (not /api/generate) so we can pass messages
@@ -465,7 +491,26 @@ async def ollama_llm(url: str) -> LLMCallable:
     # A small always-LOCAL model to fall back to when the cloud model is
     # unreachable (ollama.com device auth de-authorizes every ~1-2 days, and
     # Zara is otherwise 100% cloud → total outage). Degrade instead of dying.
-    fallback_model = _os.environ.get("OLLAMA_FALLBACK_MODEL", "qwen3:0.6b").strip()
+    # Callers that must NOT degrade pass fallback_model=None.
+    #
+    # The degrade path exists so ZARA still answers a chat turn while
+    # the watchdog pages Owner. It is actively harmful for an
+    # unattended SUB-AGENT: on 2026-08-23 22:17 gpt-oss:120b-cloud
+    # 502'd mid-run and qwen3:0.6b wrote Nova's final synthesis.
+    # Handed only the last 6 messages and no tools, it answered the
+    # last tool result (a 404) rather than the task --
+    #   "The page is a 404 error ... Let me know if you need help!"
+    # -- and that 93-char stub was DELIVERED as the ML briefing with
+    # status=success. _degraded_note also hard-codes "You are Zara",
+    # overwriting the sub-agent's identity on top of it.
+    #
+    # Raising instead lets SubAgentRunner's retry ladder try a
+    # different model, which is the behaviour that was wanted.
+    if fallback_model == _FALLBACK_FROM_ENV:
+        fallback_model = _os.environ.get(
+            "OLLAMA_FALLBACK_MODEL", "qwen3:0.6b").strip()
+    else:
+        fallback_model = (fallback_model or "").strip()
     _degraded_note = (
         "⚠️ DEGRADED MODE: BOTH cloud backends failed (NVIDIA NIM and "
         "Ollama), so you are running on a small LOCAL fallback model. Keep "
@@ -489,7 +534,7 @@ async def ollama_llm(url: str) -> LLMCallable:
                 # answer in message.thinking and leave content EMPTY unless
                 # thinking is disabled — the 2026-07-03 "(reasoner produced no
                 # text)" bug. All served models accept think=false (verified).
-                "think": False,
+                "think": _wants_thinking(model),
                 "options": req.options,
             }
             # Debug log removed 2026-08-06 — was generating 100+ entries/day
@@ -514,7 +559,7 @@ async def ollama_llm(url: str) -> LLMCallable:
                 "model": model,
                 "messages": messages,
                 "stream": True,
-                "think": False,
+                "think": _wants_thinking(model),
                 "options": req.options,
             }
             acc: list[str] = []
@@ -1927,14 +1972,51 @@ def _builtin_skills() -> list[Skill]:
         model = (args.get("model") or MODEL)
 
         async def llm_async(messages, temperature=0.4, ctx=16384):
+            # think is per-model: a thinking model with thinking OFF returns
+            # an empty content field, which this function cannot distinguish
+            # from a refusal. See gateway._wants_thinking.
             payload = {"model": model, "messages": messages, "stream": False,
+                       "think": _wants_thinking(model),
                        "options": {"num_ctx": ctx, "temperature": temperature}}
             loop = asyncio.get_event_loop()
-            r = await loop.run_in_executor(
-                None, lambda: _rq.post(OLLAMA_URL, json=payload, timeout=180))
-            if r.status_code == 200:
+
+            # Retry once. The failures here are transport-transient (3 NIM
+            # 502s on 2026-08-23), and one retry is the difference between a
+            # morning brief with a news section and one without.
+            last = ""
+            for attempt in (1, 2):
+                try:
+                    r = await loop.run_in_executor(
+                        None,
+                        lambda: _rq.post(OLLAMA_URL, json=payload, timeout=300))
+                except Exception as e:                         # noqa: BLE001
+                    last = f"{type(e).__name__}: {e}"
+                    logger.warning("deep_research llm: attempt %d raised (%s)",
+                                   attempt, last)
+                    continue
+                if r.status_code != 200:
+                    # Was silently swallowed as "". Log it -- an empty report
+                    # and a 502 need different fixes, and for two days they
+                    # looked identical.
+                    last = f"HTTP {r.status_code}: {r.text[:200]}"
+                    logger.warning("deep_research llm: attempt %d -> %s",
+                                   attempt, last)
+                    continue
                 d = r.json()
-                return (d.get("message", {}) or {}).get("content", "") or d.get("response", "")
+                msg = d.get("message", {}) or {}
+                out = msg.get("content", "") or d.get("response", "") or ""
+                if out.strip():
+                    return out
+                # 200 with empty content: name the likely cause rather than
+                # returning "" and letting the caller guess.
+                last = ("200 but empty content"
+                        + (" (answer went to `thinking`)"
+                           if msg.get("thinking") or msg.get("reasoning_content")
+                           else ""))
+                logger.warning("deep_research llm: attempt %d -> %s (model=%s)",
+                               attempt, last, model)
+            logger.error("deep_research llm: both attempts failed on %s — %s",
+                         model, last)
             return ""
 
         try:

@@ -129,7 +129,8 @@ class MLInternAgent(BaseSubAgent):
         if _os.environ.get("ZARA_ML_BACKEND") == "claude_code":
             try:
                 from agents import claude_code_backend as _cc
-                _r = await _cc.run_task(task, profile="write")
+                _r = await _cc.run_task(task, profile="write",
+                                        agent="ml_intern")
                 _out = _r.get("output") or ""
                 if _r.get("files"):
                     _out += ("\n\nchanged: " + ", ".join(_r["files"][:20])
@@ -170,7 +171,7 @@ class MLInternAgent(BaseSubAgent):
             logger.warning(f"ml_intern: missing tools {missing}")
 
         try:
-            llm = await ollama_llm(OLLAMA_URL)
+            llm = await ollama_llm(OLLAMA_URL, fallback_model=None)  # no qwen3:0.6b degrade
         except Exception as e:
             return SubAgentResult(output=f"[error] failed to init ml_intern LLM: {e}", status="error")
 

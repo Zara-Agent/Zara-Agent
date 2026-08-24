@@ -119,6 +119,59 @@ _SCOPE_HINT = (
 
 
 
+#: Appended to UI/web tasks. The design references are in the repo's
+#: CLAUDE.md, but at line 1563 of 1633 -- the tail of the context window,
+#: which a non-Claude model on the shim will not act on. _SCOPE_HINT already
+#: showed that task-appended instructions land; this is the same lever.
+#:
+#: Written as REJECTIONS of specific defaults rather than "be tasteful",
+#: because the failure is not lack of effort, it is reaching for the same
+#: template every time. Measured 2026-08-23 21:18: a coffee-brand site that
+#: passed tag-balance, non-empty and render checks and was still #8B4513 on
+#: white, 4.2KB, no hero. None of the harness checks can see design.
+_DESIGN_HINT = (
+    "\n\nDESIGN BAR — this is judged on how it LOOKS, and the automated "
+    "checks cannot see that, so they are not the bar.\n"
+    "Do NOT ship the default AI-generated look. Specifically avoid: centred "
+    "black text on a white page; one generic accent colour; a row of "
+    "identical evenly-spaced cards; a purple gradient; glassmorphism; a page "
+    "that opens with a heading instead of a hero.\n"
+    "Instead, commit to actual decisions:\n"
+    "- A real palette: background, surface, text, muted-text and at least "
+    "one accent, defined as CSS custom properties, plus a dark-mode block. "
+    "Pick colours that belong to THIS brand, not defaults.\n"
+    "- A type scale with a genuinely large display size for the hero, and a "
+    "clear step down to body text. Set line-height and letter-spacing.\n"
+    "- Density and rhythm: consistent spacing scale, generous section "
+    "padding, content held to a max-width so lines stay readable.\n"
+    "- An opening hero that carries the brand -- not just an <h1>.\n"
+    "- One or two considered transitions/animations, wrapped in a "
+    "prefers-reduced-motion guard.\n"
+    "- Responsive down to a phone without horizontal scrolling.\n"
+    "The repo's CLAUDE.md has the smoothui.dev / aicss.dev / shadcn notes and "
+    "the 'AI Design Slop' reference -- read that section before styling. For "
+    "a self-contained HTML page you cannot import those libraries: take the "
+    "design DECISIONS (spacing, motion curves, type scale, state treatments) "
+    "and write plain HTML/CSS.\n"
+    "Before you finish, re-read your own page and name one thing that would "
+    "make a designer call it generic, then fix it."
+)
+
+#: Task words that mean "a human is going to LOOK at this".
+_UI_TASK_WORDS = (
+    "website", "web site", "webpage", "web page", "landing", "portfolio",
+    "html", "css", "ui", "ux", "front-end", "frontend", "design", "styling",
+    "stylesheet", "dashboard", "component", "page for", "site for", "theme",
+    "layout", "brand",
+)
+
+
+def _is_ui_task(task: str) -> bool:
+    """True if the task will be judged by eye."""
+    low = (task or "").lower()
+    return any(w in low for w in _UI_TASK_WORDS)
+
+
 class ClaudeCodeUnavailable(RuntimeError):
     """Raised so the caller can fall back to the in-house loop."""
 
@@ -127,13 +180,54 @@ def available() -> bool:
     return bool(CLAUDE_BIN) and Path(CLAUDE_BIN).exists()
 
 
-async def _ar_healthy(timeout: float = 8.0) -> bool:
-    """Is agentrouter reachable, authorised, and still serving our model?
+#: Provider errors the CLI reports as ordinary output rather than a non-zero
+#: exit. The CLI exits 0 and prints the upstream refusal, so nothing raises
+#: and `except Exception` never fires -- which is how Nova returned
+#: "Failed to authenticate. API Error: 403 user quota is not enough" as a
+#: 114-character *briefing* twice on 2026-08-22 instead of falling back.
+_PROVIDER_ERROR_MARKERS = (
+    "quota is not enough",
+    "usage limit",
+    "insufficient_quota",
+    "failed to authenticate",
+    "api error: 401",
+    "api error: 403",
+    "api error: 429",
+    "rate limit",
+    "unauthorized client detected",
+)
 
-    Checks the model is actually listed rather than just that the endpoint
-    answers. agentrouter serves 3 models and they are 'custom' entries that
-    can change; a 200 on /v1/models with our id absent means the next run
-    would fail on every request instead of once here.
+
+def _quota_or_auth_error(text: str) -> bool:
+    """Is this text an upstream quota/auth refusal rather than real work?
+
+    Deliberately narrow. A coder legitimately discussing rate limits in a
+    code review must not be misread as a provider failure, so the markers
+    are provider error strings, not topic words. Only consulted on SHORT
+    replies (see _run_locked) for the same reason.
+    """
+    low = (text or "").lower()
+    return any(m in low for m in _PROVIDER_ERROR_MARKERS)
+
+
+async def _ar_healthy(timeout: float = 25.0) -> bool:
+    """Can agentrouter actually SERVE a completion right now?
+
+    This used to check /v1/models and stop there. That was the wrong test and
+    it cost Nova two briefings on 2026-08-22: /v1/models is free, so it kept
+    returning 200 with our model listed while real inference returned
+    ``403 user quota is not enough``. The probe passed, the run proceeded, and
+    the CLI came back in 4 seconds with an error string instead of a briefing.
+
+    So spend a couple of tokens -- a real completion is the only thing that
+    exercises quota, and quota is the failure mode we actually have.
+
+    ``thinking: disabled`` is load-bearing, not a nicety. claude-opus-5 is a
+    thinking model: with thinking on, ``max_tokens: 1`` still took **38s**
+    (it burns thinking tokens before the cap applies), which blew a 20s
+    probe budget and made _pick_provider fall back for EVERY agent -- a
+    health check that reports permanent illness. Disabled, the same call is
+    2.4s.
     """
     key = _ar_key()
     if not key:
@@ -144,38 +238,56 @@ async def _ar_healthy(timeout: float = 8.0) -> bool:
         return False
     try:
         async with aiohttp.ClientSession() as s:
-            async with s.get(
-                f"{AR_URL}/v1/models",
+            async with s.post(
+                f"{AR_URL}/v1/messages",
                 headers={"Authorization": f"Bearer {key}",
+                         "x-api-key": key,
+                         "anthropic-version": "2023-06-01",
+                         "Content-Type": "application/json",
                          "User-Agent": _AR_UA},
+                json={"model": AR_MODEL, "max_tokens": 4,
+                      "thinking": {"type": "disabled"},
+                      "messages": [{"role": "user", "content": "hi"}]},
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as r:
+                body = await r.text()
                 if r.status != 200:
-                    logger.warning("claude_code: agentrouter /v1/models -> %s",
-                                   r.status)
+                    logger.warning(
+                        "claude_code: agentrouter probe -> %s %s",
+                        r.status, body[:200].replace("\n", " "))
                     return False
-                data = await r.json()
-        ids = {m.get("id") for m in (data.get("data") or [])}
-        if AR_MODEL not in ids:
-            logger.warning(
-                "claude_code: agentrouter is up but %r is not in its model "
-                "list (%s) -- falling back to the shim",
-                AR_MODEL, ", ".join(sorted(i for i in ids if i)) or "none")
+        # A 200 whose body is an error payload counts as unhealthy: the
+        # gateway answers 200 and puts the refusal in the body.
+        if _quota_or_auth_error(body):
+            logger.warning("claude_code: agentrouter 200 but body is an "
+                           "error: %s", body[:200].replace("\n", " "))
             return False
         return True
     except Exception as e:  # noqa: BLE001
-        logger.warning("claude_code: agentrouter probe failed (%s)", e)
+        # Log the type as well: an asyncio timeout stringifies to "" and the
+        # bare "probe failed ()" it produced was unreadable.
+        logger.warning("claude_code: agentrouter probe failed (%s: %s)",
+                       type(e).__name__, e)
         return False
 
 
-async def _pick_provider() -> tuple[str, str, str]:
+async def _pick_provider(agent: str = "coder") -> tuple[str, str, str]:
     """Return (label, base_url, model) for this run.
 
-    Probed per run, not cached: a run is minutes long and costs a lot more
-    than an 8s check, and a stale 'agentrouter is fine' would fail every
-    request in the run rather than one probe.
+    Per-AGENT, because three agents share this backend -- coder (Rhea),
+    ml_intern (Nova) and reasoner (Sia) -- and one global switch moved all
+    three onto agentrouter at once. Nova's twice-daily briefing is scheduled
+    and unattended, so she is the one that must not sit on a provider with
+    exhaustible quota. ZARA_<AGENT>_PROVIDER wins over ZARA_CODER_PROVIDER,
+    which stays the global default.
+
+    Probed per run, not cached: a run is minutes long and costs far more than
+    the probe, and a stale "agentrouter is fine" would fail every request in
+    the run rather than one probe.
     """
-    forced = (os.environ.get("ZARA_CODER_PROVIDER") or "auto").strip().lower()
+    specific = os.environ.get(f"ZARA_{agent.upper()}_PROVIDER")
+    forced = (specific or os.environ.get("ZARA_CODER_PROVIDER")
+              or "auto").strip().lower()
     if forced == "shim":
         return "shim", SHIM_URL, MODEL
     if forced == "agentrouter":
@@ -224,10 +336,13 @@ async def _drop_worktree(path: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-async def run_task(task: str, *, profile: str = "write") -> dict:
+async def run_task(task: str, *, profile: str = "write",
+                   agent: str = "coder") -> dict:
     """Run one task in an isolated worktree. Returns a dict for SubAgentResult.
 
     profile: "write" (read/edit/test) or "read" (analysis, no Edit/Write).
+    agent:   which sub-agent is calling, so ZARA_<AGENT>_PROVIDER can pin a
+             provider per agent instead of all three sharing one switch.
     Keys: output, status, files (changed paths), branch, diff.
     """
     if not available():
@@ -237,13 +352,43 @@ async def run_task(task: str, *, profile: str = "write") -> dict:
                           "try again when it finishes",
                 "status": "error", "files": [], "branch": None}
     async with _RUN_LOCK:
-        return await _run_locked(task, profile)
+        r = await _run_locked(task, profile, agent)
+        # Provider refused (quota/auth) rather than did the work. The CLI
+        # exits 0 with the refusal as its output, so this cannot be caught by
+        # the caller's `except Exception` -- retry once on the other provider
+        # instead of handing an error string back as a result.
+        if r.pop("_provider_failed", False):
+            other = "shim" if r.get("_provider") == "agentrouter" \
+                else "agentrouter"
+            logger.warning("claude_code: %s refused (quota/auth) — retrying "
+                           "%s on %s", r.get("_provider"), agent, other)
+            prev = os.environ.get("ZARA_CODER_PROVIDER")
+            os.environ["ZARA_CODER_PROVIDER"] = other
+            try:
+                r2 = await _run_locked(task, profile, agent,
+                                       force_provider=other)
+            finally:
+                if prev is None:
+                    os.environ.pop("ZARA_CODER_PROVIDER", None)
+                else:
+                    os.environ["ZARA_CODER_PROVIDER"] = prev
+            r2.pop("_provider_failed", None)
+            r2.pop("_provider", None)
+            return r2
+        r.pop("_provider", None)
+        return r
 
 
-async def _run_locked(task: str, profile: str) -> dict:
+async def _run_locked(task: str, profile: str, agent: str = "coder",
+                      *, force_provider: str | None = None) -> dict:
     tag = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     path, branch = await _make_worktree(tag)
-    provider, base_url, model = await _pick_provider()
+    if force_provider == "shim":
+        provider, base_url, model = "shim", SHIM_URL, MODEL
+    elif force_provider == "agentrouter":
+        provider, base_url, model = "agentrouter", AR_URL, AR_MODEL
+    else:
+        provider, base_url, model = await _pick_provider(agent)
     if provider == "agentrouter":
         auth = _ar_key()
     else:
@@ -270,15 +415,19 @@ async def _run_locked(task: str, profile: str) -> dict:
         # otherwise refuse to assume a context window.
         env["CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT"] = "1"
         env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = MAX_CONTEXT
-    logger.info("claude_code: provider=%s model=%s branch=%s",
-                provider, model, branch)
+    logger.info("claude_code: agent=%s provider=%s model=%s branch=%s",
+                agent, provider, model, branch)
     started = time.perf_counter()
     try:
         # An allowlist does not deny what it omits -- it only withholds
         # pre-approval, and acceptEdits then approves the edit anyway. Sia
         # wrote a file on the "read" profile because of exactly that. Deny
         # writes explicitly and drop the blanket edit approval.
-        _args = [CLAUDE_BIN, "-p", task + _SCOPE_HINT,
+        _task = task + _SCOPE_HINT
+        if _is_ui_task(task):
+            _task += _DESIGN_HINT
+            logger.info("claude_code: UI task — design bar appended")
+        _args = [CLAUDE_BIN, "-p", _task,
                  "--model", model,
                  "--allowedTools", PROFILES.get(profile, ALLOWED_TOOLS)]
         if profile == "read":
@@ -301,6 +450,21 @@ async def _run_locked(task: str, profile: str) -> dict:
         # Claude Code prints an unrecognized-model notice on stderr; harmless.
         out = "\n".join(l for l in out.splitlines()
                         if "unrecognized_model" not in l).strip()
+
+        # Provider refusal, not work. Only checked on SHORT replies: a real
+        # code review may legitimately discuss rate limits, and misreading
+        # that as a provider failure would throw away a good run. A refusal
+        # is always tiny -- Nova's was 114 chars in 4 seconds against a
+        # normal 65-330s -- so the length bound costs nothing and removes
+        # the false-positive class entirely.
+        if len(out) <= 400 and _quota_or_auth_error(out):
+            await _drop_worktree(path)
+            logger.warning("claude_code: %s refused after %dms: %s",
+                           provider, int((time.perf_counter() - started) * 1000),
+                           out[:160].replace("\n", " "))
+            return {"output": f"[error] {provider} refused: {out[:200]}",
+                    "status": "error", "files": [], "branch": None,
+                    "_provider_failed": True, "_provider": provider}
 
         _checks_failed = False
         # What actually changed -- ground truth, not the coder's word for it.

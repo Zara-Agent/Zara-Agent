@@ -97,6 +97,14 @@ PRIMARY_TIMEOUT = int(os.environ.get("NIM_PRIMARY_TIMEOUT", "75"))
 #   nemotron-nano-12b-v2-vl 598ms
 # Verified NOT usable, do not reintroduce without re-probing:
 #   moonshotai/kimi-k2.6      404 not entitled
+# Verified USABLE 2026-08-23:
+#   moonshotai/kimi-k3        entitled; tool-calls correctly.
+#     CAUTION it is a THINKING model: with thinking ON it emits
+#     proper tool_calls, with think:false it emits ZERO tool calls
+#     and FABRICATES (claimed a web search it never ran, dated it
+#     Feb 2026). Safe via anthropic_shim (:11436), which does not
+#     touch the think flag. NOT safe via gateway.ollama_llm, which
+#     hardcodes think:false.
 #   openai/gpt-oss-120b       timeout
 #   deepseek-v4-flash         timeout
 #   mistralai/codestral-22b   404 not entitled
@@ -117,6 +125,11 @@ _PAIRS: list[tuple[str, str]] = [
     # With Ollama quota-blocked the coder silently inherited the
     # worst-grounded model available.
     ("nvidia/nemotron-3-ultra-550b-a55b", "kimi-k2.7-code:cloud"),
+    # coding (Rhea) 2026-08-23, per Owner: NVIDIA side kimi-k3,
+    # Ollama side glm-5.2. MUST stay above the evolution row —
+    # _build_failover_maps setdefaults, so whichever row names
+    # glm-5.2:cloud FIRST decides its NIM lifeboat.
+    ("moonshotai/kimi-k3", "glm-5.2:cloud"),
     # evolution / skill codegen — glm-5.2 on NIM is ~59s, so its lifeboat is
     # a nemotron rather than the NIM glm.
     ("nvidia/nemotron-3-ultra-550b-a55b", "glm-5.2:cloud"),

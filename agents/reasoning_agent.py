@@ -89,7 +89,8 @@ class ReasoningAgent(BaseSubAgent):
         if _os.environ.get("ZARA_REASONER_BACKEND") == "claude_code":
             try:
                 from agents import claude_code_backend as _cc
-                _r = await _cc.run_task(task, profile="read")
+                _r = await _cc.run_task(task, profile="read",
+                                        agent="reasoner")
                 _out = _r.get("output") or ""
                 if _r.get("files"):
                     _out += ("\n\nchanged: " + ", ".join(_r["files"][:20])
@@ -125,7 +126,7 @@ class ReasoningAgent(BaseSubAgent):
                 reg.add(skill)
 
         try:
-            llm = await ollama_llm(OLLAMA_URL)
+            llm = await ollama_llm(OLLAMA_URL, fallback_model=None)  # no qwen3:0.6b degrade
         except Exception as e:
             return SubAgentResult(output=f"[error] failed to init reasoning LLM: {e}", status="error")
 
