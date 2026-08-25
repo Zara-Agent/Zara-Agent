@@ -3612,6 +3612,23 @@ class Gateway:
             f"turn chat={chat_id} rounds={result.rounds} "
             f"tools={len(result.tool_calls)} dur={result.duration_ms}ms"
         )
+        # Outcome bus (zara-healer step 1). Same facts as the line above,
+        # machine-readable. `work_shaped` is a bool computed from `text`;
+        # the message itself never reaches the bus.
+        try:
+            from gateway.outcomes import emit as _emit_outcome, work_shaped as _ws
+            _emit_outcome(
+                "turn_done",
+                chat_id=chat_id,
+                rounds=result.rounds,
+                tools=len(result.tool_calls or []),
+                chars=len(result.assistant_text or ""),
+                dur_ms=result.duration_ms,
+                errors=len(result.errors or []),
+                work_shaped=_ws(text),
+            )
+        except Exception:                                      # noqa: BLE001
+            pass
         return result
 
     # ---- shutdown ----

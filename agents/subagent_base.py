@@ -789,3 +789,25 @@ class SubAgentRunner:
             agent.model = primary
             _DELEGATION_DEPTH.reset(_d_tok)
             _ACTIVE_AGENT.reset(_a_tok)
+            # Outcome bus (zara-healer step 1). `last` is the object actually
+            # returned on both exit paths, so this sees the real result
+            # without touching either return. Bare except on purpose:
+            # telemetry must never cost a reply.
+            try:
+                from gateway.outcomes import emit as _emit_outcome
+                _emit_outcome(
+                    "subagent_done",
+                    agent=name,
+                    status=getattr(last, "status", None),
+                    chars=len(getattr(last, "output", "") or ""),
+                    tools=getattr(last, "tool_calls", None),
+                    rounds=getattr(last, "rounds", None),
+                    files=len(getattr(last, "files", None) or []),
+                    branch=getattr(last, "branch", None),
+                    model=mdl,
+                    attempt=i + 1,
+                    attempts_total=len(attempts),
+                    chat_id=chat_id,
+                )
+            except Exception:                                  # noqa: BLE001
+                pass
