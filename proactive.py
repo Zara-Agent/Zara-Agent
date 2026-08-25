@@ -4,6 +4,7 @@ proactive.py — Two background services:
     ChannelMonitor      — watches @PythonHub, forwards + AI-summarises posts
 """
 import asyncio
+import functools
 import logging
 import random
 import time
@@ -743,7 +744,12 @@ class SensoryAutonomyLoop:
         # C. Check Termux Disk Storage Margins (Storage Guardian)
         try:
             from utils.storage_guardian import get_storage_info, run_auto_clean
-            s_info = get_storage_info()
+            # Off the event loop: get_storage_info shells out to df and
+            # run_auto_clean walks/deletes/truncates. Both are synchronous,
+            # and this coroutine is the bot's heartbeat -- a sweep running
+            # here stalls every turn and every cron tick until it finishes.
+            _loop = asyncio.get_event_loop()
+            s_info = await _loop.run_in_executor(None, get_storage_info)
             # 2026-08-24: 0.05 -> 0.4. At 50MB the auto-clean fires far
             # too late to matter -- the card sat at 126M free with
             # services degrading and the guardian stayed silent, because
@@ -752,7 +758,8 @@ class SensoryAutonomyLoop:
             # every 15m; 0.05 overcorrected past useful.)
             if s_info.get("raw_avail_gb", 100.0) < 0.4:
                 logger.warning(f"🧹 Storage Guardian: Low space alert ({s_info['avail']} free). Triggering auto-clean...")
-                clean_report = run_auto_clean(max_age_days=14)
+                clean_report = await _loop.run_in_executor(
+                    None, functools.partial(run_auto_clean, max_age_days=14))
                 telemetry_alerts.append(f"🧹 **Storage Guardian**: Available storage dropped below 400MB ({s_info['avail']}).\n{clean_report}")
         except Exception as se:
             logger.error(f"Failed to execute Storage Guardian telemetry check: {se}")
