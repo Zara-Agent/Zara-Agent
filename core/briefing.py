@@ -526,21 +526,60 @@ async def _ai_news_bullets(gateway=None) -> str:
     return bullets
 
 
-async def compose_briefing(*, gateway=None, reflection: str = "",
-                           include_news: bool = True,
-                           surface: str = "default"):
-    """Build the unified morning briefing. Returns (intro, sections): intro is
-    the warm Hinglish greeting, sections is an ordered list of (title, body)
-    tuples. Both Telegram and Discord render this identically.
+# \u2500\u2500 per-day shared snapshot \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# Both surfaces render the same briefing, but they run ~30 min apart in two
+# SEPARATE processes (zara Telegram service ~08:30, zara-discord ~08:00).
+# shared_sections() and _jobs() MARK rows shown as a side effect, so the first
+# surface to run consumed the fresh jobs + feeds and the second got scraps \u2014
+# two briefings that disagreed on jobs, headlines, deals and site-status
+# (2026-08-25). The snapshot is built once by whichever surface runs first;
+# the other reads it verbatim (no re-marking, no re-querying). Keyed by date so
+# yesterday's snapshot is ignored. The READ path does no network and no
+# deep_research, so the ticked Telegram surface can never stall on it \u2014 safer
+# than before, where Telegram's own build ran deep_research inside the 300s
+# cron tick (the 2026-08-13 silent-loss bug shape).
 
-    `surface` is passed through to shared_sections so each surface keeps
-    its own site-status high-water mark."""
-    import asyncio
+def _snapshot_path(date: str):
+    base = os.environ.get("AGENT_DATA_DIR") or str(Path.home() / ".agent_data")
+    return Path(base) / f"briefing_snapshot_{date}.json"
+
+
+def _load_snapshot(date: str):
+    """Today's snapshot, or None if missing/stale/corrupt (\u2192 rebuild)."""
+    try:
+        p = _snapshot_path(date)
+        if not p.exists():
+            return None
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if d.get("date") != date or "sections" not in d:
+            return None
+        return d
+    except Exception:
+        return None
+
+
+def _save_snapshot(date: str, data: dict) -> None:
+    """Atomic write so a reader never sees a half-written file."""
+    try:
+        p = _snapshot_path(date)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({**data, "date": date}, indent=1),
+                       encoding="utf-8")
+        tmp.replace(p)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("briefing: could not persist snapshot: %s", e)
+
+
+async def _build_briefing_data(*, surface: str = "default",
+                               include_news: bool = True,
+                               gateway=None) -> dict:
+    """The snapshot-able briefing payload: weather + sections. Does everything
+    compose_briefing does except the intro rephrase. This is what both surfaces
+    share via the per-day snapshot. Returns {"weather": str, "sections": [...]}."""
     loop = asyncio.get_event_loop()
-    weather = await loop.run_in_executor(None, weather_line)
-    intro_raw = "\n\n".join(x for x in [reflection, weather] if x) or "Good morning!"
-    intro, tasks, reminders, overnight, cal, gh, shared, news = await asyncio.gather(
-        loop.run_in_executor(None, rephrase_intro, intro_raw),
+    weather, tasks, reminders, overnight, cal, gh, shared, news = await asyncio.gather(
+        loop.run_in_executor(None, weather_line),
         loop.run_in_executor(None, _tasks_lines),
         loop.run_in_executor(None, todays_reminders),
         loop.run_in_executor(None, overnight_results),
@@ -567,4 +606,47 @@ async def compose_briefing(*, gateway=None, reflection: str = "",
             sections.append((title, "\n".join(f"\u2022 {l}" for l in lines)))
     if news:
         sections.append(("\U0001F5DE\uFE0F AI/ML news", news))
-    return intro, sections
+    return {"weather": weather or "", "sections": sections}
+
+
+async def compose_briefing(*, gateway=None, reflection: str = "",
+                           include_news: bool = True,
+                           surface: str = "default"):
+    """Backward-compat one-shot briefing (NO snapshot). Used by manual/relief
+    calls (e.g. compose_briefing(gateway=None, include_news=False)); the live
+    Telegram + Discord surfaces use compose_briefing_cached so they share one
+    per-day snapshot. Returns (intro, sections)."""
+    loop = asyncio.get_event_loop()
+    data = await _build_briefing_data(surface=surface, include_news=include_news,
+                                      gateway=gateway)
+    intro_raw = ("\n\n".join(x for x in [reflection, data["weather"]] if x)
+                 or "Good morning!")
+    intro = await loop.run_in_executor(None, rephrase_intro, intro_raw)
+    return intro, data["sections"]
+
+
+async def compose_briefing_cached(*, surface: str, reflection: str = "",
+                                  include_news: bool = True, gateway=None):
+    """The live morning briefing for a surface. Builds the per-day shared
+    snapshot on the first call of the day (marks jobs/feeds, runs deep_research
+    once), then returns the cached snapshot on every later call that day \u2014 so
+    Telegram (08:30) and Discord (08:00) render IDENTICAL content instead of
+    the first run eating the fresh jobs/feeds and the second getting scraps.
+
+    The read path does no network and no deep_research, so a ticked surface
+    (Telegram's 300s cron tick) cannot stall on it. Each surface still
+    rephrases its own intro from its own reflection + the shared weather, so a
+    surface keeps its morning_reflection. Returns (intro, sections)."""
+    import datetime as _dt
+    today = _dt.date.today().isoformat()
+    snap = _load_snapshot(today)
+    if snap is None:
+        snap = await _build_briefing_data(surface=surface,
+                                          include_news=include_news,
+                                          gateway=gateway)
+        _save_snapshot(today, snap)
+    loop = asyncio.get_event_loop()
+    intro_raw = ("\n\n".join(x for x in [reflection, snap.get("weather", "")] if x)
+                 or "Good morning!")
+    intro = await loop.run_in_executor(None, rephrase_intro, intro_raw)
+    return intro, snap["sections"]

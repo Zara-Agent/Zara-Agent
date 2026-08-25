@@ -1658,9 +1658,10 @@ async def _morning_briefing():
             _gw.memory._meta_set(DISCORD_CHAT_ID, "morning_reflection", "")
     except Exception:  # noqa: BLE001
         reflection = ""
-    from core.briefing import compose_briefing
-    intro, sections = await compose_briefing(gateway=_gw, reflection=reflection,
-                                             surface="discord")
+    from core.briefing import compose_briefing_cached
+    intro, sections = await compose_briefing_cached(gateway=_gw, reflection=reflection,
+                                                    include_news=True,
+                                                    surface="discord")
     parts = [f"\U0001F305 {intro}",
              f"\U0001F4C5 {datetime.datetime.now().strftime('%A, %d %B %Y')}"]
     for _title, _body in sections:

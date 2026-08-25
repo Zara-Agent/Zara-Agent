@@ -283,8 +283,8 @@ async def maybe_send(memory) -> str:
         except Exception:
             pass
 
-        from core.briefing import compose_briefing
-        intro, sections = await compose_briefing(
+        from core.briefing import compose_briefing_cached
+        intro, sections = await compose_briefing_cached(
             gateway=_get_gateway(), reflection=reflection, include_news=True,
             surface="telegram")
         text = intro
