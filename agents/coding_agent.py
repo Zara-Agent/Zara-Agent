@@ -566,7 +566,9 @@ class CodingAgent(BaseSubAgent):
             f"errors={len(result.errors)} verify_passes={verify_passes} "
             f"verified={verified} edited={edited} files={len(files)}"
         )
-        return SubAgentResult(output=out, status=status, files=files)
+        return SubAgentResult(output=out, status=status, files=files,
+                              tool_calls=len(result.tool_calls or []),
+                              rounds=getattr(result, "rounds", 0))
 
 
 _coding_agent = CodingAgent()

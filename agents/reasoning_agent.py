@@ -156,7 +156,9 @@ class ReasoningAgent(BaseSubAgent):
             f"reasoning_agent done: rounds={result.rounds} tools={len(result.tool_calls)} "
             f"errors={len(result.errors)}"
         )
-        return SubAgentResult(output=out, status=status)
+        return SubAgentResult(output=out, status=status,
+                              tool_calls=len(result.tool_calls or []),
+                              rounds=getattr(result, "rounds", 0))
 
 
 _reasoning_agent = ReasoningAgent()

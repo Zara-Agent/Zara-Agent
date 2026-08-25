@@ -294,7 +294,9 @@ class HiringAgent(BaseSubAgent):
                         "revised" if changed else "no change")
             out = reviewed
 
-        return SubAgentResult(output=out, status=status)
+        return SubAgentResult(output=out, status=status,
+                              tool_calls=len(result.tool_calls or []),
+                              rounds=getattr(result, "rounds", 0))
 
 
 _hiring_agent = HiringAgent()
