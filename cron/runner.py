@@ -216,6 +216,23 @@ class Runner:
 
     # ---- firing ----
 
+    def _prune(self, job) -> None:
+        """Keep this job's run history bounded.
+
+        History.prune() existed with keep_runs=50 and was called NOWHERE in
+        production -- its only caller was tests/test_cron.py. The result was
+        288,136 run rows and a 51MB cron.db on a 6.9G card, one job holding
+        74,541 of them. Pruning here is one DELETE against the job that just
+        ran, rather than a periodic sweep over everything.
+
+        Never raises: a failure to prune must not turn a successful job into
+        a failed one.
+        """
+        try:
+            self.history.prune(job.id)
+        except Exception:                                      # noqa: BLE001
+            logger.debug("cron: prune failed for %s", job.name, exc_info=True)
+
     async def _fire(self, state: _JobState):
         """Execute a single firing of a job, with retries."""
         job = state.job
@@ -270,6 +287,7 @@ class Runner:
                         run_id, status="ok", attempts=attempts,
                         log="\n".join(log_lines),
                     )
+                    self._prune(job)
                     if self.on_fire:
                         try: self.on_fire(job, run_id, "ok")
                         except Exception: pass
@@ -298,6 +316,7 @@ class Runner:
                 run_id, status="failed", attempts=attempts,
                 error=last_err, log="\n".join(log_lines),
             )
+            self._prune(job)
             if self.on_fire:
                 try: self.on_fire(job, run_id, "failed")
                 except Exception: pass

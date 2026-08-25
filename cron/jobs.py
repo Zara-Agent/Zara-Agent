@@ -509,7 +509,13 @@ def default_jobs() -> list[Job]:
             schedule="@every 1m",
             callable="cron.reminders:tick",
             description="Fire any user-defined reminders (schedule_reminder skill) that are due",
-            timeout_seconds=60.0,
+            # 2026-08-25: 60 -> 180. This job also chains scheduled_agents.tick()
+            # and health_check.tick(), whose cloud-auth probe alone measures
+            # 8.3s -- and the runner fires every due job in ONE gather barrier,
+            # so it competes each minute with team_tasks(900s),
+            # proactive_messenger(180s) and routine_scheduler(60s). The tick
+            # measures 0.00s standalone; it was never slow, it was starved.
+            timeout_seconds=180.0,
             retry=RetryPolicy(max_attempts=1),
             tags=["user-facing", "reminder", "telegram"],
         ),
@@ -563,6 +569,32 @@ def default_jobs() -> list[Job]:
     ]
 
 
+#: Fields where a difference between jobs.py and the live registry is worth
+#: saying out loud. Deliberately not everything -- `status`, `next_fire_at`
+#: and friends are runtime state and differ by design.
+_DRIFT_FIELDS = ("timeout_seconds", "schedule")
+
+
+def _warn_if_drifted(live, want) -> None:
+    """Say so when a job's live definition no longer matches the source.
+
+    ensure_seeded skips any job that already exists by name, so an edit to
+    jobs.py never reaches a box that has booted before. dreaming's timeout
+    was raised 300 -> 600 in source on 2026-07-24 and the live job was still
+    300.0 a month later, timing out exactly as the comment said it would.
+
+    Warn, do not overwrite: a live value may have been tuned on purpose.
+    """
+    for f in _DRIFT_FIELDS:
+        a, b = getattr(live, f, None), getattr(want, f, None)
+        if a is None or b is None or a == b:
+            continue
+        logger.warning(
+            "cron.jobs: %s.%s drifted — live=%r, jobs.py=%r. The source edit "
+            "is NOT applied to an existing registry; update the stored job to "
+            "make it take effect.", live.name, f, a, b)
+
+
 def ensure_seeded(registry, memory) -> int:
     """If the registry is empty, seed it with the 6 default jobs.
     Otherwise leave it alone (operator may have added their own).
@@ -571,10 +603,12 @@ def ensure_seeded(registry, memory) -> int:
     non-empty, or all 6 if it was empty).
     """
     bootstrap(memory)
-    existing = {j.name for j in registry.all()}
+    live = {j.name: j for j in registry.all()}
+    existing = set(live)
     added = 0
     for job in default_jobs():
         if job.name in existing:
+            _warn_if_drifted(live[job.name], job)
             continue
         registry.add(job)
         added += 1
