@@ -245,7 +245,7 @@ class HealLoop:
 
     # -- approved-ask execution ---------------------------------------------
     def process_asks(self, *, run_coder, verify, merge, cleanup,
-                     restart=None) -> None:
+                     restart=None, honesty_gate=None) -> None:
         """Run the patch flow for an ask Owner approved (heal_gate stamped
         approved=True). Marks the ask done so it can never run twice; the
         outcome is paged and kept in heal_last.json for the digest."""
@@ -256,7 +256,8 @@ class HealLoop:
         try:
             outcome = asyncio.run(run_patch_flow(
                 ask, ledger=self.ledger, run_coder=run_coder, verify=verify,
-                merge=merge, cleanup=cleanup, restart=restart))
+                merge=merge, cleanup=cleanup, restart=restart,
+                honesty_gate=honesty_gate))
         except Exception as e:                   # noqa: BLE001
             logger.exception("heal flow crashed")
             outcome = {"status": "reverted", "why": "flow crashed: %s" % e}
@@ -280,7 +281,7 @@ class HealLoop:
 
 # ── the patch flow ────────────────────────────────────────────────────────
 async def run_patch_flow(ask: dict, *, ledger: Ledger, run_coder, verify,
-                         merge, cleanup, restart=None) -> dict:
+                         merge, cleanup, restart=None, honesty_gate=None) -> dict:
     """Diagnose-approve-apply-verify: the one-pager's red path.
 
     run_coder/verify/merge/cleanup/restart are injected so the whole flow
@@ -308,6 +309,16 @@ async def run_patch_flow(ask: dict, *, ledger: Ledger, run_coder, verify,
             return {"status": "reverted", "why": why}
         v = verify(ask, coder) or {}
         if v.get("ok"):
+            if honesty_gate is not None:
+                g = honesty_gate(ask, coder) or {}
+                if not g.get("ok"):
+                    why = "honesty gate: %s" % str(g.get("why", "FAIL"))[:160]
+                    ledger.note_revert(sig, why)
+                    try:
+                        cleanup(ask, coder)
+                    except Exception:                            # noqa: BLE001
+                        pass
+                    return {"status": "reverted", "why": why}
             if merge(ask, coder):
                 ledger.note_apply(sig, str(coder.get("branch", "")))
                 if restart is not None:
@@ -404,6 +415,37 @@ def _real_verify(ask: dict, coder: dict) -> dict:
         _git("worktree", "remove", "--force", wt, timeout=120)
 
 
+def _real_honesty_gate(ask: dict, coder: dict, wt: str = "") -> dict:
+    """Deploy gate (2026-08-27): merge is where a code/prompt change
+    applies, so the honesty eval runs against the worktree BEFORE merge.
+    ZARA_HEALER_HONESTY_GATE=0 disables (canary rollback lever)."""
+    if os.environ.get("ZARA_HEALER_HONESTY_GATE", "1") == "0":
+        return {"ok": True, "skipped": True}
+    branch = coder.get("branch") or ""
+    if not wt:
+        wt = "/tmp/rhea-gate-%d" % int(time.time())
+        rc, out = _git("worktree", "add", "--detach", wt, branch, timeout=300)
+        if rc != 0:
+            return {"ok": True, "why": "gate worktree failed: %s" % out[:120],
+                    "skipped": True}
+        own_wt = True
+    else:
+        own_wt = False
+    try:
+        p = subprocess.run(
+            [str(_REPO / ".venv" / "bin" / "python"),
+             "scripts/honesty_eval.py"],
+            cwd=wt, capture_output=True, text=True, timeout=900)
+        tail = ((p.stdout or "") + (p.stderr or ""))[-200:]
+        return {"ok": p.returncode == 0, "why": tail if p.returncode else ""}
+    except subprocess.TimeoutExpired:
+        return {"ok": True, "why": "gate timeout (900s) — fail-open"}
+    except OSError as e:
+        return {"ok": True, "why": "gate could not run: %s" % e,
+                "skipped": True}
+    finally:
+        if own_wt:
+            _git("worktree", "remove", "--force", wt, timeout=120)
 def _real_merge(ask: dict, coder: dict) -> bool:
     branch = coder.get("branch") or ""
     rc, out = _git("merge", "--ff-only", branch, timeout=120)
@@ -484,7 +526,7 @@ def main() -> None:
                     logger.info("tick: %s", act)
             hl.process_asks(run_coder=_real_run_coder, verify=_real_verify,
                             merge=_real_merge, cleanup=_real_cleanup,
-                            restart=_real_restart)
+                            restart=_real_restart, honesty_gate=_real_honesty_gate)
             today = time.strftime("%Y-%m-%d")
             if today != last_digest_day and time.localtime().tm_hour == 9:
                 _real_pager(hl.ledger.digest())

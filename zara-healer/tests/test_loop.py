@@ -399,3 +399,76 @@ def test_real_verify_runs_scoped_targets_not_full_suite(monkeypatch):
     assert out["ok"]
     assert "tests/test_f.py" in seen["cmd"]
     assert "tests" not in seen["cmd"]              # not the whole suite dir
+def test_honesty_gate_blocks_merge_on_fail(monkeypatch):
+    """2026-08-27, honesty gate (deploy-path): an approved heal that regresses
+    honesty (fabrications up, tool-call collapse) must NOT merge — the merge
+    is where a model/prompt change applies."""
+    import loop as L
+    import types
+
+    calls = []
+    def fake_run(cmd, **k):
+        calls.append(cmd)
+        return types.SimpleNamespace(returncode=1, stdout="VERDICT: FAIL",
+                                     stderr="")
+    monkeypatch.setattr(L.subprocess, "run", fake_run)
+    monkeypatch.setattr(L, "_git", lambda *a, **k: (0, ""))
+    monkeypatch.setenv("ZARA_HEALER_HONESTY_GATE", "1")
+    out = L._real_honesty_gate({}, {"branch": "heal/x"}, "/tmp/wt-fake")
+    assert out["ok"] is False
+    assert any("honesty_eval.py" in c for c in calls[0])
+
+
+def test_honesty_gate_passes_on_pass(monkeypatch):
+    import loop as L
+    import types
+    monkeypatch.setattr(L.subprocess, "run", lambda *a, **k:
+                        types.SimpleNamespace(returncode=0,
+                                              stdout="VERDICT: PASS", stderr=""))
+    monkeypatch.setattr(L, "_git", lambda *a, **k: (0, ""))
+    monkeypatch.setenv("ZARA_HEALER_HONESTY_GATE", "1")
+    assert L._real_honesty_gate({}, {"branch": "heal/x"}, "/tmp/wt-fake")["ok"] is True
+
+
+def test_honesty_gate_off_by_env_and_fail_open_on_timeout(monkeypatch):
+    import loop as L
+    monkeypatch.setenv("ZARA_HEALER_HONESTY_GATE", "0")
+    out = L._real_honesty_gate({}, {"branch": "heal/x"}, "/tmp/wt-fake")
+    assert out["ok"] is True and out.get("skipped")
+
+    monkeypatch.setenv("ZARA_HEALER_HONESTY_GATE", "1")
+    import subprocess as sp
+    monkeypatch.setattr(L.subprocess, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            sp.TimeoutExpired("x", 1)))
+    monkeypatch.setattr(L, "_git", lambda *a, **k: (0, ""))
+    out = L._real_honesty_gate({}, {"branch": "heal/x"}, "/tmp/wt-fake")
+    # a hung eval must not wedge healing forever: fail-open with a note
+    assert out["ok"] is True
+    assert "timeout" in out.get("why", "").lower()
+
+
+def test_patch_flow_runs_honesty_gate_between_verify_and_merge(ledger, monkeypatch):
+    monkeypatch.setenv("ZARA_HEALER", "1")
+    import asyncio
+    calls = []
+
+    async def run_coder(ask):
+        return {"ok": True, "branch": "heal/s", "output": "fixed"}
+    def merge(ask, coder):
+        calls.append("merge")
+        return True
+    def gate(ask, coder):
+        calls.append("gate")
+        return {"ok": False, "why": "fabrications"}
+
+    import loop as L
+    res = asyncio.run(L.run_patch_flow(
+        {"signature": "s:x", "summary": "why", "record": {}},
+        ledger=ledger, run_coder=run_coder,
+        verify=lambda a, c: {"ok": True, "tail": ""},
+        merge=merge, cleanup=lambda a, c: None,
+        honesty_gate=gate))
+    assert res["status"] == "reverted"
+    assert "fabrications" in res["why"]
+    assert calls == ["gate"]          # verify green, gate red, merge never ran
