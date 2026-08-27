@@ -64,3 +64,18 @@ def _no_real_side_effects():
             os.environ.pop(k, None)
         else:
             os.environ[k] = v
+
+
+@pytest.fixture(autouse=True)
+def _ensure_event_loop():
+    """Python 3.13: asyncio.run() (used in many tests) ends by calling
+    set_event_loop(None); legacy tests that then call
+    asyncio.get_event_loop().run_until_complete() crash with
+    RuntimeError. Seed a fresh loop per test. Pre-existing suite-wide
+    pollution surfaced 2026-08-27 in test_memory_idle/test_recall_skill."""
+    import asyncio
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+    yield
