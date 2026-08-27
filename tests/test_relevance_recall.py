@@ -90,6 +90,19 @@ def test_no_match_returns_empty():
         s.close()
 
 
+def test_self_reference_high_similarity_substring_filtered():
+    # Test that a stored turn that is a high-similarity substring of the query is filtered out.
+    stored_turn = "the quick brown fox jumps over the lazy dog"
+    query = "the quick brown fox jumps over the lazy dog today"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        s = Store(base_dir=Path(tmp))
+        # Use today's date to avoid recency bias affecting the ranking
+        s.append_turn("2026-08-27", "2026-08-27T10:00:00", "user", stored_turn)
+        rr = recall_for_turn(s, query, ollama_url="")  # no LLM available
+        assert rr.prompt_block == "", f"Expected empty prompt block, got: {rr.prompt_block!r}"
+        assert rr.entries == [], f"Expected empty entries, got: {rr.entries}"
+
+
 def _run_all() -> None:
     tests = sorted(
         (name, fn)

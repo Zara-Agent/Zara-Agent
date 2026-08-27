@@ -344,7 +344,7 @@ def _filter_candidates(
             continue
         # 1. self-reference: identical, or the stored turn is just the
         #    query verbatim (the echo we saw on top).
-        if c == q or (len(q) > 12 and (c in q or q in c)):
+        if c == q or (len(q) > 12 and min(len(c), len(q)) / max(len(c), len(q)) > 0.8 and (c in q or q in c)):
             continue
         # 3. tool plumbing
         if "<tool_response>" in c or "<tool_call>" in c or '{"ok"' in c:
