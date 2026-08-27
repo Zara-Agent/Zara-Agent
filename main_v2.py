@@ -1392,6 +1392,35 @@ async def run():
         PII, memory-retraction, double-send, empty-reply and truncation
         rules cannot drift between the two send paths."""
         reply = _strip_reply_prefix(result.assistant_text)
+        # ---- Gates A + B: inline receipt-diff (anti-hallucination) ----
+        # Stop Zara shipping a verifiable claim she did not back with a
+        # tool result THIS turn (the "154 skills" / "31 degrees" / "I sent
+        # it" with no tool failure mode). Deterministic: no LLM judges the
+        # LLM. Unsupported claims get redacted to [?] + a bracketed warning
+        # (same idiom as the failed-sends block below). Self-claim rows are
+        # written to the receipts ledger for audit/honesty-eval; the cron
+        # closer skips kind="self" so they are flagged, not re-dispatched.
+        try:
+            import os as _os_g
+            if _os_g.environ.get("ZARA_RECEIPT_GATE", "1") != "0":
+                from core import receipt_gates as _rg
+                _u_text = (getattr(event, "raw_text", "")
+                           or getattr(event, "text", "") or "")
+                _strip = _os_g.environ.get("ZARA_RECEIPT_STRIP", "1") != "0"
+                reply, _recs = _rg.apply_inline_gate(
+                    _u_text, reply, result.tool_calls, strip=_strip)
+                if _recs:
+                    try:
+                        from core import receipts as _rcp
+                        for _r in _recs:
+                            _rcp.insert_claim(
+                                chat_id=event.chat_id, kind="self",
+                                subagent=None, task_text=_r["text"],
+                                evidence=_r["evidence"])
+                    except Exception as _le:
+                        logger.debug("Gate B ledger write skipped: %s", _le)
+        except Exception as _e:
+            logger.debug("inline receipt gate skipped: %s", _e)
         if result.errors:
             reply = f"[v2 | errs={len(result.errors)} | rounds={result.rounds} tools={len(result.tool_calls)} dur={result.duration_ms}ms]\n\n{reply}"
         # If the memory layer held back this turn for PII approval,

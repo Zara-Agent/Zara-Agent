@@ -566,6 +566,24 @@ def default_jobs() -> list[Job]:
             retry=RetryPolicy(max_attempts=1),
             tags=["monitoring", "sites", "background"],
         ),
+        Job(
+            name="receipts_closer",
+            schedule="@every 3m",
+            callable="cron.receipts_closer:tick",
+            description="Gate C: re-check delegated-work claims against real state (git/log/file), re-dispatch unfinished ones (cap 2), ping Owner on stuck. Kill switch ZARA_RECEIPT_CLOSER=0.",
+            timeout_seconds=120.0,
+            retry=RetryPolicy(max_attempts=1),
+            tags=["receipts", "background", "anti-hallucination"],
+        ),
+        Job(
+            name="receipts_auditor",
+            schedule="@every 30m",
+            callable="cron.receipts_auditor:tick",
+            description="Gate D: re-verify OLD verified delegated-work claims against real state; ping Owner if one regressed (reverted commit / deleted file). Grace=2 passes. Kill switch ZARA_RECEIPT_AUDITOR=0.",
+            timeout_seconds=120.0,
+            retry=RetryPolicy(max_attempts=1),
+            tags=["receipts", "background", "anti-hallucination"],
+        ),
     ]
 
 

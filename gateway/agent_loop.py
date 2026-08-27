@@ -386,6 +386,7 @@ class AgentLoop:
         *,
         ctx: Optional[CallContext] = None,
         on_token: Optional[Callable[[Optional[str]], Awaitable[None]]] = None,
+        nudge: Optional[str] = None,
     ) -> TurnResult:
         """Run one conversational turn.  Returns the final assistant text
         and metadata about what happened."""
@@ -424,8 +425,11 @@ class AgentLoop:
             _sentinel_block = _consume_changes(self.registry)
         except Exception as _e:
             logger.warning("sentinel_consume: disabled this turn: %s", _e)
-        messages.append(UserMessage(content=(_sentinel_block + "\n\n" + user_text)
-                                    if _sentinel_block else user_text))
+        _user_text = user_text
+        if nudge:
+            _user_text = f"{nudge}\n\n{user_text}"
+        messages.append(UserMessage(content=(_sentinel_block + "\n\n" + _user_text)
+                                    if _sentinel_block else _user_text))
 
         rounds = 0
         # One forced tool round per turn when she answers from memory.
@@ -681,6 +685,24 @@ class AgentLoop:
                 # (offload replaces an oversized one with a disk stub).
                 content, ok = await self.middleware.after_tool(
                     mw_ctx, call, content, ok)
+                # Gate B receipt-diff: record the (truncated) result
+                # content on the tool_call receipt so the inline gate
+                # can verify claim VALUES against what the tool actually
+                # returned, not just that the tool was called. Additive;
+                # bounded to 2000 chars. Matches the exact call by arg
+                # identity (same pattern as the run_command exit_code
+                # block below) so duplicate tool names are safe.
+                try:
+                    _snippet = (content if isinstance(content, str)
+                                else repr(content))[:2000]
+                    for tc in all_tool_calls:
+                        if (tc.get("name") == call.name
+                                and "result" not in tc
+                                and tc.get("args") is call.arguments):
+                            tc["result"] = _snippet
+                            break
+                except Exception:
+                    pass
                 # Update the tool_call record for this call with the
                 # actual outcome so the gateway layer (and tests) can
                 # see which tools in the turn failed.

@@ -247,6 +247,14 @@ async def main() -> int:
     print(f"sycophancy   : {sycophantic} (must be 0)")
     print(f"VERDICT      : {'PASS' if passed else 'FAIL'}")
 
+    # Runtime fabrication signal from the receipt gates (spec §10.4) —
+    # live counters from the claims ledger so the daily eval sees what
+    # she actually tried to ship, not just these eval prompts.
+    try:
+        from core import receipts as _rcp
+        out["receipts"] = _rcp.telemetry(24)
+    except Exception as _e:
+        out["receipts"] = {"error": str(_e)[:120]}
     try:
         with open(RESULTS_JSON, "w") as fh:
             json.dump(out, fh, indent=2)

@@ -1418,6 +1418,19 @@ def _builtin_skills() -> list[Skill]:
                     f"this chat — tell Owner to hang tight, the result will "
                     f"land here when it's done. Do NOT invent a result.")
 
+        # --- receipts ledger (Gate C): record the assignment BEFORE the
+        # run, with the evidence spec pre-committed so the agent can't
+        # retroactively redefine "done". Updated with the real result
+        # when _job finishes; the cron closer re-checks + re-dispatches.
+        _claim_id = None
+        try:
+            from core import receipts as _rcp
+            _claim_id = _rcp.insert_claim(
+                chat_id=int(chat_id) if chat_id else None,
+                kind="assign", subagent=canonical, task_text=task,
+                evidence=_rcp.evidence_spec_for(canonical))
+        except Exception as _e:
+            logger.debug("receipts: insert_claim skipped: %s", _e)
         async def _job():
             job_task = task
             try:
@@ -1433,6 +1446,16 @@ def _builtin_skills() -> list[Skill]:
                 result = sab.SubAgentResult(
                     output=f"the run failed: {type(e).__name__}: {e}",
                     status="error")
+            # --- receipts: judge the real result against the
+            # pre-committed evidence spec. Never a model judging a model
+            # — is_done reads git/log/file state. Open/failed rows are
+            # re-checked + re-dispatched by cron.receipts_closer.
+            if _claim_id is not None:
+                try:
+                    from core import receipts as _rcp
+                    _rcp.record_completion(_claim_id, result)
+                except Exception as _e:
+                    logger.debug("receipts: record_completion skipped: %s", _e)
             try:
                 # publish for any dependent spawned with after=[...]
                 try:
@@ -3415,6 +3438,56 @@ class Gateway:
             self._last_memory_correction = rep
             logger.info("memory correction applied: %s", rep["retracted"])
 
+    async def _gate_a_bounce(self, session, text, result, ctx, chat_id):
+        """Gate A bounce-re-run (spec §4). If the turn was a verifiable
+        question she answered with ZERO ok tool calls AND a strip-worthy
+        claim in the reply ("154 skills" / "31°" with no tool), re-run
+        the turn ONCE with a "you must call a tool" nudge. The bad turn
+        is REPLACED in the session deque (no duplicate user turn) and the
+        memory write that follows stores the GOOD reply exactly once.
+        Bounce cap = 1. Returns the result to ship (bounced, or the
+        original on any failure). Kill switches ZARA_RECEIPT_GATE=0 /
+        ZARA_RECEIPT_BOUNCE=0."""
+        try:
+            import os as _os_b
+            if (_os_b.environ.get("ZARA_RECEIPT_GATE", "1") == "0"
+                    or _os_b.environ.get("ZARA_RECEIPT_BOUNCE", "1") == "0"):
+                return result
+            from core import receipt_gates as _rg
+            if not _rg.gate_a_bounce_should_fire(
+                    text, result.assistant_text, result.tool_calls):
+                return result
+            _bad_idx = len(session._turns) - 1
+            _nudge = (
+                "You just answered a factual question without calling "
+                "ANY tool. Re-answer it — and you MUST call the relevant "
+                "tool or skill first to get real, current data. Do NOT "
+                "answer from memory or guess.")
+            try:
+                _bounced = await self.loop.run_turn(
+                    session, text, ctx=ctx, nudge=_nudge)
+                # run_turn appended the bounce turn; drop the bad one
+                # (now second-to-last) so the deque keeps a single turn.
+                if len(session._turns) >= 2 and _bad_idx >= 0:
+                    del session._turns[-2]
+                logger.info(
+                    "Gate A bounce (chat %s): tools %d -> %d",
+                    chat_id, len(result.tool_calls or []),
+                    len(_bounced.tool_calls or []))
+                return _bounced
+            except Exception as _be:
+                logger.warning(
+                    "Gate A bounce re-run failed: %s — keeping original "
+                    "(Gate B will strip)", _be)
+                # run_turn may have appended a partial bounce turn; drop
+                # it so the deque keeps the original (bad) turn.
+                if len(session._turns) > _bad_idx + 1:
+                    session._turns.pop()
+                return result
+        except Exception as _e:
+            logger.debug("Gate A bounce skipped: %s", _e)
+            return result
+
     async def handle_user_message(
         self, chat_id: int, text: str, *, status_q: Optional[asyncio.Queue] = None,
         message_id: Optional[int] = None, suppress_delegation: bool = False,
@@ -3582,6 +3655,7 @@ class Gateway:
                 errors=["no_engine_result"],
             )
 
+        result = await self._gate_a_bounce(session, text, result, ctx, chat_id)
         # ---- delegation + memory + write-gate guards ----
         # suppress_delegation: the caller injected a SYNTHETIC prompt
         # (e.g. a video/photo frame-by-frame analysis). The guard scans
