@@ -19,6 +19,11 @@ Running the suite must never touch Owner's phone or his real workspace.
    redirected AGENT_WORKSPACE_ROOT; test_run_agent_async did not, so its
    artifacts landed in the live tree.
 
+3. 2026-08-27: with AGENT_DATA_DIR exported (as a service-env-parity run
+   does), test_delegation_guard's fixtures landed in the LIVE receipts
+   ledger and the real Gate C closer re-dispatched them to actual
+   sub-agents. ZARA_RECEIPTS_DB below pins the ledger to the tmp tree.
+
 Set at import as well as via an autouse fixture: module-level code in a test
 file can read the env before a session fixture would have run.
 """
@@ -33,6 +38,12 @@ _TEST_ENV = {
     "ZARA_DISABLE_AGENT_PUSH": "1",
     # keeps fixture run-results out of the live agent_workspaces tree
     "AGENT_WORKSPACE_ROOT": _TEST_TMP,
+    # 2026-08-27: test_delegation_guard's fake-handoff fixture wrote claims
+    # into the LIVE receipts.sqlite (AGENT_DATA_DIR/receipts.sqlite) whenever
+    # the suite ran with AGENT_DATA_DIR exported — the live Gate C closer
+    # then re-dispatched "think" to a real reasoner twice per claim and
+    # paged Owner 8 times via Mila. Pin every receipt write to the tmp tree.
+    "ZARA_RECEIPTS_DB": os.path.join(_TEST_TMP, "receipts.sqlite"),
 }
 
 for _k, _v in _TEST_ENV.items():

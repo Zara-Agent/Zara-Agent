@@ -255,3 +255,69 @@ def test_missing_model_is_rejected(monkeypatch):
     _install(monkeypatch, nim="a", ollama="b")
     r = _run(S.handle_chat(_FakeRequest({"messages": []})))
     assert r.status == 400
+
+
+def test_nim_timeout_wraps_and_failovers(monkeypatch):
+    """2026-08-27: the TimeoutError -> UpstreamFailure wrapping in _call_nim
+    sat under a dead `try: pass`, so a hung NIM call escaped raw, skipped the
+    handle_chat failover chain entirely, and the turn died as a bare
+    aiohttp 'Error handling request'. A NIM timeout must come back as
+    UpstreamFailure(504) so the Ollama partner gets its attempt."""
+    import asyncio
+    import nim_shim as S
+
+    class BoomSession:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def post(self, *a, **k):
+            raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(S, "NIM_API_KEY", "test-key")
+    monkeypatch.setattr(S.aiohttp, "ClientSession", BoomSession)
+    with pytest.raises(S.UpstreamFailure) as ei:
+        asyncio.run(S._call_nim(
+            {"messages": [{"role": "user", "content": "x"}]},
+            "nvidia/nemotron-3-ultra-550b-a55b", 5))
+    assert ei.value.status == 504
+def test_every_ollama_cloud_tag_has_a_nim_partner():
+    """2026-08-27: when ollama.com quota-blocks (gpt-oss 429 during the
+    morning NIM 500s), a cloud tag with no NIM partner dies 502. Every
+    :cloud tag in the live roster gets a NIM lifeboat."""
+    import nim_shim as S
+
+    roster = [
+        "gemma4:31b-cloud",
+        "gpt-oss:120b-cloud",
+        "glm-5.2:cloud",
+        "kimi-k2.5:cloud",
+        "kimi-k2.6:cloud",
+        "kimi-k2.7-code:cloud",
+        "minimax-m2:cloud",
+        "qwen3.5:cloud",
+        "qwen3-coder:480b-cloud",
+        "qwen3-vl:235b-cloud",
+    ]
+    missing = [t for t in roster if S.NIM_FALLBACK.get(t) is None]
+    assert not missing, f"cloud tags without a NIM partner: {missing}"
+
+
+def test_cloud_partner_is_nim_namespaced_and_entitled():
+    import nim_shim as S
+
+    entitled = {
+        "nvidia/nemotron-3-super-120b-a12b",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "nvidia/nemotron-nano-12b-v2-vl",
+        "moonshotai/kimi-k3",
+    }
+    for tag in ("qwen3.5:cloud", "minimax-m2:cloud", "qwen3-vl:235b-cloud",
+                "kimi-k2.5:cloud", "qwen3-coder:480b-cloud"):
+        p = S.NIM_FALLBACK.get(tag)
+        assert p in entitled, f"{tag} -> {p} is not a verified-usable NIM model"

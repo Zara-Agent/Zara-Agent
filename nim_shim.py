@@ -133,6 +133,22 @@ _PAIRS: list[tuple[str, str]] = [
     # evolution / skill codegen — glm-5.2 on NIM is ~59s, so its lifeboat is
     # a nemotron rather than the NIM glm.
     ("nvidia/nemotron-3-ultra-550b-a55b", "glm-5.2:cloud"),
+    # 2026-08-27: every remaining :cloud tag in the live roster gets a NIM
+    # lifeboat. When ollama.com quota-blocks (the gpt-oss 429 storm during
+    # the 2026-08-27 NIM 500s), an uncovered cloud tag died 502 outright.
+    # Chat orchestrator overflow — same family as the orchestrator row.
+    ("nvidia/nemotron-3-super-120b-a12b", "qwen3.5:cloud"),
+    # minimax-m2 is upstream-retired on Ollama but still named in the
+    # roster; if a request names it, land on the honest ultra.
+    ("nvidia/nemotron-3-ultra-550b-a55b", "minimax-m2:cloud"),
+    # kimi-k2.5 chat overflow — same family; kimi-k3 is a THINKING model
+    # but the shim passes options through, so thinking stays on and it
+    # tool-calls correctly (see probe table above).
+    ("moonshotai/kimi-k3", "kimi-k2.5:cloud"),
+    # 480b coder overflow — heaviest available nemotron (honesty 3/3).
+    ("nvidia/nemotron-3-ultra-550b-a55b", "qwen3-coder:480b-cloud"),
+    # multimodal cloud tag -> the only multimodal NIM partner.
+    ("nvidia/nemotron-nano-12b-v2-vl",    "qwen3-vl:235b-cloud"),
     # aliases that appear in agents/subagent_base.py::_FALLBACK_MODELS
     ("nvidia/nemotron-3-ultra-550b-a55b", "gpt-oss:120b"),
     ("nvidia/nemotron-3-super-120b-a12b", "kimi-k2.6:cloud"),
@@ -391,16 +407,18 @@ async def _call_nim(body: dict, model: str, timeout_s: int) -> dict:
                 await asyncio.sleep(1.0)
                 continue
             raise
+        except asyncio.TimeoutError:
+            # 2026-08-27: this wrapping used to sit under a dead `try: pass`
+            # after the loop, so a hung NIM call escaped raw, skipped the
+            # failover chain, and the turn died as a bare aiohttp error.
+            # No in-NIM retry: a 75s hang must reach the Ollama partner, not
+            # double the wait.
+            raise UpstreamFailure("nim", model, 504,
+                                  f"timed out after {timeout_s}s")
+        except Exception as e:  # noqa: BLE001
+            raise UpstreamFailure("nim", model, 502, f"{type(e).__name__}: {e}")
     else:  # pragma: no cover - loop always breaks or raises
         raise last
-    try:
-        pass
-    except UpstreamFailure:
-        raise
-    except asyncio.TimeoutError:
-        raise UpstreamFailure("nim", model, 504, f"timed out after {timeout_s}s")
-    except Exception as e:  # noqa: BLE001
-        raise UpstreamFailure("nim", model, 502, f"{type(e).__name__}: {e}")
     return nim_to_ollama(data, model, time.perf_counter_ns() - started)
 
 
