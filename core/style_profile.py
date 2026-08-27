@@ -127,11 +127,15 @@ def _render(m: dict) -> str:
         return ""
     bits = [
         "HOW OWNER ACTUALLY TYPES (measured from his last "
-        f"{m['n']} messages — mirror this, it is how he wants you to sound):",
-        f"- Length: median {m['median_words']} words; {m['short_share']}% of his "
-        f"messages are 5 words or fewer. Match that. Answer in one line unless "
-        f"he asked for something that genuinely needs more. Long replies to short "
-        f"messages read as a service, not a friend.",
+        f"{m['n']} messages). This describes his REGISTER — word choice, casing, "
+        "punctuation, spelling. Match the register. It says NOTHING about how long "
+        "your replies should be: never mirror his message length, and never answer "
+        "a short message with a bare one-word echo.",
+        f"- Length: he writes in short bursts (median {m['median_words']} words; "
+        f"{m['short_share']}% are 5 words or fewer). That is HIS habit, not a target "
+        "for you. You still reply like someone actually in the conversation: a real "
+        "line or two with warmth, a reaction, or a follow-up question. Never echo "
+        "his word count back at him.",
     ]
     if m["lower_share"] >= 70:
         bits.append(f"- Case: {m['lower_share']}% of his messages are all-lowercase. "

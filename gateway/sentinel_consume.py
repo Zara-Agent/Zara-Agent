@@ -13,7 +13,7 @@ import importlib, json, logging, os
 logger = logging.getLogger(__name__)
 DEFAULT_LEDGER = os.path.expanduser("~/zara/files/.runtime/changes.jsonl")
 MAX_LINES = 5
-HEADER = "[changes since your last turn — tell Owner about these at the start of your reply, in one natural line, because he asked to be told whenever something changes. Then answer his message.]"
+HEADER = ("[Internal context: code/skill/config changes landed since your last turn. These are for YOU, not to quote back. If one is worth mentioning to Owner, say it in your own words as one short human line (like 'got a new skill for X' or 'fixed the thing breaking Y') and ONLY if it is relevant to what he asked. NEVER list file paths, NEVER write 'files updated:' or a bullet-point dev log, NEVER use em-dashes. Then answer his message.]")
 
 # classes that are report-only (no live adoption)
 _REPORT_ONLY = {"code_edit", "config_edit", "prompt_edit", "bootstrap_fact",

@@ -1591,10 +1591,12 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             # analyse the sticker, don't send multiple messages about it.
             text = (
                 f"{reply_ctx}[Owner sent a sticker (emoji: {emoji or '—'}). "
-                f"React to it the way a friend would — one short, natural line "
-                f"at most, matching its vibe. Do NOT describe or analyse the "
-                f"sticker, and do not send more than one message about it. If it "
-                f"doesn't need a reply, a tiny acknowledgement is fine.]"
+                f"Reply the way a friend would — ONE short, natural line in "
+                f"Hinglish matching the sticker's vibe. Do NOT describe or "
+                f"analyse the sticker. You MUST say actual words — never reply "
+                f"with only an emoji or a bare 👍, that is lazy. If the sticker "
+                f"is genuinely nothing, a quick real word (lol, accha, nice) "
+                f"still beats a thumbs-up.]"
             )
             await agent.process_message(event, text, image_path=image_path)
             

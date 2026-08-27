@@ -88,7 +88,7 @@ def test_cli_self_test_exits_zero_and_no_real_ledger(tmp_path):
 def test_cli_path_event_appends_and_pages_for_new_skill(tmp_path):
     ledger = tmp_path / "changes.jsonl"
     env = dict(os.environ); env["ZARA_SENTINEL_LEDGER"] = str(ledger)
-    r = subprocess.run([sys.executable, PY, "--path", "tools/foo_skill.py", "--kind", "create"],
+    r = subprocess.run([sys.executable, PY, "--path", "tools/foo_skill.py", "--kind", "create", "--no-page"],
                        capture_output=True, text=True, env=env)
     assert r.returncode == 0
     out = json.loads(r.stdout.strip().splitlines()[-1])
@@ -99,7 +99,7 @@ def test_cli_upstream_release_event(tmp_path):
     ledger = tmp_path / "changes.jsonl"
     env = dict(os.environ); env["ZARA_SENTINEL_LEDGER"] = str(ledger)
     r = subprocess.run([sys.executable, PY, "--upstream", "obra/superpowers",
-                        "--type", "release", "--tag", "v9.9.9", "--ref", "main"],
+                        "--type", "release", "--tag", "v9.9.9", "--ref", "main", "--no-page"],
                        capture_output=True, text=True, env=env)
     assert r.returncode == 0
     out = json.loads(r.stdout.strip().splitlines()[-1])

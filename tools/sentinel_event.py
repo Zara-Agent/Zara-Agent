@@ -1,4 +1,4 @@
-"""sentinel_event.py — change classifier + reporter for zara-sentinel.
+"""sentinel_event.py - change classifier + reporter for zara-sentinel.
 
 Called by the n8n zara-sentinel workflow (via Execute Command) when the
 Local File Trigger or GitHub trigger fires, and by the 3-min reconcile
@@ -10,7 +10,7 @@ Contract: on a path/upstream event this script appends ONE JSON line to
 the ledger (ZARA_SENTINEL_LEDGER, default ~/zara/files/.runtime/changes.jsonl)
 and prints {"page": bool, "class": str, "report": str} on stdout for
 n8n's IF/Telegram branch. It NEVER imports or touches the live gateway
-registry — adoption is the gateway's job (gateway/sentinel_consume.py).
+registry - adoption is the gateway's job (gateway/sentinel_consume.py).
 
 See ~/docs/superpowers/specs/2026-08-12-zara-sentinel-design.md.
 """
@@ -59,24 +59,24 @@ def make_report(cls: str, path: str, *, old_ref=None, new_ref=None,
                 repo: str = "", tag: str = "") -> str:
     """Deterministic one-line 'this happened' report."""
     if cls == "upstream_release":
-        return f"upstream: {repo} {tag} — new release."
+        return f"upstream: {repo} {tag} - new release."
     if cls == "upstream_commit":
         ref = (new_ref or "")[:8]
-        return f"upstream: {repo} — new commit {ref}." if ref else f"upstream: {repo} — new commit."
+        return f"upstream: {repo} - new commit {ref}." if ref else f"upstream: {repo} - new commit."
     if cls == "code_break":
-        return f"broken: {path} — failed ast.parse, NOT adopted."
+        return f"broken: {path} - failed ast.parse, NOT adopted."
     if cls == "new_skill":
-        return f"new skill live: {path} — you can call it now."
+        return f"new skill live: {path} - you can call it now."
     if cls == "edited_skill":
-        return f"edited skill: {path} — reloaded."
+        return f"edited skill: {path} - reloaded."
     if cls == "free_api_spec":
-        return "edited: tools/free_api.py — SPECs re-scanned, new ones live."
+        return "edited: tools/free_api.py - SPECs re-scanned, new ones live."
     if cls == "config_edit":
-        return f"edited: {path} — config changed (restart may be needed)."
+        return f"edited: {path} - config changed (restart may be needed)."
     if cls == "prompt_edit":
-        return f"edited: {path} — system prompt changed (restart to apply)."
+        return f"edited: {path} - system prompt changed (restart to apply)."
     if cls == "bootstrap_fact":
-        return f"edited: {path} — bootstrap fact (read fresh next ping anyway)."
+        return f"edited: {path} - bootstrap fact (read fresh next ping anyway)."
     return f"edited: {path}"
 
 

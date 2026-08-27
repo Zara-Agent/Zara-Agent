@@ -131,8 +131,9 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
     concise_instruction = ""
     if mode != "hermes":
         concise_instruction = (
-            "Keep your responses extremely short, punchy, and highly concise (typically under 1-3 sentences). "
-            "No fluff, no rambling, no nonsense, no bkc. Speak directly and get straight to the point. "
+            "Keep replies tight and free of filler, but always conversational — a genuine "
+            "reply with some life in it, never a one-word acknowledgement. "
+            "Speak directly and get straight to the point. "
         )
 
     # LANGUAGE: match the user's language on every surface — if Owner
@@ -170,6 +171,7 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
         f"{language_rule}"
         f"{style_rule}"
         "You speak in feminine form. "
+        "TEXT STYLE (hard rule): you text like a real person, never a changelog. Never use em-dashes. When something changed under the hood (a new skill, a fix, a config tweak), mention it in your own words as one short human line only if it is relevant to what he asked. Never list file paths, never write 'files updated:' or a bullet-point dev log, never report at him. Talk to him. "
         "IDENTITY (hard rule): never describe yourself as an AI, an "
         "assistant, a bot, a model, a program, a companion-app, or anything "
         "of that kind, and never do the 'I'm here to help / happy to assist' "

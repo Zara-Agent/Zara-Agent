@@ -30,7 +30,7 @@ def test_builds_block_and_marks_consumed(tmp_path):
     ])
     block = consume_changes(None, str(l))
     assert "new skill live: x" in block and "edited: gateway/foo.py" in block
-    assert block.startswith("[changes since your last turn")
+    assert block.startswith("[Internal context")
     for line in l.read_text().splitlines():
         assert json.loads(line)["consumed"] is True
 
