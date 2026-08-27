@@ -275,18 +275,24 @@ def _format_search_items(query: str, items: list[dict]) -> str:
 def _ddg_search(query: str, num_results: int = 5) -> list[dict]:
     """Real general-web search via DuckDuckGo (ddgs lib). Primary backend for
     product/book/how-to queries that News+Wikipedia cannot answer. No API key."""
-    from ddgs import DDGS
-    out: list[dict] = []
-    for r in DDGS().text(query, max_results=num_results):
-        url = r.get("href", "")
-        out.append({
-            "title": r.get("title", "") or url,
-            "url": url,
-            "source": (urlparse(url).hostname or "web").replace("www.", ""),
-            "date": "",
-            "snippet": r.get("body", ""),
-        })
-    return out
+    try:
+        from ddgs import DDGS
+        out: list[dict] = []
+        for r in DDGS().text(query, max_results=num_results):
+            url = r.get("href", "")
+            out.append({
+                "title": r.get("title", "") or url,
+                "url": url,
+                "source": (urlparse(url).hostname or "web").replace("www.", ""),
+                "date": "",
+                "snippet": r.get("body", ""),
+            })
+        return out
+    except Exception as e:
+        logger.warning(f"search: ddg backend failed: {e}")
+        # If DDG fails (e.g., returns HTTP 202), return empty results to allow
+        # fallback to other backends in search_structured
+        return []
 
 
 def _brave_search(query: str, num_results: int = 5) -> list[dict]:
