@@ -3518,6 +3518,25 @@ class Gateway:
         pushes (used in tests).
         """
         session = self.session_for(chat_id)
+        # ---- heal_gate: a bare y/n on a pending zara-healer ask ----
+        # Consumed BEFORE the turn begins: no memory write, no history
+        # entry, no model call. The healer (its own service) picks up the
+        # approval on its next cycle and pages the outcome. Same bargain
+        # as the write gates: only a BARE reply is consumed; anything
+        # longer reaches Zara as a normal message.
+        try:
+            from .heal_gate import consume_reply, default_asks_path
+            _heal = consume_reply(default_asks_path(), text)
+        except Exception:
+            logger.exception("heal_gate check failed")
+            _heal = None
+        if _heal == "approved":
+            return TurnResult(assistant_text=(
+                "theek hai, Rhea patch pe laga diya. result mil jayega 👍"))
+        if _heal == "declined":
+            return TurnResult(assistant_text=(
+                "ok, skip. kuch nahi chhua."))
+
         # Owner denying a stored fact retracts it HERE, before the prompt is
         # built -- so the false fact is gone from this very turn rather than
         # the next one. Otherwise the model answers a correction while still
