@@ -355,3 +355,47 @@ def test_unapproved_ask_waits(loop_env, ledger):
                     cleanup=lambda a, c: None)
     assert ran == []                              # no y yet — nothing runs
     assert json.loads(loop_env.read_text()).get("done") is None
+def test_verify_targets_maps_changed_files_to_test_files(monkeypatch, tmp_path):
+    """Scoped verify: a branch touching nim_shim.py should run
+    tests/test_nim_shim.py + the smoke suites, NOT the 1400-test full suite
+    (53 min on the Pi, and 18 pre-existing failures would RED-deem every
+    heal)."""
+    import loop as L
+
+    monkeypatch.setattr(L, "_git",
+                        lambda *a, **k: (0, "nim_shim.py\ncron/jobs.py\n"))
+    existing = tmp_path / "tests"
+    existing.mkdir()
+    (existing / "test_nim_shim.py").write_text("x")
+    monkeypatch.setattr(L, "_REPO", tmp_path)
+    targets = L._verify_targets("heal/x")
+    assert "tests/test_nim_shim.py" in targets
+    assert "tests/test_cron_jobs.py" not in targets      # no such test
+    assert L._SMOKE_SUITES[0] in targets                  # smokes always run
+
+
+def test_verify_targets_falls_back_to_smokes_only(monkeypatch, tmp_path):
+    import loop as L
+    monkeypatch.setattr(L, "_git", lambda *a, **k: (0, "README.md\n"))
+    monkeypatch.setattr(L, "_REPO", tmp_path)
+    assert L._verify_targets("heal/x") == L._SMOKE_SUITES
+
+
+def test_real_verify_runs_scoped_targets_not_full_suite(monkeypatch):
+    import loop as L
+    seen = {}
+
+    monkeypatch.setattr(L, "_git",
+                        lambda *a, **k: (0, "m f.py\n"))
+    monkeypatch.setattr(L, "_verify_targets", lambda b: ["tests/test_f.py"])
+    class P:
+        returncode = 0
+        stdout = "1 passed"
+    def fake_run(cmd, **k):
+        seen["cmd"] = cmd
+        return P()
+    monkeypatch.setattr(L.subprocess, "run", fake_run)
+    out = L._real_verify({}, {"branch": "heal/x"})
+    assert out["ok"]
+    assert "tests/test_f.py" in seen["cmd"]
+    assert "tests" not in seen["cmd"]              # not the whole suite dir

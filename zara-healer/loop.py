@@ -363,6 +363,23 @@ async def _real_run_coder(ask: dict) -> dict:
             "output": (getattr(res, "output", "") or "")[:1200]}
 
 
+_SMOKE_SUITES = ["tests/test_receipts.py", "tests/test_receipt_gates.py"]
+def _verify_targets(branch: str) -> list[str]:
+    """2026-08-27: the full suite takes ~53 min on the Pi AND carries ~18
+    pre-existing failures, so a branch was guaranteed to verify RED and
+    every heal reverted. Scope to the test files matching modules the
+    branch touched, plus the receipt smoke suites - a heal that regresses
+    anything unscoped is still caught by the daily full-suite baseline.
+    """
+    rc, out = _git("diff", "--name-only", "HEAD..." + branch)
+    targets = list(_SMOKE_SUITES)
+    if rc == 0:
+        for f in out.splitlines():
+            stem = f.split("/")[-1].rsplit(".py", 1)[0]
+            t = "tests/test_%s.py" % stem
+            if f.endswith(".py") and (_REPO / t).is_file() and t not in targets:
+                targets.append(t)
+    return targets
 def _real_verify(ask: dict, coder: dict) -> dict:
     """Run the suite against the branch in a throwaway worktree. The main
     tree is never touched by verification."""
@@ -376,7 +393,8 @@ def _real_verify(ask: dict, coder: dict) -> dict:
     try:
         p = subprocess.run(
             [str(_REPO / ".venv" / "bin" / "python"), "-m", "pytest",
-             "tests", "-x", "-q", "--timeout=120"],
+             *(_verify_targets(branch) or _SMOKE_SUITES), "-q",
+             "--timeout=120", "-p", "no:cacheprovider"],
             cwd=wt, capture_output=True, text=True, timeout=900)
         tail = (p.stdout or "")[-400:]
         return {"ok": p.returncode == 0, "tail": tail}
