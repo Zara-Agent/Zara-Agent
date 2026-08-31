@@ -161,7 +161,15 @@ ZARA_LANGGRAPH_SHADOW  = os.environ.get("ZARA_LANGGRAPH_SHADOW",  "0") == "1"
 # ── Ollama / Models ───────────────────────────────────────────────────────────
 OLLAMA_URL          = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_GENERATE_URL = os.environ.get("OLLAMA_GENERATE_URL", "http://localhost:11434/api/generate")
-MODEL               = os.environ.get("OLLAMA_MODEL", "gemma4:31b-cloud")
+# 2026-08-30: this default used to be "gemma4:31b-cloud" — a July orchestrator
+# replaced twice since. The stale name was not the real problem; the SILENCE
+# was. A service started without .agent_env resolved MODEL to gemma4 and every
+# downstream report then named it with full confidence, which is where Zara's
+# false "I'm running on gemma4:31b-cloud" claim came from. MODEL_FROM_ENV makes
+# the fallback visible so zara_healthcheck can flag a default as a default
+# instead of reporting a guess as fact.
+MODEL_FROM_ENV      = bool(os.environ.get("OLLAMA_MODEL"))
+MODEL               = os.environ.get("OLLAMA_MODEL") or "openai/gpt-oss-120b"
 # Strong cloud model for self-evolution / skill codegen (Rhea writing tools for
 # Zara). glm-5.2:cloud verified reachable; falls back via env if it degrades.
 EVOLUTION_MODEL     = os.environ.get("EVOLUTION_MODEL", "glm-5.2:cloud")
