@@ -2933,6 +2933,12 @@ def _save_session_modes(session) -> None:
         logger.warning(f"could not persist sticky modes: {e}")
 
 
+
+
+
+
+
+
 class Gateway:
     def __init__(
         self,
@@ -3536,6 +3542,7 @@ class Gateway:
         if _heal == "declined":
             return TurnResult(assistant_text=(
                 "ok, skip. kuch nahi chhua."))
+
 
         # Owner denying a stored fact retracts it HERE, before the prompt is
         # built -- so the false fact is gone from this very turn rather than
