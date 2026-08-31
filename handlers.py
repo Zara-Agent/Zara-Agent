@@ -869,17 +869,20 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             await status_msg.edit(f"❌ Git failed: `{e}`")
 
     # ── /mode ─────────────────────────────────────────────────────────────────
-    # Usage: /mode <casual|friday|jarvis|pro|hermes>
+    # Usage: /mode <mode>.  The selectable list comes from
+    # core.system_prompt.VALID_MODES (derived from _MODE_OVERLAYS) — do NOT
+    # hardcode it here again.  A local copy is what made 'flirty' unreachable
+    # from Telegram while it worked fine on Discord.
     @client.on(events.NewMessage(pattern=r"/mode ?(.*)"))
     @authorized
     async def mode_cmd(event):
+        from core.system_prompt import VALID_MODES, valid_modes_str
         arg = event.pattern_match.group(1).strip().lower()
-        valid_modes = ["casual", "friday", "jarvis", "pro", "hermes"]
-        
+
         from pathlib import Path
         from core.config import DATA_DIR
         mode_file = Path(DATA_DIR) / "zara_mode.json"
-        
+
         if not arg:
             current_mode = "friday"
             if mode_file.exists():
@@ -888,11 +891,11 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                     current_mode = json.loads(mode_file.read_text()).get("mode", "friday")
                 except Exception:
                     pass
-            await event.reply(f"🎭 **Current active mode**: `{current_mode}`\nAvailable modes: `casual`, `friday`, `jarvis`, `pro`, `hermes`")
+            await event.reply(f"🎭 **Current active mode**: `{current_mode}`\nAvailable modes: {valid_modes_str()}")
             return
-            
-        if arg not in valid_modes:
-            await event.reply(f"❌ Invalid mode. Please choose one of: `casual`, `friday`, `jarvis`, `pro`, `hermes`")
+
+        if arg not in VALID_MODES:
+            await event.reply(f"❌ Invalid mode. Please choose one of: {valid_modes_str()}")
             return
             
         import json

@@ -83,6 +83,19 @@ _MODE_OVERLAYS = {
     ),
 }
 
+# Canonical list of selectable modes.  Derived from _MODE_OVERLAYS so a new
+# overlay is reachable from every surface the moment it is added.  handlers.py
+# (/mode on Telegram), discord_bot.py and zara_server.py (PWA) all validate
+# against THIS — they used to keep their own hardcoded copies, which drifted:
+# 'flirty' existed as an overlay but Telegram's /mode rejected it and the PWA
+# silently rewrote it to 'friday'.  Do not re-introduce a local copy.
+VALID_MODES = frozenset(_MODE_OVERLAYS)
+
+
+def valid_modes_str() -> str:
+    """Backtick-quoted mode list for user-facing help/error text."""
+    return ", ".join(f"`{m}`" for m in sorted(VALID_MODES))
+
 
 _GERMAN_TUTOR_SECTION = (
     "\n\n---\n"

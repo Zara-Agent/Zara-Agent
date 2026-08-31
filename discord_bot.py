@@ -939,7 +939,11 @@ def _addressed(message, client, identity) -> bool:
     return _channel_owner(getattr(message.channel, "name", "")) == identity
 
 
-_VALID_MODES = {"casual", "friday", "flirty", "jarvis", "pro", "hermes"}
+# The selectable mode list is owned by core.system_prompt (derived from
+# _MODE_OVERLAYS), NOT duplicated here.  Discord's hardcoded copy happened to
+# be correct, but Telegram's was missing 'flirty' and the PWA's was missing
+# 'flirty' + 'hermes' -- four copies, three of them drifting.  One source now.
+from core.system_prompt import VALID_MODES as _VALID_MODES
 
 
 def _set_mode(new_mode: str) -> bool:

@@ -2927,9 +2927,13 @@ async def api_set_mode(request: web.Request) -> web.Response:
     except Exception:
         return web.json_response({"error": "invalid json"}, status=400)
     mode = data.get("mode", _mode_state["mode"])
-    if mode == "flirty":
-        mode = "friday"
-    if mode not in ("casual", "friday", "jarvis", "pro"):
+    # Validate against the canonical overlay list, NOT a local copy.  The old
+    # hardcoded tuple omitted 'flirty' and 'hermes', and a 'flirty' -> 'friday'
+    # remap ran ahead of it — left over from when flirty wasn't a real mode.
+    # Since _MODE_FILE is the same zara_mode.json that Telegram's /mode writes,
+    # that remap silently rewrote a just-set flirty back to friday.
+    from core.system_prompt import VALID_MODES
+    if mode not in VALID_MODES:
         return web.json_response({"error": f"unknown mode: {mode}"}, status=400)
     _mode_state["mode"] = mode
     _save_mode()
