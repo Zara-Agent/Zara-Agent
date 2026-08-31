@@ -151,3 +151,30 @@ def test_detection_key_is_stable_per_signature_and_agent():
            "status": "success", "chars": 93, "tools": 0}
     keys = {d.key() for d in scan(rec)}
     assert "empty_briefing:ml_intern" in keys
+
+
+def test_the_daily_coder_eval_summary_is_not_flagged():
+    """2026-08-26..31, every day 04:17-04:19 - zara-coder-eval.timer runs
+    its PRODUCTION CHECK: a buggy file is planted, Rhea fix-and-verifies it
+    against the LIVE gateway via POST /agent/run, changes one file on a
+    rhea/* branch, and answers in ~250 chars. That is the correct reply for
+    "I fixed it, verified", not a stub - the work is receipt-backed by
+    branch+files. This paged empty_briefing every single day; Owner ignored
+    it, correctly. Receipts now outrank reply length.
+    """
+    rec = {"kind": "subagent_done", "agent": "coder", "status": "success",
+           "chars": 267, "rounds": 0, "files": 0,
+           "branch": "rhea/20260831-041733-2b1dac",
+           "model": "nvidia/nemotron-3-ultra-550b-a55b",
+           "attempt": 1, "attempts_total": 3}
+    fired = sigs(rec)
+    assert "empty_briefing" not in fired
+
+
+def test_short_no_receipt_result_is_still_flagged():
+    """The exemption must not swallow the class it was carved from: a stub
+    WITHOUT receipts (no files, no branch) stays a page. Nova's 148-char
+    permission stall had no branch either - still caught."""
+    rec = {"kind": "subagent_done", "agent": "ml_intern", "status": "success",
+           "chars": 148, "tools": 0, "rounds": 1, "files": 0}
+    assert "empty_briefing" in sigs(rec)

@@ -63,11 +63,20 @@ def _empty_briefing(r: dict) -> bool:
     300 is above the largest real stub seen (148) and far below the smallest
     genuine briefing measured (1208). It is a starting value to tune from the
     shadow run, not a derived constant.
+
+    EXEMPTION - receipts of substance beat reply length. A run that wrote
+    files or landed a work branch did real work however terse its prose.
+    The 04:17 coder-eval prod-check paged this detector five days running
+    (2026-08-26..31): Rhea fix-and-verified a planted bug via /agent/run,
+    changed one file on a rhea/* branch, and answered in ~250 chars - the
+    CORRECT reply length for "fixed it". Owner ignored the pages, correctly.
     """
     return (r.get("kind") == "subagent_done"
             and _has(r, "status", "chars")
             and r["status"] == "success"
-            and r["chars"] < 300)
+            and r["chars"] < 300
+            and not r.get("files")            # written-file receipts
+            and not r.get("branch"))          # claude_code work branch
 
 
 def _work_turn_no_tools(r: dict) -> bool:
