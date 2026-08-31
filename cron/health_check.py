@@ -207,17 +207,25 @@ def _check_ollama_auth() -> str | None:
     Retries within the call to absorb transient cloud blips, so a single
     returned reason means every attempt failed. This is deliberately the
     same path every real reply/briefing uses, so it catches the ollama.com
-    sign-out that /api/tags cannot see."""
-    import requests
-    from core.config import OLLAMA_URL, MODEL
+    sign-out that /api/tags cannot see.
 
-    last = "unknown error"
-    for attempt in range(_PROBE_ATTEMPTS):
+    2026-08-31: the orchestrator (openai/gpt-oss-120b) hung on every probe
+    for hours while the rest of cloud was fine (kimi 12s, glm 4s,
+    gpt-oss:120b-cloud 1s the same hour) and this watcher paged
+    "DOWN - re-auth" repeatedly while Owner was actively using ollama. A
+    sign-out answers 401 INSTANTLY - never a timeout - so after the
+    primary retries exhaust we probe the fallback ladder: if ANY other
+    model answers, cloud is UP and we log a degraded-orchestrator note
+    instead of alarming. A DOWN page now really means every model failed."""
+    import requests
+    from core.config import OLLAMA_URL, MODEL, fallback_model_chain
+
+    def _try(model: str) -> tuple[bool, str]:
         try:
             r = requests.post(
                 OLLAMA_URL,
                 json={
-                    "model": MODEL,
+                    "model": model,
                     "messages": [{"role": "user", "content": "ping"}],
                     "stream": False,
                     "think": False,
@@ -226,23 +234,39 @@ def _check_ollama_auth() -> str | None:
                 timeout=_PROBE_TIMEOUT_S,
             )
             if r.status_code == 401:
-                last = "Unauthorized — signed out of ollama.com"
-            elif r.status_code != 200:
-                last = f"HTTP {r.status_code}"
-            else:
-                try:
-                    body = r.json()
-                except Exception:
-                    body = {}
-                if isinstance(body, dict) and body.get("error"):
-                    last = str(body["error"])[:120]
-                else:
-                    return None  # healthy
+                return False, "Unauthorized — signed out of ollama.com"
+            if r.status_code != 200:
+                return False, f"HTTP {r.status_code}"
+            try:
+                body = r.json()
+            except Exception:
+                body = {}
+            if isinstance(body, dict) and body.get("error"):
+                return False, str(body["error"])[:120]
+            return True, ""
         except Exception as e:  # noqa: BLE001
-            last = type(e).__name__
+            return False, type(e).__name__
+
+    last = "unknown error"
+    for attempt in range(_PROBE_ATTEMPTS):
+        ok, last = _try(MODEL)
+        if ok:
+            return None  # healthy
         if attempt < _PROBE_ATTEMPTS - 1:
             time.sleep(_PROBE_BACKOFF_S)
-    return last
+    if any(s in last.lower() for s in ("unauthorized", "401", "403",
+                                       "signed out")):
+        return last
+    # One hung model is not a cloud outage (see docstring). Ladder before
+    # alarming; stay up if any fallback answers.
+    for fb in fallback_model_chain(MODEL)[1:]:
+        ok, fb_reason = _try(fb)
+        if ok:
+            logger.warning(
+                "auth watchdog: orchestrator %s degraded (%s) but cloud "
+                "reachable via %s — NOT paging DOWN", MODEL, last, fb)
+            return None
+    return f"{last} (all models failed, not just the orchestrator)"
 
 
 def _load_auth_state() -> dict:
@@ -349,9 +373,14 @@ async def _auth_watch(now: float) -> str:
         st["down_since"] = float(st.get("first_fail", now) or now)
         st["last_alert"] = now
         _save_auth_state(st)
-        link = _signin_url()
-        fix = (f"👉 Re-auth (log into ollama.com first, then tap): {link}"
-               if link else "Fix: run `ollama signin` on the Pi.")
+        if any(s in (reason or "").lower() for s in
+               ("unauthorized", "401", "403", "signed out")):
+            link = _signin_url()
+            fix = (f"👉 Re-auth (log into ollama.com first, then tap): {link}"
+                   if link else "Fix: run `ollama signin` on the Pi.")
+        else:
+            fix = ("Not an auth failure — every model failed, this is "
+                   "cloud/connectivity. Check https://status.ollama.com.")
         await _notify(
             "🚨 Zara is DOWN — cloud models unreachable.\n"
             f"Reason: {reason}\n"
@@ -365,9 +394,13 @@ async def _auth_watch(now: float) -> str:
         st["last_alert"] = now
         _save_auth_state(st)
         down = _fmt_dur(now - float(st.get("down_since", now) or now))
-        link = _signin_url()
-        fix = (f"👉 Re-auth: {link}" if link
-               else "Run `ollama signin` on the Pi to restore.")
+        if any(s in (reason or "").lower() for s in
+               ("unauthorized", "401", "403", "signed out")):
+            link = _signin_url()
+            fix = (f"👉 Re-auth: {link}" if link
+                   else "Run `ollama signin` on the Pi to restore.")
+        else:
+            fix = "Not auth — every model failing is cloud/connectivity."
         await _notify(
             f"🚨 Zara still DOWN (~{down}) — cloud models unreachable.\n"
             f"Reason: {reason}\n{fix}",
