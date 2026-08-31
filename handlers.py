@@ -1596,7 +1596,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                 f"analyse the sticker. You MUST say actual words — never reply "
                 f"with only an emoji or a bare 👍, that is lazy. If the sticker "
                 f"is genuinely nothing, a quick real word (lol, accha, nice) "
-                f"still beats a thumbs-up.]"
+                f"still beats a thumbs-up. Variety rules: never reuse a line you already sent earlier today (your recent lines are right there in your history), and skip the worn-out cliches - no dil-khush-ho-gaya, no dil-se, no aww-openers, no love/sweet sap. React like a real friend: mostly dry and specific to the sticker, occasionally warm - never sappy.]"
             )
             await agent.process_message(event, text, image_path=image_path)
             
