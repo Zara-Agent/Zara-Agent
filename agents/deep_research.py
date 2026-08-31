@@ -184,6 +184,25 @@ async def deep_research(
         return (f"[error] deep research found no usable web sources for "
                 f"{topic!r} (search and fetch both returned nothing).", [])
 
+    # Window honesty (2026-08-31): a "last ~12 hours" topic must not be
+    # satisfied by 4-day-old items framed as current. When the topic carries
+    # an explicit time window, synthesis must date-check every finding
+    # against it -- or say plainly that nothing fresh exists.
+    _win = re.search(r"last\s+~?(\d+)\s*(hour|hr|h|minute|min|day|wk|week)s?\b",
+                     topic.lower())
+    if _win:
+        _n, _u = _win.group(1), _win.group(2)
+        window_rule = (
+            f"\n\nWINDOW: the user asked for news from the last ~{_n} {_u}s "
+            f"(as of {today}). Every finding you keep must carry a date "
+            "INSIDE that window. If an item is dated outside it, either drop "
+            "it or label it clearly '(dated X \u2014 outside the requested "
+            "window)'. If NO source falls inside the window, OPEN the report "
+            "with exactly that \u2014 'nothing fresh in the requested window' "
+            "\u2014 and keep it short. Stale items silently framed as current "
+            "are a worse failure than an honest empty report.")
+    else:
+        window_rule = ""
     await say("✍️ synthesising the report")
     synth_sys = (synth_system or (
         "You are an elite research analyst. Write a thorough, objective, "
@@ -194,7 +213,7 @@ async def deep_research(
         f"fall back on your own prior knowledge or training data — if it isn't "
         f"in the sources, leave it out. Never present {year-1} or {year-2} "
         f"information as if it were the latest; if the freshest source is old, "
-        f"say so explicitly rather than guessing.")
+        f"say so explicitly rather than guessing.") + window_rule
     report = await llm_async(
         [{"role": "system", "content": synth_sys},
          {"role": "user", "content": (

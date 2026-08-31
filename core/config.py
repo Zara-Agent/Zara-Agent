@@ -240,6 +240,23 @@ ORCH_PLANNING = os.environ.get("ZARA_ORCH_PLANNING", "1") == "1"
 # 2026-07-29: kimi-k2.5 retires 2026-07-31. gpt-oss:120b-cloud is what
 # .agent_env already exports and what produced Sia/Myra output today.
 REASONING_MODEL     = os.environ.get("REASONING_MODEL", "gpt-oss:120b-cloud")
+# Verified-live fallback ladder (2026-08-31 11:00 probes: kimi-k2.6:cloud
+# 12s, glm-5.2:cloud 4s, gpt-oss:120b-cloud 1s) for callers whose PRIMARY
+# model hangs or 500s. deep_research synthesis and the cloud-auth health
+# check share it: one sick model is not a cloud outage.
+RESEARCH_FALLBACK_MODELS = os.environ.get(
+    "RESEARCH_FALLBACK_MODELS", "kimi-k2.6:cloud,glm-5.2:cloud,gpt-oss:120b-cloud")
+
+
+def fallback_model_chain(requested: str) -> list:
+    """[requested] + the RESEARCH_FALLBACK_MODELS ladder, deduped, order
+    preserved. Used by deep_research's LLM and the auth health check."""
+    chain = []
+    for m in [requested, *(RESEARCH_FALLBACK_MODELS or "").split(",")]:
+        m = (m or "").strip()
+        if m and m not in chain:
+            chain.append(m)
+    return chain
 
 # ── Portfolio analytics channel ───────────────────────────────────────────────
 # The portfolio site posts a message per visit + per contact-form inquiry to

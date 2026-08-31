@@ -124,5 +124,50 @@ def _run_all():
     return failed
 
 
+def test_windowed_topic_adds_staleness_rule_to_synthesis():
+    async def go():
+        _install_web_fakes()
+        seen_sys = []
+
+        async def llm(messages, temperature=0.4, ctx=8192):
+            if "research planner" in messages[0]["content"].lower():
+                import json
+                return json.dumps(["q1"])
+            seen_sys.append(messages[0]["content"])
+            return "# Report\n## Sources\n1. https://example.com/a"
+
+        await dr.deep_research(
+            "Biggest ML/AI research news from the last ~12 hours", llm,
+            rounds=1)
+        assert seen_sys, "synthesis call never captured"
+        assert "WINDOW" in seen_sys[0], seen_sys[0][:400]
+        assert "outside the requested window" in seen_sys[0]
+
+        # exact-window topic must NOT get the clause
+        seen_sys.clear()
+        await dr.deep_research("how does retrieval augmented generation work",
+                               llm, rounds=1)
+        assert seen_sys, "second synthesis call never captured"
+        assert "WINDOW" not in seen_sys[0]
+    asyncio.run(go())
+
+def test_fallback_model_chain_order_and_dedup():
+    from core.config import fallback_model_chain, RESEARCH_FALLBACK_MODELS
+    orig = RESEARCH_FALLBACK_MODELS
+    try:
+        import core.config as _c
+        _c.RESEARCH_FALLBACK_MODELS = (
+            "kimi-k2.6:cloud, openai/gpt-oss-120b, glm-5.2:cloud ,,")
+        c = fallback_model_chain("openai/gpt-oss-120b")
+        # requested first, deduped, blanks dropped, order preserved
+        assert c == ["openai/gpt-oss-120b", "kimi-k2.6:cloud",
+                     "glm-5.2:cloud"], c
+        _c.RESEARCH_FALLBACK_MODELS = ""
+        assert fallback_model_chain("m1") == ["m1"]
+    finally:
+        import core.config as _c
+        _c.RESEARCH_FALLBACK_MODELS = orig
+
+
 if __name__ == "__main__":
     sys.exit(1 if _run_all() else 0)

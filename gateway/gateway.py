@@ -2044,7 +2044,8 @@ def _builtin_skills() -> list[Skill]:
         research (plan→search→fetch→reflect→cite) → a cited markdown report.
         Backs Zoya/researcher and Nova/ml_intern; no paid API."""
         import requests as _rq
-        from core.config import OLLAMA_URL, MODEL
+        from core.config import (OLLAMA_URL, MODEL,
+                                  fallback_model_chain)
         from agents.deep_research import deep_research
         topic = (args.get("topic") or args.get("query") or "").strip()
         if not topic:
@@ -2055,48 +2056,54 @@ def _builtin_skills() -> list[Skill]:
             # think is per-model: a thinking model with thinking OFF returns
             # an empty content field, which this function cannot distinguish
             # from a refusal. See gateway._wants_thinking.
-            payload = {"model": model, "messages": messages, "stream": False,
-                       "think": _wants_thinking(model),
-                       "options": {"num_ctx": ctx, "temperature": temperature}}
+            # Model LADDER, not same-model retries. 2026-08-31 10:00 brief:
+            # every synthesis call ReadTimeout'd twice on the primary
+            # (2 x 300s each, four calls) and the tool returned nothing. A
+            # 150s read-timeout will not become healthy on retry, so an
+            # exception falls straight to the next model; only non-200 /
+            # empty-200 responses get ONE same-model retry, because 502-class
+            # flaps are transport-transient (3 NIM 502s on 2026-08-23).
             loop = asyncio.get_event_loop()
-
-            # Retry once. The failures here are transport-transient (3 NIM
-            # 502s on 2026-08-23), and one retry is the difference between a
-            # morning brief with a news section and one without.
             last = ""
-            for attempt in (1, 2):
-                try:
-                    r = await loop.run_in_executor(
-                        None,
-                        lambda: _rq.post(OLLAMA_URL, json=payload, timeout=300))
-                except Exception as e:                         # noqa: BLE001
-                    last = f"{type(e).__name__}: {e}"
-                    logger.warning("deep_research llm: attempt %d raised (%s)",
-                                   attempt, last)
-                    continue
-                if r.status_code != 200:
-                    # Was silently swallowed as "". Log it -- an empty report
-                    # and a 502 need different fixes, and for two days they
-                    # looked identical.
-                    last = f"HTTP {r.status_code}: {r.text[:200]}"
-                    logger.warning("deep_research llm: attempt %d -> %s",
-                                   attempt, last)
-                    continue
-                d = r.json()
-                msg = d.get("message", {}) or {}
-                out = msg.get("content", "") or d.get("response", "") or ""
-                if out.strip():
-                    return out
-                # 200 with empty content: name the likely cause rather than
-                # returning "" and letting the caller guess.
-                last = ("200 but empty content"
-                        + (" (answer went to `thinking`)"
-                           if msg.get("thinking") or msg.get("reasoning_content")
-                           else ""))
-                logger.warning("deep_research llm: attempt %d -> %s (model=%s)",
-                               attempt, last, model)
-            logger.error("deep_research llm: both attempts failed on %s — %s",
-                         model, last)
+            for mdl in fallback_model_chain(model):
+                payload = {"model": mdl, "messages": messages, "stream": False,
+                           "think": _wants_thinking(mdl),
+                           "options": {"num_ctx": ctx, "temperature": temperature}}
+                for attempt in (1, 2):
+                    try:
+                        r = await loop.run_in_executor(
+                            None,
+                            lambda payload=payload: _rq.post(
+                                OLLAMA_URL, json=payload, timeout=150))
+                    except Exception as e:                     # noqa: BLE001
+                        last = f"{type(e).__name__}: {e}"
+                        logger.warning("deep_research llm: %s raised (%s) — "
+                                       "no same-model retry, next model",
+                                       mdl, last)
+                        break
+                    if r.status_code != 200:
+                        # Was silently swallowed as "". Log it -- an empty
+                        # report and a 502 need different fixes, and for two
+                        # days they looked identical.
+                        last = f"HTTP {r.status_code}: {r.text[:200]}"
+                        logger.warning("deep_research llm: %s attempt %d -> %s",
+                                       mdl, attempt, last)
+                        continue
+                    d = r.json()
+                    msg = d.get("message", {}) or {}
+                    out = msg.get("content", "") or d.get("response", "") or ""
+                    if out.strip():
+                        return out
+                    # 200 with empty content: name the likely cause rather
+                    # than returning "" and letting the caller guess.
+                    last = ("200 but empty content"
+                            + (" (answer went to `thinking`)"
+                               if msg.get("thinking") or msg.get("reasoning_content")
+                               else ""))
+                    logger.warning("deep_research llm: %s attempt %d -> %s",
+                                   mdl, attempt, last)
+            logger.error("deep_research llm: every model in the chain failed "
+                         "- %s", last)
             return ""
 
         try:
