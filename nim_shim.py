@@ -125,11 +125,16 @@ _PAIRS: list[tuple[str, str]] = [
     # With Ollama quota-blocked the coder silently inherited the
     # worst-grounded model available.
     ("nvidia/nemotron-3-ultra-550b-a55b", "kimi-k2.7-code:cloud"),
-    # coding (Rhea) 2026-08-23, per Owner: NVIDIA side kimi-k3,
-    # Ollama side glm-5.2. MUST stay above the evolution row —
-    # _build_failover_maps setdefaults, so whichever row names
-    # glm-5.2:cloud FIRST decides its NIM lifeboat.
-    ("moonshotai/kimi-k3", "glm-5.2:cloud"),
+    # coding (Rhea) 2026-09-06, per Owner: kimi-k3 on BOTH sides, so the
+    # coder runs the same model whichever backend serves it and a failover
+    # no longer changes its behaviour mid-task.
+    # kimi-k3:cloud MUST also appear in ZARA_THINKING_MODELS: the Ollama
+    # path picks `think` from an EXACT-match set (_wants_thinking), and the
+    # NIM name "moonshotai/kimi-k3" does not match the Ollama tag. With
+    # think:false kimi-k3 emits ZERO tool calls and fabricates.
+    # glm-5.2:cloud now takes its NIM lifeboat from the evolution row below,
+    # which is the only remaining row naming it.
+    ("moonshotai/kimi-k3", "kimi-k3:cloud"),
     # evolution / skill codegen — glm-5.2 on NIM is ~59s, so its lifeboat is
     # a nemotron rather than the NIM glm.
     ("nvidia/nemotron-3-ultra-550b-a55b", "glm-5.2:cloud"),
