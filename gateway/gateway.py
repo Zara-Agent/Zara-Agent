@@ -577,7 +577,7 @@ async def ollama_llm(url: str, *,
             }
             # Debug log removed 2026-08-06 — was generating 100+ entries/day
             async with aiohttp.ClientSession() as s:
-                async with s.post(chat_url, json=payload, timeout=300) as r:
+                async with s.post(chat_url, json=payload, timeout=600) as r:
                     r.raise_for_status()
                     data = await r.json()
                     # Some auth-drop / server errors come back as HTTP 200
@@ -604,7 +604,7 @@ async def ollama_llm(url: str, *,
             tool_calls: list = []
             final: dict = {}
             async with aiohttp.ClientSession() as s:
-                async with s.post(chat_url, json=payload, timeout=300) as r:
+                async with s.post(chat_url, json=payload, timeout=600) as r:
                     r.raise_for_status()
                     buf = b""
                     async for chunk in r.content.iter_any():
@@ -2276,8 +2276,38 @@ def _builtin_skills() -> list[Skill]:
         github_clone_fn, github_list_repos_fn, github_open_pr_fn, github_create_issue_fn,
     )
     from tools.free_api import SPECS, build_skill
+    from tools.pipeline_tools import (
+        shorts_status_fn, shorts_render_fn, shorts_post_fn,
+        linkedin_status_fn, linkedin_draft_fn,
+    )
 
     skills.extend([
+        # ── Owner's content pipelines (shorts-factory / linkedin-factory) ──
+        # Status tools are always_on so she can answer "did it post?" without
+        # the router first having to guess the right category. The two acting
+        # tools are not: shorts_post publishes to the real YouTube channel and
+        # linkedin_draft costs an LLM call plus a Telegram page, so neither
+        # should fire from a question that only asked how things are going.
+        Skill("shorts_status", "Check the bytsyz1 YouTube Shorts pipeline: is the renderer and poster up, how many videos are rendered and queued for upload, how many went out today against the 2/day cap, and the most recent error. Use whenever asked how the Shorts/videos/channel are doing, or why nothing has posted.",
+              {"properties": {}, "required": []},
+              shorts_status_fn, category="pipelines", always_on=True,
+              tags=["shorts", "youtube", "video", "pipeline", "status", "bytsyz1", "channel"]),
+        Skill("linkedin_status", "Check the LinkedIn posting pipeline: how many drafts exist, how many are waiting for approval on Telegram, how many were published, and the most recent error. Use whenever asked about LinkedIn drafts or posts.",
+              {"properties": {}, "required": []},
+              linkedin_status_fn, category="pipelines", always_on=True,
+              tags=["linkedin", "draft", "post", "pipeline", "status"]),
+        Skill("shorts_render", "Start rendering a NEW YouTube Short. The topic is sourced automatically (Trendshift, Hacker News, news). Takes several minutes; it does not upload anything. Only use when asked to make/render a new video.",
+              {"properties": {}, "required": []},
+              shorts_render_fn, category="pipelines", always_on=False,
+              tags=["shorts", "render", "make", "video", "create"]),
+        Skill("shorts_post", "Upload the next ready Short to YouTube now, instead of waiting for the 09:00/18:00 window. Respects the 2-per-day cap and returns what it did. This PUBLISHES to the real channel — only use when explicitly asked to post/upload now.",
+              {"properties": {}, "required": []},
+              shorts_post_fn, category="pipelines", always_on=False,
+              tags=["shorts", "post", "upload", "publish", "youtube"]),
+        Skill("linkedin_draft", "Write a NEW LinkedIn draft from a current story and send it to Telegram with approve/skip buttons. It does not publish — Owner taps approve. Only use when asked to draft/write a LinkedIn post.",
+              {"properties": {}, "required": []},
+              linkedin_draft_fn, category="pipelines", always_on=False,
+              tags=["linkedin", "draft", "write", "post"]),
         Skill("analyze_video", "Analyze/understand ANY video from a link — YouTube, Instagram reels, TikTok, etc. — even ones without captions. Returns the video's title, description, and either its transcript OR (when there are no captions) descriptions of sampled frames from the actual footage. Use this when the user shares a video link and wants you to summarise it, say what's in it, or answer questions about it. After it returns, YOU write the summary/answer.",
               {"properties": {"url": {"type": "string"}}, "required": ["url"]},
               analyze_video_fn, category="video", always_on=True, tags=["video", "reels", "tiktok", "youtube", "analyze", "summarise", "vision"]),

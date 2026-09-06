@@ -28,6 +28,7 @@ Env:
 from __future__ import annotations
 
 import logging
+import asyncio
 import os
 import re
 import shlex
@@ -310,6 +311,66 @@ def _clean_for_speech(text: str, max_chars: int = 700) -> str:
     return t
 
 
+# ── Kokoro TTS (local, af_nicole) ────────────────────────────────────────────
+#
+# The same voice the YouTube channel narrates in, so Zara sounds like one
+# person everywhere. Model files are shared with shorts-factory rather than
+# copied: 338MB, and they live on the SSD, not the SD card.
+#
+# SLOW on this box: aarch64 CPU only, ~0.5x realtime, so a 40-word reply takes
+# ~41s against edge-tts's ~1s. Accepted because voice notes are produced in the
+# background -- and it is exactly why synthesis is pushed to a worker thread.
+# kokoro_onnx is synchronous; inline it would stall the bot's event loop, and
+# every other handler with it, for the whole synthesis.
+_KOKORO_DIR = os.environ.get("KOKORO_DIR", os.path.expanduser("~/storage/kokoro"))
+_KOKORO_MODEL = os.environ.get("KOKORO_MODEL", f"{_KOKORO_DIR}/kokoro-v1.0.onnx")
+_KOKORO_VOICES = os.environ.get("KOKORO_VOICES", f"{_KOKORO_DIR}/voices-v1.0.bin")
+# af_heart for Zara; af_nicole is the YouTube channel's narration voice.
+# Deliberately different so the two are distinguishable.
+_KOKORO_VOICE = os.environ.get("ZARA_KOKORO_VOICE", "af_heart")
+# af_nicole for every persona mode, per Owner: one voice across the channel,
+# the desktop and chat. The split still exists because af_nicole is US English
+# and Kokoro ships Hindi voices (hf_alpha, hf_beta, hm_omega, hm_psi) -- if
+# Hinglish replies sound wrong in an American accent, set
+# ZARA_KOKORO_VOICE_HI=hf_alpha and the non-English personas switch back.
+_KOKORO_VOICE_HI = os.environ.get("ZARA_KOKORO_VOICE_HI", _KOKORO_VOICE)
+_TTS_BACKEND = os.environ.get("ZARA_TTS_BACKEND", "kokoro").strip().lower()
+_kokoro = None
+
+
+def _kokoro_ready() -> bool:
+    return (_TTS_BACKEND == "kokoro"
+            and os.path.isfile(_KOKORO_MODEL) and os.path.isfile(_KOKORO_VOICES))
+
+
+def _kokoro_synth(text: str, wav_path: Path, voice: str, lang: str) -> bool:
+    """Blocking synthesis to a 16-bit wav. Always call via asyncio.to_thread."""
+    global _kokoro
+    import wave as _wave
+    import numpy as _np
+    if _kokoro is None:
+        from kokoro_onnx import Kokoro
+        _kokoro = Kokoro(_KOKORO_MODEL, _KOKORO_VOICES)
+    samples, sr = _kokoro.create(text, voice=voice, speed=1.0, lang=lang)
+    pcm = (_np.clip(_np.asarray(samples, dtype=_np.float32), -1.0, 1.0)
+           * 32767).astype("<i2")
+    with _wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+    return wav_path.exists() and wav_path.stat().st_size > 200
+
+
+def _to_ogg(src: Path, out_path: Path) -> bool:
+    """Transcode to ogg/opus, the format Telegram wants for a voice note."""
+    try:
+        subprocess.run(["ffmpeg", "-y", "-i", str(src), "-c:a", "libopus",
+                        "-b:a", "64k", "-vbr", "on", "-compression_level", "10",
+                        str(out_path)], shell=False, timeout=60, capture_output=True)
+    except Exception:
+        return False
+    return out_path.exists() and out_path.stat().st_size > 200
+
+
 async def synthesize_voice(text: str, out_path: Path, max_chars: int = 700) -> bool:
     """Synthesize text to an OGG voice note using edge-tts.
 
@@ -336,6 +397,21 @@ async def synthesize_voice(text: str, out_path: Path, max_chars: int = 700) -> b
         _mode = "casual"
     _voice = VOICE_NAME_EN if _mode in ("friday", "jarvis", "hermes") else VOICE_NAME
     mp3_tmp = out_path.with_suffix(".mp3")
+
+    if _kokoro_ready():
+        wav_tmp = out_path.with_suffix(".kokoro.wav")
+        kvoice = (_KOKORO_VOICE if _mode in ("friday", "jarvis", "hermes")
+                  else _KOKORO_VOICE_HI)
+        klang = "en-us" if kvoice[:1] in ("a", "b") else "hi"
+        try:
+            ok = await asyncio.to_thread(_kokoro_synth, clean, wav_tmp, kvoice, klang)
+            if ok and _to_ogg(wav_tmp, out_path):
+                wav_tmp.unlink(missing_ok=True)
+                return True
+        except Exception as e:
+            logger.warning("voice: kokoro failed, falling back to edge-tts: %s", e)
+        wav_tmp.unlink(missing_ok=True)
+
     try:
         import edge_tts
         communicate = edge_tts.Communicate(
