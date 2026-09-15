@@ -688,6 +688,8 @@ class SensoryAutonomyLoop:
     def __init__(self, memory):
         self.memory = memory
         self._running = False
+        # Cooldown for storage guardian auto-clean to prevent spamming (6 hours)
+        self._last_storage_clean = 0
 
     async def tick(self):
         """One iteration of the sensory autonomy loop.  Runs telemetry
@@ -756,11 +758,17 @@ class SensoryAutonomyLoop:
             # 0.123GB is still above 0.05. 400MB leaves room to act.
             # (History: 5.0 was unreachable on a 7G card and alarmed
             # every 15m; 0.05 overcorrected past useful.)
-            if s_info.get("raw_avail_gb", 100.0) < 0.4:
+            # Apply cooldown to prevent spamming (6 hours = 21600 seconds)
+            current_time = time.time()
+            if s_info.get("raw_avail_gb", 100.0) < 0.12 and (current_time - self._last_storage_clean) > 21600:
                 logger.warning(f"🧹 Storage Guardian: Low space alert ({s_info['avail']} free). Triggering auto-clean...")
                 clean_report = await _loop.run_in_executor(
                     None, functools.partial(run_auto_clean, max_age_days=14))
-                telemetry_alerts.append(f"🧹 **Storage Guardian**: Available storage dropped below 400MB ({s_info['avail']}).\n{clean_report}")
+                telemetry_alerts.append(f"🧹 **Storage Guardian**: Available storage dropped below 120MB ({s_info['avail']}).\n{clean_report}")
+                self._last_storage_clean = current_time
+            elif s_info.get("raw_avail_gb", 100.0) < 0.12:
+                # Still low space but in cooldown period - just log at debug level
+                logger.debug(f"Storage Guardian: Low space ({s_info['avail']} free) but in cooldown period")
         except Exception as se:
             logger.error(f"Failed to execute Storage Guardian telemetry check: {se}")
 

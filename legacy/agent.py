@@ -229,6 +229,8 @@ class AndroidAgent:
         self.tools   = self._define_tools()   # includes _TG_REGISTRY entries
         self.session = requests.Session()
         self.session.headers.update({"Content-Type": "application/json"})
+        # Suppress telethon.client.users warnings about GetUsersRequest
+        logging.getLogger('telethon.client.users').setLevel(logging.ERROR)
         # Phase 13: v1 path writes to the markdown store fire-and-forget.
         # The v2 path (gateway) uses its own WriteGate (per-chat PII
         # approval) — see memory_layer.write_gate.  v1 silently drops

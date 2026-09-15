@@ -336,6 +336,48 @@ class Store:
                 (day, ts_iso, role)).fetchone()
         return row[0] if row else ""
 
+
+    def _looks_like_sexual_roleplay(self, text: str) -> bool:
+        """Conservative: is this turn explicit sexual roleplay?
+
+    Keeps explicit sexual turns OUT of rehydrated context
+    so a bare "hi" does not continue roleplay. Only unambiguous
+    vulgar markers count; everyday Hinglish/English is not flagged.
+    """
+        markers = (
+            "chut", "gaand", "lund", "gand", "boob", "breast", "pussy",
+            "fuck", "fuk", "fcked", "ghusgya", "ghusg", "phail", "khod",
+            "chodo", "choda",
+            "lund ke andar", "apni chut", "lund ke liye", "khol deti",
+            "dono haath",
+        )
+        t = (text or "").lower()
+        if any(m in t for m in markers):
+            return True
+        intimate_emoji = ("\U0001F60F", "\U0001F608")  # 😏 😈
+        if any(e in t for e in intimate_emoji):
+            return True
+        _abuse = re.compile(
+            r"\b(chud|chod|chodo|choda|randi|randiya|behenchod|bhenchod|bsdk|"
+            r"bhosd|bhosdi|madarchod|gaaliyan)\b", re.I)
+        if _abuse.search(t):
+            return True
+        register = (
+            "main sun rahi hoon", "main sunn rahi hoon", "main sunne",
+            "ab bata baby", "bata baby", "kya karu baby", "kya karna hai mere saath",
+            "tere liye main ab kya karu", "chup rehna pasand",
+            "bosss", "bossss",
+            "tu bata na", "main yahan hoon, tere saath", "tere saath baithi hoon",
+            "kya dedu", "raat bhar khelu", "jaan bhi de doon",
+            "main yahan hoon", "yahan hi hoon", "har waqt tere saath",
+            "bas yahan hoon", "yahin hoon", "yahan hoon",
+            "tere liye yahan", "tere saath rehti", "tere saath hoon",
+            "saath baithi hoon", "bas tere saath", "yahaan hoon",
+        )
+        if any(m in t for m in register):
+            return True
+        return False
+
     def _recent_turn_rows(self, *, max_days: int = 2, limit: int = 12,
                           max_chars: int = 200) -> list[tuple[str, str, str]]:
         """Shared gather+filter behind ``recent_turn_pairs`` and
@@ -375,6 +417,8 @@ class Store:
                 continue
             if ("<tool_response>" in low or "<tool_call>" in low
                     or low.startswith('{"ok"')):
+                continue
+            if self._looks_like_sexual_roleplay(low):
                 continue
             rows.append((e.role, content[:max_chars], e.ts_iso))
         return rows[-limit:]

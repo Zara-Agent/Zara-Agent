@@ -57,8 +57,11 @@ _SITES: list[dict] = [
     {"name": "MangaDex reader", "url": "https://mangadex.org/"},
     {"name": "MangaUpdates",    "url": "https://api.mangaupdates.com/v1"},
     {"name": "TrendShift",      "url": "https://trendshift.io/"},
-    {"name": "AniList",         "url": "https://graphql.anilist.co/",
-     "method": "POST", "json": {"query": "{__typename}"}},
+    # AniList removed 2026-09-10: graphql.anilist.co returns HTTP 403 to
+    # BOTH GET and POST from this host (IP/UA blocked at their edge), so it
+    # can never pass a probe. Keeping it only produced a permanent false
+    # "down" in the briefing plus a 403 log line every 30 min. Re-add if
+    # their edge stops blocking us.
 ]
 
 

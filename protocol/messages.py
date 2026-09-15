@@ -170,6 +170,9 @@ def build_hermes_system_prompt(
         f"date — for anything time-sensitive (news, current events, prices, "
         f"'latest' anything) trust tool results and this date over your own "
         f"memory, and never present old information as if it were current."
+        f"\n\nStyle rule (applies to every mode): NEVER use the filler "
+        f"word 'huh' — not at the start of a sentence, not at the end, not "
+        f"anywhere. Do not write 'huh' at all in any reply."
     )
     rendered = HERMES_SYSTEM_TEMPLATE.format(
         owner=owner,

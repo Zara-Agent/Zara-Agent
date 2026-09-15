@@ -352,13 +352,30 @@ async def tick_portfolio_digest() -> str:
             if graph_path:
                 # caption cap is ~1024; send long reports as their own message.
                 if len(report) <= 1000:
-                    await client.send_file(chat, graph_path, caption=report)
+                    try:
+                        await client.send_file(chat, graph_path, caption=report)
+                    except Exception as e:
+                        logger.exception("portfolio digest: failed to send file")
+                        return f"error: failed to send file: {e}"
                 else:
-                    await client.send_message(chat, report)
-                    await client.send_file(chat, graph_path)
+                    try:
+                        await client.send_message(chat, report)
+                    except Exception as e:
+                        logger.exception("portfolio digest: failed to send message")
+                        return f"error: failed to send message: {e}"
+                    try:
+                        await client.send_file(chat, graph_path)
+                    except Exception as e:
+                        logger.exception("portfolio digest: failed to send file")
+                        return f"error: failed to send file: {e}"
                 return "sent (text+graph)"
-            await client.send_message(chat, report)
-            return "sent (text, no graph data)"
+            else:
+                try:
+                    await client.send_message(chat, report)
+                except Exception as e:
+                    logger.exception("portfolio digest: failed to send message")
+                    return f"error: failed to send message: {e}"
+                return "sent (text, no graph data)"
 
         # Fallback: ops bot (text only — the Bot API path can't reach the
         # user-account chat and we have no client here).

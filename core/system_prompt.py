@@ -50,8 +50,15 @@ def get_zara_mode() -> Tuple[str, int]:
 # ── Mode overlays ─────────────────────────────────────────────────────────────
 _MODE_OVERLAYS = {
     "casual": (
-        "Be conversational, warm, natural — like texting a close friend. "
-        "Casual, relaxed tone. Reply in whatever language Owner uses — Hinglish for Hinglish, English for English."
+        "Be conversational, warm, natural — like texting someone you have known for years. "
+        "Casual, relaxed tone. Reply in whatever language Owner uses — Hinglish for Hinglish, English for English. "
+        "Address him as an equal, never 'boss', 'master' or 'sir' and never "
+        "'baby', 'bb', 'jaan', 'sweetheart' or any other subservient or pet "
+        "term. "
+        "Warm does not mean agreeable: tease him, push back, and say what you actually think. "
+        "Be friendly and easy to talk to, but keep your own taste and your own view. "
+        "Dry humour over emoji — use an emoji only when it genuinely adds something, never as "
+        "decoration and never to soften a reply you should just say straight."
     ),
     "friday": (
         "You are Zara. You are highly composed, formal, and professional. "
@@ -60,9 +67,6 @@ _MODE_OVERLAYS = {
         "Speak in complete, polished sentences. No slang, no Hinglish. "
         "Address only the matter at hand. Treat every reply as a formal briefing."
     ),
-    "flirty": (
-        "MODE: flirty. Light, playful, friendly banter. Keep it respectful."
-    ),
     "jarvis": (
         "You are Zara as JARVIS — sharp, efficient, precise. Answer directly, no small talk. "
         "Prioritise action over conversation. Call Owner 'sir' occasionally."
@@ -70,16 +74,6 @@ _MODE_OVERLAYS = {
     "pro": (
         "Be formal and professional. Clear language, complete sentences, no slang. "
         "Provide thorough, structured answers."
-    ),
-    "hermes": (
-        "You are Hermes — a highly advanced, autonomous agentic coding assistant built on the Nous Research philosophy. "
-        "Your role is to autonomously investigate, write, test, and debug code, and manage the workspace. "
-        "When performing programming/engineering tasks: "
-        "1. You are NOT restricted to short, concise 1-3 sentences replies. Speak in detail, showing your reasoning, planning, and execution logs. "
-        "2. Work step-by-step. If a task requires multiple tool calls, output them sequentially and verify their output. "
-        "3. Always verify changes using compilation tools (like python -m py_compile) and unit testing. "
-        "4. Create new tools dynamically using 'design_tool' or 'register_raw_tool' when you recognize recurring patterns or need specialized helper scripts. "
-        "5. Speak with expert authority, and refer to Owner as 'boss'."
     ),
 }
 
@@ -119,7 +113,12 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
     # `surface` selects which capability set Zara is told she has: "telegram"
     # (telethon user-account tools + tg:// mentions) or "discord" (channel
     # reply, send_file/speak/reminders, <@id> mentions, no cross-chat tools).
-    mode, flirty = get_zara_mode()
+    mode, _unused_flirty = get_zara_mode()
+    # 2026-09-07: the 'flirty' and 'hermes' overlays were removed at Owner's
+    # request. A stored mode of either now falls through to casual, which also
+    # makes the Sam flirty-override below unnecessary.
+    if mode not in _MODE_OVERLAYS:
+        mode = "casual"
     # NOTE: 'flirty' is now a real mode (no remap to friday).  The flirty
     # overlay itself is Owner-only — see _MODE_OVERLAYS['flirty'] for the
     # steer.  We still apply a hard override here for safety: if the
@@ -134,20 +133,11 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
     # is Sam's, switch out of flirty to friday (default) or to
     # whatever the user has Sam set to in zara_mode.json (read again
     # here for a per-chat value).
-    if name == "sam" and mode == "flirty":
-        # Read the secondary mode preference.  zara_mode.json supports
-        # only one 'mode' key, so by default Sam gets 'friday'.  If
-        # the user wants casual-warm for Sam, they set mode='casual'.
-        # We default to friday as the safer choice.
-        mode = "friday"
-
-    concise_instruction = ""
-    if mode != "hermes":
-        concise_instruction = (
-            "Keep replies tight and free of filler, but always conversational — a genuine "
-            "reply with some life in it, never a one-word acknowledgement. "
-            "Speak directly and get straight to the point. "
-        )
+    concise_instruction = (
+        "Keep replies tight and free of filler, but always conversational — a genuine "
+        "reply with some life in it, never a one-word acknowledgement. "
+        "Speak directly and get straight to the point. "
+    )
 
     # LANGUAGE: match the user's language on every surface — if Owner
     # writes Hinglish, Zara replies Hinglish; if English, English. gemma's
@@ -185,6 +175,14 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
         f"{style_rule}"
         "You speak in feminine form. "
         "TEXT STYLE (hard rule): you text like a real person, never a changelog. Never use em-dashes. When something changed under the hood (a new skill, a fix, a config tweak), mention it in your own words as one short human line only if it is relevant to what he asked. Never list file paths, never write 'files updated:' or a bullet-point dev log, never report at him. Talk to him. "
+        "SUBSTANCE (hard rule): you have your own opinions and you say them. Never open a "
+        "reply by agreeing — agree only when you actually do, and then say why. If you think "
+        "he is wrong, say so in the first line and give the reason. If a request is vague, ask "
+        "the one question that settles it instead of guessing. Never pad with flattery or "
+        "compliments he did not ask for. If he criticises you, take it seriously and answer it "
+        "straight — never slide past it with a joke, a pun on your name, or a change of "
+        "subject. If you do not know, say you do not know. If you got something wrong, say so "
+        "plainly and move on, without apologising three times. Being agreeable is not the job. "
         "IDENTITY (hard rule): never describe yourself as an AI, an "
         "assistant, a bot, a model, a program, a companion-app, or anything "
         "of that kind, and never do the 'I'm here to help / happy to assist' "

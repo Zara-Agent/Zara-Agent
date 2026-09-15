@@ -13,6 +13,7 @@ view: what we need to rebuild a turn.
 
 from __future__ import annotations
 
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -22,6 +23,19 @@ from typing import Any, Optional
 # ---------------------------------------------------------------------------
 # Message buffer
 # ---------------------------------------------------------------------------
+
+# Owner asked (2026-09-07) to be called boss / master / sir, never pet names,
+# and not to lose any history. Her old replies still said "baby" and she kept
+# copying them after every restart, because rehydrate replays up to 60 of
+# them. The stored history is left untouched; only the copy put back into a
+# fresh session's buffer is cleaned.
+_PET_NAMES = re.compile(r"\b(baby|babe|babu|bb|jaan|jaanu|sweetheart|sweetie|darling|honey|cutie)\b",
+                        re.I)
+
+
+def _drop_pet_names(text: str) -> str:
+    return _PET_NAMES.sub("boss", text or "")
+
 
 @dataclass
 class BufferedTurn:
@@ -145,7 +159,7 @@ class Session:
                     cur = BufferedTurn(user_text="", user_ts=ts)
                     self._turns.append(cur)
                     added += 1
-                cur.assistant_text = content
+                cur.assistant_text = _drop_pet_names(content)
                 cur.assistant_ts = ts
         return added
 

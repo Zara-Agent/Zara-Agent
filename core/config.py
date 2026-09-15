@@ -169,7 +169,7 @@ OLLAMA_GENERATE_URL = os.environ.get("OLLAMA_GENERATE_URL", "http://localhost:11
 # the fallback visible so zara_healthcheck can flag a default as a default
 # instead of reporting a guess as fact.
 MODEL_FROM_ENV      = bool(os.environ.get("OLLAMA_MODEL"))
-MODEL               = os.environ.get("OLLAMA_MODEL") or "openai/gpt-oss-120b"
+MODEL               = os.environ.get("OLLAMA_MODEL") or "nvidia/nemotron-3-super-120b-a12b"
 # Strong cloud model for self-evolution / skill codegen (Rhea writing tools for
 # Zara). glm-5.2:cloud verified reachable; falls back via env if it degrades.
 EVOLUTION_MODEL     = os.environ.get("EVOLUTION_MODEL", "glm-5.2:cloud")
@@ -239,7 +239,7 @@ ORCH_PLANNING = os.environ.get("ZARA_ORCH_PLANNING", "1") == "1"
 # NON-tool reasoning only.
 # 2026-07-29: kimi-k2.5 retires 2026-07-31. gpt-oss:120b-cloud is what
 # .agent_env already exports and what produced Sia/Myra output today.
-REASONING_MODEL     = os.environ.get("REASONING_MODEL", "gpt-oss:120b-cloud")
+REASONING_MODEL     = os.environ.get("REASONING_MODEL", "nvidia/nemotron-3-super-120b-a12b")
 # Verified-live fallback ladder (2026-08-31 11:00 probes: kimi-k2.6:cloud
 # 12s, glm-5.2:cloud 4s, gpt-oss:120b-cloud 1s) for callers whose PRIMARY
 # model hangs or 500s. deep_research synthesis and the cloud-auth health

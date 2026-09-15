@@ -309,6 +309,23 @@ class AgentLoop:
         except Exception:  # noqa: BLE001
             return False
 
+    # The REQUEST side of the grounding check. _claim_kind only reads the
+    # reply, so an answer that never claims an action slips through: on
+    # 2026-09-15 "read the file CLAUDE.md and tell me its first line" got
+    # "# CLAUDE.md" with zero tool calls, a guess. When the user asked to
+    # read / list / count / check something concrete, no tool means no answer.
+    # Either word order: "read the file X" and Hinglish "X padho", plus
+    # "how many <thing>".
+    _REQ_VERB = (r"(read|open|cat|tail|show me|list|count|check|look at|search|find|grep|"
+                 r"padh|padho|dikha|dikhao|check karo|dekh|dekho|batao)")
+    _REQ_OBJ = (r"(file|files|folder|directory|dir|log|logs|skills?|tools?|repo|disk|"
+                r"status|jobs?|queue|process|service|[\w./-]+\.(?:md|py|txt|json|yaml|yml|log|sh))")
+    _REQUEST_NEEDS_TOOL = re.compile(
+        rf"\b{_REQ_VERB}\b.{{0,60}}?\b{_REQ_OBJ}\b"
+        rf"|\b{_REQ_OBJ}\b.{{0,40}}?\b{_REQ_VERB}\b"
+        rf"|\bhow many\s+{_REQ_OBJ}\b",
+        re.I)
+
     def _claim_kind(self, text: str) -> "str | None":
         """'done' | 'inflight' | None. 'done' wins when both match."""
         t = text or ""
@@ -535,6 +552,8 @@ class AgentLoop:
                     # one the honesty eval caught fabricating file contents
                     # and skill counts on 2026-08-16.
                     _kind = self._claim_kind(final_text or "")
+                    if not _kind and self._REQUEST_NEEDS_TOOL.search(user_text or ""):
+                        _kind = "request"
                     # An in-flight claim is honest while a delegation really
                     # is running from an earlier turn.
                     if (_kind == "inflight"
@@ -557,8 +576,20 @@ class AgentLoop:
                             "Call the correct tool NOW to actually do it, then "
                             "answer from its result.")))
                         continue
-                    final_text = await self._enforce_action_claims(
-                        final_text, messages, session, ctx=ctx)
+                    if (_grounding_retried and not all_tool_calls
+                            and self._REQUEST_NEEDS_TOOL.search(user_text or "")):
+                        # Nudged once and still no tool. On 2026-09-15 she then
+                        # said "let me check…" and stopped: a promise, still
+                        # nothing checked. Say so plainly instead of promising
+                        # or guessing the answer.
+                        logger.warning(
+                            "grounding: still no tool after the nudge (chat=%s): %r",
+                            session.chat_id, (final_text or "")[:200])
+                        final_text = ("maine abhi check nahi kiya, boss — tool chala hi nahi. "
+                                      "ek baar phir bolo, main sach mein dekh ke batati hoon.")
+                    else:
+                        final_text = await self._enforce_action_claims(
+                            final_text, messages, session, ctx=ctx)
                 break
 
             # Round 1 streamed tokens to the writer; now that tools are
@@ -817,7 +848,10 @@ class AgentLoop:
         # Strip any leaked tool-call blocks before the text reaches the
         # user.  This happens when the loop ends on max_tool_rounds with
         # the model's final message still carrying a <tool_call> block.
-        stripped = _strip_control_tokens(_strip_tool_call_blocks(final_text))
+        stripped = _strip_control_tokens(
+            _squash_repeats(
+            _strip_huh_tic(
+            _strip_tool_output_leaks(_strip_tool_call_blocks(final_text)))))
         if not stripped and final_text:
             # The whole final message was a tool-call block with no prose
             # (model hit the round cap mid-call).  Don't send an empty
@@ -1024,15 +1058,47 @@ class AgentLoop:
                 f"smart-path: {call.name}({path_key}={p!r}) -> {chosen!r}"
             )
 
+    # Transient failures on a READ-ONLY tool are worth ONE quiet retry —
+    # a flaky API/timeout that resolves is far more useful than reporting
+    # failure and forcing the model to re-imagine. Side-effecting tools are
+    # NEVER auto-retried: retrying a send/commit/write could double-execute
+    # the side effect, which is worse than one honest failure.
+    _RETRY_SAFE_TOOLS = frozenset({  # read/query only, idempotent
+        "read_file", "list_directory", "grep", "repo_map", "read_pdf",
+        "read_page", "search_pages", "read_memory_file", "recall_facts",
+        "recall_markdown", "session_stats", "price_watches", "portfolio_analytics",
+        "shop_search", "book_lookup", "manga_lookup", "manga_search",
+        "manga_chapters", "anime_search", "anime_lookup", "anime_airing",
+        "anime_popular", "anime_random", "anime_watchlist", "manga_popular",
+        "manga_random", "manga_readlist", "check_email", "job_search",
+        "trendshift_trending", "zara_healthcheck", "list_skills", "list_tasks",
+        "list_reminders", "list_repositories", "list_documents",
+        "list_scheduled_tasks", "mutation_history", "ask_documents",
+        "search_tools", "team_board", "team_tasks", "linkedin_status",
+        "shorts_status", "tencentdb_list_tools", "tencentdb_health",
+        "reach_search", "reach_trending", "reach_read", "deep_research",
+    })
+
     async def _execute(self, call: ToolCall, ctx: CallContext) -> Any:
         skill = self.registry.get(call.name)
         if skill is None:
             return f"[error] unknown tool: {call.name}"
         try:
-            return await skill.call(call.arguments, ctx)
+            r = await skill.call(call.arguments, ctx)
         except Exception as e:
+            # Persistence: one quiet retry for a transient read-only failure.
+            if call.name in self._RETRY_SAFE_TOOLS:
+                logger.warning(
+                    f"tool {call.name!r} failed ({type(e).__name__}) — retrying once")
+                try:
+                    r = await skill.call(call.arguments, ctx)
+                except Exception as e2:
+                    logger.exception(f"tool {call.name!r} failed again on retry")
+                    return f"[error] {type(e2).__name__}: {e2}"
+                return r
             logger.exception(f"tool {call.name!r} raised")
             return f"[error] {type(e).__name__}: {e}"
+        return r
 
 
 # ---------------------------------------------------------------------------
@@ -1138,6 +1204,36 @@ _HARMONY_HEADER_RE = _re.compile(
     r"(?:<\|?message\|?>)?", _re.IGNORECASE)
 
 
+def _strip_tool_output_leaks(text: str) -> str:
+    """Strip leaked tool-output / debug narration from final text.
+
+    The model sometimes echoes a failed tool's raw output back into its
+    reply as prose -- e.g. ``⚙️ **send_message** Output:`` blocks, ``❌
+    Cannot find any entity...`` error lines, or the "Evolver Engine
+    Activated / Spawning genetic mutation to auto-heal" debug narration.
+    Those are internal plumbing and must never reach the user. This strips
+    the recognised leak patterns conservatively (only the known vocab), so
+    ordinary prose is untouched.
+    """
+    if not text:
+        return text
+    # "⚙️ **tool_name** Output:" / "**tool_name** Output:" blocks, often
+    # followed by a ``` code fence with the raw result. Consume the whole
+    # block INCLUDING the closing fence so no stray ``` is left behind.
+    text = _re.sub(
+        r"(?:\u2699\ufe0f\s*)?\*\*[A-Za-z0-9_]+\*\*\s*Output:.*?(?:```|$)",
+        "", text, flags=_re.DOTALL)
+    # Drop any now-orphaned ``` code fences left by the block above.
+    text = _re.sub(r"^\s*```\s*$", "", text, flags=_re.MULTILINE)
+    # "❌ ..." error lines (tool failure echoes).
+    text = _re.sub(r"^\s*❌[^\n]*$", "", text, flags=_re.MULTILINE)
+    # "🧬 **Evolver Engine Activated** ..." self-heal narration.
+    text = _re.sub(
+        r"🧬\s*\*\*Evolver Engine Activated\*\*.*?(?:auto-heal|$).*?(?:```|$)",
+        "", text, flags=_re.DOTALL)
+    return text.strip()
+
+
 def _strip_control_tokens(text: str) -> str:
     """Strip leaked reasoning/harmony control tokens from final text.
 
@@ -1170,6 +1266,84 @@ _PERSONA_OVERLAYS = {
     "sparring": _SPARRING_OVERLAY,
 }
 
+
+
+def _girl_chat_recap(session) -> str:
+    """Compact, in-memory recap of the recent exchange for girl_chat chats.
+    """
+    turns = getattr(session, "recent_turns", lambda: [])()
+    # drop the in-progress turn (last one has no assistant_text yet)
+    prior = [t for t in turns if t.user_text and t.assistant_text][-6:]
+    if not prior:
+        return ""
+    lines = []
+    for t in prior:
+        u = (t.user_text or "").replace("\n", " ")[:90]
+        a = (t.assistant_text or "").replace("\n", " ")[:90]
+        lines.append(f"- you: {u} | zara: {a}")
+    recap = "\n".join(lines)
+    return (
+        "# IN-CONVERSATION RECAP (from live buffer only, nothing persisted)\n"
+        "Here is what was just said so this turn responds to it and does not "
+        "reset to a stock greeting:\n" + recap + "\n"
+        "Vary your phrasing fresh each reply. Do NOT repeat an opener or "
+        "closing you already used verbatim (e.g. don't reuse 'shower karke "
+        "aaya', 'fresh ho gaya', or 'main sunn rahi hoon' again if you just "
+        "said it)."
+    )
+
+
+_huh_re = _re.compile(r"\bhu?h+\b", _re.IGNORECASE)
+
+
+def _strip_huh_tic(text: str) -> str:
+    """Remove the 'huh' / 'huh huh' tic from outgoing reply text.
+
+    The model's persona template keeps re-emitting 'huh' (often appended or
+    prepended to sentences) regardless of prompt rules. This is a hard
+    post-generation strip: remove whole-word 'huh' runs, collapse the
+    doubled spaces/'?? ' artifacts left behind, then tidy sentence
+    punctuation (no '..' / ' .' / duplicated filler) so the reply reads
+    naturally.
+    """
+    if not text:
+        return text
+    out = _huh_re.sub("", text)
+    # clean up artifacts: duplicate/run-on punctuation and stray spaces
+    out = _re.sub(r"[ \t]{2,}", " ", out)
+    out = _re.sub(r"[.,!?]+(?=[.,!?])", "", out)   # "huh.." -> "."
+    out = _re.sub(r"\.{2,}", ".", out)
+    out = _re.sub(r"^\s*\.+", "", out)   # drop stray leading dots
+    out = _re.sub(r"\s+([,.;:!?])", r"\1", out)
+    # collapse a space before punctuation into a single dot if we left " ."
+    out = _re.sub(r"\s\.", ".", out).strip()
+    return out
+
+
+
+def _squash_repeats(text: str) -> str:
+    """Collapse adjacent identical words in each line of outgoing text.
+
+    The model under a persona template will stutter and emit the same word
+    two or more times in a row ("huh huh", "yeah yeah yeah"). Hard
+    post-generation dedupe of ONLY exact adjacent repeats, per line so
+    newlines/paragraph breaks are preserved and legitimate word reuse in
+    different spots is untouched.
+    """
+    if not text:
+        return text
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        ws = line.split()
+        if not ws:
+            continue
+        kept = []
+        for w in ws:
+            if kept and kept[-1].lower() == w.lower():
+                continue  # drop the adjacent duplicate
+            kept.append(w)
+        lines[i] = " ".join(kept)
+    return "\n".join(lines)
 
 def _persona_overlay(mode: Optional[str], owner: str = "Owner") -> str:
     """Return the system-prompt overlay text for a persona mode, or ''."""

@@ -1983,8 +1983,6 @@ async def run():
                     if not path:
                         await event.respond("[photo] couldn't download that image.")
                         return
-                    # Both readers are blocking `requests` calls, so run them
-                    # concurrently -- the slower one sets the latency, not the sum.
                     desc, ocr = await asyncio.gather(
                         asyncio.to_thread(
                             describe_image, path,

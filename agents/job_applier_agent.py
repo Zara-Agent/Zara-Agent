@@ -33,12 +33,7 @@ _PROFILE_FILE = Path(DATA_DIR) / "job_profile.json"
 _LOG_FILE = Path(DATA_DIR) / "job_applications_log.json"
 
 def load_profile() -> Dict:
-    try:
-        if _PROFILE_FILE.exists():
-            return json.loads(_PROFILE_FILE.read_text())
-    except Exception:
-        pass
-    return {
+    _defaults = {
         "name":          "Owner",
         "title":         "Software Developer",
         "experience":    "3 years",
@@ -52,6 +47,17 @@ def load_profile() -> Dict:
         "resume_path":   str(Path(DATA_DIR) / "Owner_Resume.pdf"),
         "summary":       "Passionate developer specialising in AI automation, bots, and backend systems."
     }
+    try:
+        if _PROFILE_FILE.exists():
+            loaded = json.loads(_PROFILE_FILE.read_text())
+            # Merge so a profile file missing a key (e.g. resume_path) still
+            # yields every field the agent reads. Without this, a partial
+            # job_profile.json crashed the whole job_applier with a KeyError.
+            _defaults.update(loaded)
+            return _defaults
+    except Exception:
+        pass
+    return _defaults
 
 def log_application(job_title: str, company: str, url: str, status: str, details: str = ""):
     logs = []
