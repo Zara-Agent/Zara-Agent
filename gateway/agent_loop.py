@@ -243,6 +243,11 @@ class AgentLoop:
         first = (getattr(failed[0], "content", "") or "").strip()
         first = first.replace("[error] THE TOOL CALL FAILED — do not tell the "
                               "user it succeeded.", "").strip()
+        # The content can arrive still wrapped for the model
+        # (<tool_response tool_call_id=... name=...>[error] ...), and that
+        # raw markup reached the user on 2026-09-15. Keep only the reason.
+        first = re.sub(r"</?tool_response[^>]*>", "", first).strip()
+        first = re.sub(r"^\[error\]\s*", "", first)
         first = first.lstrip("❌ ").strip() or "wo kaam nahi hua"
         return f"nahi ho paya — {first[:300]}"
 
