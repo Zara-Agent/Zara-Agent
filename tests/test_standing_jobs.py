@@ -395,3 +395,93 @@ def test_normal_job_is_still_refused_with_no_evidence():
     autonomy._REPORTS_DIR = tmp / "Zara"
     assert autonomy.save_report("t", "x", {
         "tool_allowlist": frozenset(), "advice_only": False}).startswith("[refused]")
+
+
+def _outbox(tmp):
+    sj._OUTBOX_PATH = tmp / "outbox.json"
+
+
+def test_saved_report_is_queued_for_telegram_and_refused_one_is_not():
+    tmp = _isolate()
+    _outbox(tmp)
+    sj.add_job("a", "0 9 * * *", "p")
+    _make_due("a")
+    gw = _gateway()
+
+    async def saved(session, text, ctx=None):
+        ctx.extras["report_saved"] = True
+        ctx.extras["report_path"] = "/tmp/x.md"
+        return MagicMock(assistant_text="", tool_calls=[])
+    gw.loop.run_turn = AsyncMock(side_effect=saved)
+    asyncio.run(_drain()(gw))
+    assert json.loads(sj._OUTBOX_PATH.read_text()) == [{"name": "a", "path": "/tmp/x.md"}]
+    sj.add_job("b", "0 9 * * *", "p")
+    _make_due("b")
+    gw2 = _gateway()
+    asyncio.run(_drain()(gw2))
+    assert len(json.loads(sj._OUTBOX_PATH.read_text())) == 1
+
+
+def _report(tmp, name="r.md", body="# T\n\nFound it\n\n---\nWhat actually ran:\n- x: ok\n"):
+    p = tmp / name
+    p.write_text(body)
+    return str(p)
+
+
+def test_outbox_sends_preview_without_the_footer(monkeypatch):
+    tmp = _isolate()
+    _outbox(tmp)
+    sj._OUTBOX_PATH.write_text(json.dumps([{"name": "a", "path": _report(tmp)}]))
+    monkeypatch.setattr(sj, "_is_quiet", lambda h: False)
+    sent = []
+
+    async def send(t):
+        sent.append(t)
+    assert asyncio.run(sj.flush_outbox(send)) == 1
+    assert "Found it" in sent[0] and "What actually ran" not in sent[0] and "Zara/r.md" in sent[0]
+    assert json.loads(sj._OUTBOX_PATH.read_text()) == []
+
+
+def test_outbox_waits_during_quiet_hours(monkeypatch):
+    tmp = _isolate()
+    _outbox(tmp)
+    sj._OUTBOX_PATH.write_text(json.dumps([{"name": "a", "path": _report(tmp)}]))
+    monkeypatch.setattr(sj, "_is_quiet", lambda h: True)
+    send = AsyncMock()
+    assert asyncio.run(sj.flush_outbox(send)) == 0
+    send.assert_not_awaited()
+    assert len(json.loads(sj._OUTBOX_PATH.read_text())) == 1
+
+
+def test_quiet_hours_boundaries():
+    assert sj._is_quiet(23) and sj._is_quiet(2) and sj._is_quiet(7)
+    assert not sj._is_quiet(8) and not sj._is_quiet(22)
+
+
+def test_failed_send_keeps_the_report_for_retry(monkeypatch):
+    tmp = _isolate()
+    _outbox(tmp)
+    sj._OUTBOX_PATH.write_text(json.dumps([{"name": "a", "path": _report(tmp)}]))
+    monkeypatch.setattr(sj, "_is_quiet", lambda h: False)
+    send = AsyncMock(side_effect=ConnectionError("down"))
+    assert asyncio.run(sj.flush_outbox(send)) == 0
+    assert len(json.loads(sj._OUTBOX_PATH.read_text())) == 1
+
+
+def test_outbox_sends_at_most_three_at_a_time_and_caps_the_day(monkeypatch):
+    tmp = _isolate()
+    _outbox(tmp)
+    items = [{"name": str(i), "path": _report(tmp, f"{i}.md")} for i in range(20)]
+    sj._OUTBOX_PATH.write_text(json.dumps(items))
+    monkeypatch.setattr(sj, "_is_quiet", lambda h: False)
+    send = AsyncMock()
+    assert asyncio.run(sj.flush_outbox(send)) == 3
+    for _ in range(10):
+        asyncio.run(sj.flush_outbox(send))
+    assert send.await_count == sj.MESSAGES_PER_DAY
+
+
+def test_jobs_still_cannot_send_directly():
+    allowed = sj._job_tools()
+    for name in ("send_message", "run_agent", "run_command", "write_file"):
+        assert name not in allowed

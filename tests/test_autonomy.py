@@ -184,8 +184,9 @@ def test_proactive_off_runs_quietly_with_no_sending_tools():
         ctx = gw.loop.run_turn.await_args.kwargs["ctx"]
         allowed = ctx.extras["tool_allowlist"]
         assert "save_report" in allowed
-        for name in ("run_agent", "send_message", "run_command", "write_file",
-                     "set_proactive", "schedule_agent_task"):
+        assert "run_command" in allowed and "read_file" in allowed
+        for name in ("run_agent", "send_message", "write_file", "edit_file",
+                     "set_proactive", "schedule_agent_task", "shorts_post"):
             assert name not in allowed
         assert (tmp / "autonomy_log.jsonl").exists()
         gw.session_for.assert_not_called()
@@ -219,3 +220,15 @@ def test_save_report_writes_to_the_vault_folder():
     files = list((tmp / "Zara").glob("*linkedin-watch.md"))
     assert len(files) == 1 and "body" in files[0].read_text()
     assert files[0].name in out
+
+
+def test_self_fix_is_limited_to_one_a_day():
+    import json as _json
+    import time as _time
+    tmp = Path(tempfile.mkdtemp())
+    autonomy._LOG_PATH = tmp / "log.jsonl"
+    assert autonomy._self_fix_used_today() is False
+    autonomy._LOG_PATH.write_text(_json.dumps({"at": int(_time.time()), "tools": ["self_fix"]}) + "\n")
+    assert autonomy._self_fix_used_today() is True
+    autonomy._LOG_PATH.write_text(_json.dumps({"at": 1000, "tools": ["self_fix"]}) + "\n")
+    assert autonomy._self_fix_used_today() is False

@@ -56,13 +56,25 @@ QUIET_TOOLS = frozenset({
     "shorts_status", "linkedin_status",
 })
 
+# Her own unattended time: everything above, plus looking around and running
+# allowlisted commands. Still nothing that sends, posts or writes files.
+AUTONOMY_TOOLS = QUIET_TOOLS | frozenset({
+    "run_command", "read_file", "grep", "list_directory", "scrape",
+    "browser_read", "browser_query", "news_api", "hn", "wiki",
+    "create_agent_skill", "self_fix",
+})
+
 _QUIET_SYSTEM = (
     "\n\nQUIET MODE IS ON, and it overrides everything above. Owner has turned "
     "unprompted messages off, so do not try to reach him. run_agent, "
     "schedule_agent_task and every sending or changing tool are blocked. "
     "You can read, research and keep notes: use read_intentions, add_intention, "
-    "reach_search, reach_read, deep_research, shorts_status, linkedin_status and "
-    "recall tools, and put anything worth keeping in save_report, which he "
+    "reach_search, reach_read, deep_research, shorts_status, linkedin_status, "
+    "scrape, browser_read, read_file, grep, run_command (allowlisted, for "
+    "checking things) and recall tools. If you find something you can't do, or "
+    "a bug, you can build the fix yourself: self_fix writes it on a separate "
+    "branch for Owner to merge (once a day at most, and describe the problem "
+    "from evidence), and create_agent_skill records a new procedure. Put anything worth keeping in save_report, which he "
     "reads when he chooses. If something is worth doing on a rhythm, set it up "
     "with add_standing_job. Only save something real and sourced. If there's "
     "nothing useful to do, stay idle."
@@ -252,12 +264,13 @@ async def run_autonomy_tick(gateway) -> str:
 
     reflection = _build_reflection(recent, intentions)
     session = Session(chat_id)
+    allowed = AUTONOMY_TOOLS - {"self_fix"} if _self_fix_used_today() else AUTONOMY_TOOLS
     if quiet:
-        session.tool_allowlist = QUIET_TOOLS
+        session.tool_allowlist = allowed
     session.set_extra("autonomy_reflection",
                       _AUTONOMY_SYSTEM + (_QUIET_SYSTEM if quiet else ""))
     ctx = CallContext(gateway=gateway, session=session, chat_id=chat_id,
-                      extras={"tool_allowlist": QUIET_TOOLS} if quiet else {})
+                      extras={"tool_allowlist": allowed} if quiet else {})
     try:
         result = await gateway.loop.run_turn(session, reflection, ctx=ctx)
         acted = _looks_like_action(result)
@@ -330,7 +343,18 @@ def save_report(title: str, body: str, extras: Optional[dict] = None) -> str:
     path.write_text(f"# {title}\n\n{body}\n", encoding="utf-8")
     if extras is not None:
         extras["report_saved"] = True
+        extras["report_path"] = str(path)
     return f"saved to vault: Zara/{path.name}"
+
+
+def _self_fix_used_today() -> bool:
+    day_start = datetime.now().replace(hour=0, minute=0, second=0).timestamp()
+    try:
+        with _LOG_PATH.open(encoding="utf-8") as fh:
+            return any(json.loads(line)["at"] >= day_start and "self_fix" in json.loads(line)["tools"]
+                       for line in fh)
+    except (OSError, ValueError, KeyError):
+        return False
 
 
 def _log_tick(quiet: bool, acted: bool, tools: list, head: str) -> None:

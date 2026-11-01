@@ -34,6 +34,9 @@ MAX_JOBS = 40
 MAX_RUNS_PER_DAY = 40
 JOB_TIMEOUT_SECONDS = 1500
 MAX_CORRECTIONS = 8
+_OUTBOX_PATH = Path.home() / ".agent_data" / "standing_jobs_outbox.json"
+MESSAGES_PER_DAY = 12
+QUIET_START, QUIET_END = 23, 8  # reports wait for morning instead of pinging
 CHANNEL_REPORT_TIMEOUT_SECONDS = 1200
 FACTORY_LOGS = {"linkedin": Path.home() / "storage" / "linkedin-factory" / "run.log"}
 
@@ -215,6 +218,69 @@ async def shorts_channel_report(extras: Optional[dict] = None) -> str:
     return f"EXACT FIGURES:\n{_summarise_channel(text, extras)}"
 
 
+def _queue_report(name: str, path: str) -> None:
+    """Queue a checked report for Telegram. Only code sends these, and only
+    reports that save_report accepted get here."""
+    try:
+        items = json.loads(_OUTBOX_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        items = []
+    items.append({"name": name, "path": path})
+    _OUTBOX_PATH.write_text(json.dumps(items), encoding="utf-8")
+
+
+def _preview(path: str) -> str:
+    text = Path(path).read_text(encoding="utf-8").split("\n---\nWhat actually ran")[0].strip()
+    head = text if len(text) <= 900 else text[:900].rsplit("\n", 1)[0] + "\n..."
+    return f"{head}\n\nFull report: Zara/{Path(path).name}"
+
+
+def _is_quiet(hour: int) -> bool:
+    return hour >= QUIET_START or hour < QUIET_END
+
+
+async def flush_outbox(send) -> int:
+    """Send waiting reports. ``send`` is an async callable taking the text."""
+    if _is_quiet(datetime.now().hour):
+        return 0
+    try:
+        items = json.loads(_OUTBOX_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not items:
+        return 0
+    sent = 0
+    day = datetime.now().strftime("%Y-%m-%d")
+    counter = _OUTBOX_PATH.with_suffix(".count")
+    try:
+        saved_day, count = counter.read_text(encoding="utf-8").split()
+        count = int(count) if saved_day == day else 0
+    except (OSError, ValueError):
+        count = 0
+    while items and count < MESSAGES_PER_DAY and sent < 3:
+        item = items[0]
+        try:
+            await send(_preview(item["path"]))
+        except FileNotFoundError:
+            items.pop(0)
+            continue
+        except Exception as e:  # noqa: BLE001
+            logger.warning("standing jobs: send failed, will retry: %s", e)
+            break
+        items.pop(0)
+        sent += 1
+        count += 1
+    _OUTBOX_PATH.write_text(json.dumps(items), encoding="utf-8")
+    counter.write_text(f"{day} {count}", encoding="utf-8")
+    return sent
+
+
+async def _send_to_owner(text: str) -> None:
+    import legacy.agent as agent_mod
+    from core.config import ALLOWED_CHAT_IDS
+    await agent_mod.telethon_client.send_message(ALLOWED_CHAT_IDS[0], text)
+
+
 async def run_job(gateway, job: dict) -> str:
     """Run one job to the end. Never raises into the cron tick."""
     from core.config import ALLOWED_CHAT_IDS
@@ -255,6 +321,8 @@ async def run_job(gateway, job: dict) -> str:
                  for tc in getattr(result, "tool_calls", []) or []]
         saved = bool(ctx.extras.get("report_saved"))
         refused_lines = ctx.extras.get("refused_lines", [])
+        if saved and job.get("notify", True) and ctx.extras.get("report_path"):
+            _queue_report(name, ctx.extras["report_path"])
         refused = ctx.extras.get("refusals", 0)
         status = "saved a report" if saved else "ran, nothing saved"
         if refused:
@@ -281,7 +349,10 @@ async def _run_guarded(gateway, job: dict) -> None:
 async def tick(gateway) -> str:
     """Start the most overdue job, if any. Later jobs wait for the next tick."""
     global _busy
-    if gateway is None or _busy:
+    if gateway is None:
+        return ""
+    await flush_outbox(_send_to_owner)
+    if _busy:
         return ""
     now = time.time()
     jobs = _load()
