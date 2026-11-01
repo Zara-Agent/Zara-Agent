@@ -16,6 +16,16 @@ import pytest
 import nim_shim as S
 
 
+@pytest.fixture(autouse=True)
+def _fresh_breaker():
+    """BREAKER is a module-level singleton shared by every test in the run. A
+    mocked backend death here would otherwise leave that model's breaker open
+    for the next test, quietly changing which rung answers."""
+    S.BREAKER.reset()
+    yield
+    S.BREAKER.reset()
+
+
 # --- routing ---------------------------------------------------------------
 
 def test_namespaced_names_route_to_nim():

@@ -46,12 +46,32 @@ _EMOJI = re.compile(
     "[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF❤️]")
 _WORD = re.compile(r"[a-zA-Zऀ-ॿ]+")
 
-# Words every chat has; they say nothing about how *he* talks.
 _STOP = {
     "the", "a", "an", "is", "it", "to", "and", "of", "in", "for", "on", "you",
     "i", "me", "my", "we", "do", "did", "so", "that", "this", "be", "can",
     "hai", "ho", "ka", "ki", "ke", "se", "me", "mein", "ko", "hi", "bhi",
     "kya", "na", "toh", "to", "ye", "wo", "ab", "tu", "tum", "main",
+    "baby", "bby", "babu", "jaan", "sweetheart", "honey", "darling",
+    # 2026-10-03: his POKE words are excluded too. "a chat message" was literally instructing her to open
+    # with the exact filler he sends — which is the echo tic ("a chat message",
+    # "a chat message"). Nudging words and interjections are not a style to
+    # imitate; the style block is for his real vocabulary. Also drops the
+    # bare word 'zara' (her own name is not a word to reuse at him) and the
+    # one-letter 'ek'.
+    "huh", "ek", "why", "word", "line", "no", "normal", "abeh", "zara",
+    "answer", "sunn", "sun", "arre", "are", "oye", "yaar", "bhai", "bc",
+    "lol", "haan", "han", "ha", "hmm", "hm", "ok", "okay", "yes", "yeah",
+    # 2026-10-03: explicit / abusive tokens must NEVER reach the style block.
+    # "chut" was surfacing as "vocabulary to match" — the same register leak
+    # the memory scrub blocks, arriving through the style path instead. Keep
+    # this list in step with memory_layer.store's abuse regex.
+    "chut", "chutiyapa", "chud", "chod", "chodo", "choda", "chudai",
+    "lund", "lauda", "gand", "gaand", "randi", "randiya", "gaali",
+    "gaaliyan", "bsdk", "bhosd", "bhosdi", "bhosdike", "madarchod",
+    "behenchod", "bhenchod", "harami", "kamina", "kamine", "saala", "sala",
+    "abbe", "abey", "abe", "chup", "chutiya", "chutiye",
+    # poke acronyms he sends as a one-liner; she echoes these verbatim
+    "kkrh", "krh", "gkg", "wbu", "hbu", "wyd",
 }
 
 
@@ -150,7 +170,17 @@ def _render(m: dict) -> str:
         bits.append(f"- Emoji: he uses them in only {m['emoji_share']}% of messages. "
                     f"Use them sparingly.")
     if m["top_words"]:
-        bits.append("- His words, use them naturally: " + ", ".join(m["top_words"]))
+        # 2026-10-03: this line used to read "a chat message",
+        # which the model took as licence to OPEN with them — that is what
+        # produced "a chat message" and "a chat message". His poke-words and
+        # explicit tokens are now excluded upstream in _STOP, so they are not
+        # listed at all — THAT is the fix. Do not add an instruction here:
+        # "a chat message" got read as a word BAN and the
+        # model started answering "a chat message", and echoing
+        # raw. Keep this line purely descriptive.
+        bits.append(
+            "- His vocabulary (the register to match): "
+            + ", ".join(m["top_words"]))
     bits.append(
         "- Spelling: he clips words (nhi, hora, pta, jyda, krna). Write the way "
         "he does rather than correcting him into textbook Hindi.")

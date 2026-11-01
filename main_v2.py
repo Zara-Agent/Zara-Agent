@@ -514,6 +514,60 @@ def _photo_ocr(path) -> str:
         return ""
 
 
+async def _meme_to_zara_drain(client):
+    """Forward memes King shares into Zara's OWN chat as real images.
+
+    King's rule (2026-10-04): "only memes goes to her". She runs on a Telethon
+    user session, so nothing but this client can post as her - a Bot API token
+    cannot (AGENT_TOKEN -> 401; TELEMETRY_BOT_TOKEN is a different bot, Mila).
+
+    Hermes stages the file on the Pi and appends
+    {"file": <path>, "cap": <caption>, "chat_id": <id>} to
+    /home/user/.agent_data/meme_to_zara.jsonl; this loop forwards it with
+    client.send_file and rewrites the file with only the records that failed, so
+    a failed send is retried and a successful one is consumed. Same shape as
+    _gh_alert_drain.
+    """
+    import json as _json
+    from pathlib import Path as _P
+    q = _P("/home/user/.agent_data/meme_to_zara.jsonl")
+    while True:
+        try:
+            if q.exists() and q.stat().st_size > 0:
+                lines = q.read_text(encoding="utf-8").splitlines()
+                kept = []
+                for ln in lines:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        rec = _json.loads(ln)
+                    except Exception:
+                        continue
+                    path = rec.get("file") or ""
+                    chat = int(rec.get("chat_id") or 123456789)
+                    cap = rec.get("cap") or ""
+                    try:
+                        if not _P(path).exists():
+                            logger.warning("meme_to_zara: missing file %s", path)
+                            continue
+                        await client.send_file(chat, path, caption=cap)
+                        logger.info("meme_to_zara: sent %s to %s", path, chat)
+                    except Exception as _e:
+                        logger.warning("meme_to_zara send failed: %s", _e)
+                        kept.append(ln)
+                if kept:
+                    q.write_text("\n".join(kept) + "\n", encoding="utf-8")
+                else:
+                    try:
+                        q.unlink()
+                    except Exception:
+                        pass
+        except Exception as _e:
+            logger.warning("meme_to_zara tick error: %s", _e)
+        await asyncio.sleep(15)
+
+
 async def _heartbeat_loop():
     """Touch a heartbeat file every few minutes so the stack watchdog +
     the startup crash-recovery check can tell a real outage (stale file)
@@ -583,7 +637,7 @@ async def run():
     client_kwargs = dict(
         api_id=TELETHON_API_ID,
         api_hash=TELETHON_API_HASH,
-        connection_retries=5,
+        connection_retries=0,
         retry_delay=10,
         timeout=30,
         connection=ConnectionTcpAbridged,
@@ -754,10 +808,15 @@ async def run():
     # liveness heartbeat (paired with the stack watchdog + recovery notice)
     asyncio.create_task(_heartbeat_loop())
 
+    # Beats to zara-cloud, which alerts when they stop (no-op without its env).
+    from tools.cloud_heartbeat import cloud_heartbeat_loop
+    asyncio.create_task(cloud_heartbeat_loop(client, gw_memory_store))
+
     # 2026-07-24: drain GitHub 401-escalation alerts written by zara-discord
     # when a token fails 3+ times in an hour. Cheap 15s loop, no-op when
     # the file is empty.
     asyncio.create_task(_gh_alert_drain(client))
+    asyncio.create_task(_meme_to_zara_drain(client))
 
     # One-time portfolio backfill so the analytics/graph aren't empty —
     # scans recent channel history (INSERT OR IGNORE, safe to repeat).

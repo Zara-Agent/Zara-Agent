@@ -76,11 +76,24 @@ def consolidate(
         # silently returned [] on every dream cycle.  These transcripts
         # already go to the chat model during normal conversation, so
         # this adds no new data exposure.
+        #
+        # 2026-10-03: but the main chat model is a REASONING model, and
+        # fact extraction is a strict emit-JSON-only task. On a reasoning
+        # model the token budget is spent inside the reasoning trace and
+        # `content` comes back EMPTY -> 0 facts, silently, every night.
+        # Prefer a non-reasoning model for this job (same reasoning as the
+        # note in job_pipeline.llm_rerank, which uses MODEL and hits the
+        # same wall). gemma4:31b is verified live on the shim and is the
+        # designated non-reasoning emitter.
         try:
-            from core.config import MODEL as _chat_model
-            model = _chat_model
+            from core.config import CONSOLIDATION_MODEL as _cm
+            model = _cm
         except Exception:
-            model = "qwen2.5:0.5b"
+            try:
+                from core.config import MODEL as _chat_model
+                model = _chat_model
+            except Exception:
+                model = "qwen2.5:0.5b"
     try:
         return _consolidate_unsafe(
             store, bootstrap,
@@ -462,7 +475,27 @@ def _extract_facts(
         return []
 
     text = (data.get("response")
-            or data.get("message", {}).get("content", "")).strip()
+            or data.get("message", {}).get("content", "")
+            or data.get("message", {}).get("reasoning_content", "")
+            or data.get("thinking", "")).strip()
+    # 2026-10-03: the 0-facts-a-night bug was silent. Default model here is
+    # MODEL = a REASONING model; with a tight token budget it spends the
+    # whole allowance inside its reasoning trace and returns an EMPTY
+    # `content`, so `[]` fell out of the parse below with no explanation
+    # anywhere in the log. Report it, and read the reasoning field as a
+    # fallback, so "0 facts" is never indistinguishable from "model failed".
+    if not text:
+        _fin = ""
+        try:
+            _fin = str(data.get("done_reason")
+                       or data.get("message", {}).get("finish_reason") or "")
+        except Exception:
+            pass
+        logger.warning(
+            "consolidation: model returned EMPTY text (model=%s, done_reason=%r)"
+            " — likely reasoning-token exhaustion; raise num_predict or use a "
+            "non-reasoning model for extraction", model, _fin)
+        return []
     # extract JSON array from possibly-chatty output
     start = text.find("[")
     end = text.rfind("]")

@@ -32,7 +32,7 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
@@ -66,6 +66,13 @@ class RecallResult:
     entries: list[IndexEntry]
     prompt_block: str
     duration_ms: float
+    # The ranked ``(entry, body, fused score)`` triples and the structured
+    # facts that produced ``prompt_block`` — for a caller that needs to decide
+    # how much of them to spend rather than take the rendered block whole
+    # (``memory_layer.assembly``). Re-reading the bodies from the store would
+    # be a second trip to disk for bytes we are already holding.
+    candidates: list = field(default_factory=list)
+    facts: list = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +171,8 @@ def _recall_unsafe(
                             duration_ms=(time.perf_counter() - t0) * 1000)
 
     block = render_prompt_block_rich(top)
-    facts_block = _facts_block(store, user_text, chat_id=chat_id)
+    facts = _facts_rows(store, user_text, chat_id=chat_id)
+    facts_block = _render_facts(facts)
     if facts_block:
         block = block + "\n" + facts_block
     # re-scan and redact PII in the rendered block
@@ -172,7 +180,8 @@ def _recall_unsafe(
     if not scan_result.clean:
         block = redact(block, scan_result)
     return RecallResult(entries=[e for e, _, _ in top], prompt_block=block,
-                        duration_ms=(time.perf_counter() - t0) * 1000)
+                        duration_ms=(time.perf_counter() - t0) * 1000,
+                        candidates=list(top), facts=facts)
 
 
 def _fusion_enabled() -> bool:
@@ -249,6 +258,32 @@ def _fuse_arms(
     return [(entries[h.key], contents[h.key], h.score) for h in hits]
 
 
+def _facts_rows(store, user_text: str, *, limit: int = 3,
+                chat_id: Optional[int] = None) -> list[tuple[str, str]]:
+    """The structured-fact rows for this turn, unrendered.
+
+    Split out from ``_facts_block`` so the assembler can quota and budget the
+    facts rather than receive them as finished markdown. One provider call per
+    turn either way.
+    """
+    provider = getattr(store, "facts_provider", None)
+    if provider is None or chat_id is None:
+        return []
+    try:
+        facts = provider(user_text, limit, chat_id) or []
+    except Exception:  # noqa: BLE001
+        return []
+    return [(k, v) for k, v in facts if k and v][:limit]
+
+
+def _render_facts(rows: list[tuple[str, str]]) -> str:
+    if not rows:
+        return ""
+    lines = ["## Facts on file", ""]
+    lines += [f"- **{k}**: {v}" for k, v in rows]
+    return "\n".join(lines) + "\n"
+
+
 def _facts_block(store, user_text: str, *, limit: int = 3,
                  chat_id: Optional[int] = None) -> str:
     """Render the structured-fact layer (MAG layer 4) as its own section.
@@ -264,19 +299,8 @@ def _facts_block(store, user_text: str, *, limit: int = 3,
     failure means no block — facts are per-chat, so without a chat_id there
     is nothing correct to show.
     """
-    provider = getattr(store, "facts_provider", None)
-    if provider is None or chat_id is None:
-        return ""
-    try:
-        facts = provider(user_text, limit, chat_id) or []
-    except Exception:  # noqa: BLE001
-        return ""
-    rows = [(k, v) for k, v in facts if k and v][:limit]
-    if not rows:
-        return ""
-    lines = ["## Facts on file", ""]
-    lines += [f"- **{k}**: {v}" for k, v in rows]
-    return "\n".join(lines) + "\n"
+    return _render_facts(_facts_rows(store, user_text, limit=limit,
+                                     chat_id=chat_id))
 
 
 def _merge_semantic(

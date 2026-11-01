@@ -127,6 +127,13 @@ async def tick_nightly_job_applier() -> str:
 
 _CONSOLIDATION_GAP_S = 20 * 3600  # once a night, tolerant of 23:00-08:00 fires
 
+# 2026-10-03: per-stage budget for the night's self-improvement pass. It
+# awaits a full coder sub-agent run, which is unbounded by design; the
+# `dreaming` job's own timeout (600s) was killing the whole chain because of
+# it. 300s leaves headroom for the job to finish and report instead of being
+# killed mid-stage with an opaque "timeout after 600.0s".
+_SELFIMPROVE_BUDGET_S = 300.0
+
 
 async def _maybe_nightly_consolidation() -> str:
     """Once per night (first dreaming tick >=20h after the last run),
@@ -213,7 +220,23 @@ async def _maybe_nightly_selfimprove() -> str:
             return ""
         mem._meta_set(0, "last_selfimprove_ts", str(now))
         from core.self_improve import run_nightly
-        note = await run_nightly(_gateway)
+        # 2026-10-03: BOUND this stage. run_nightly() awaits a full 'coder'
+        # sub-agent run (SubAgentRunner.run -> tool loops), which is why the
+        # whole `dreaming` job kept dying on "timeout after 600.0s": this is
+        # the last and greediest of the three nightlies chained by
+        # tick_dreaming(). Bounding it here means consolidation and jobrank
+        # (which ran earlier) are never killed by a runaway coder, and the
+        # remaining headroom keeps the job inside its own timeout.
+        import asyncio as _aio
+        _budget = _SELFIMPROVE_BUDGET_S
+        try:
+            note = await _aio.wait_for(run_nightly(_gateway), timeout=_budget)
+        except _aio.TimeoutError:
+            logger.warning(
+                "self_improve: exceeded %ss budget — abandoning tonight's "
+                "pass (its own last_selfimprove_ts gate stops it re-firing)",
+                _budget)
+            return " selfimprove(timeout)"
         return f" selfimprove({note})"
     except Exception as e:
         logger.exception(f"nightly self-improve failed: {e}")

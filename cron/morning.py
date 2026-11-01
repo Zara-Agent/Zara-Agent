@@ -157,7 +157,18 @@ def _rephrase_blocking(raw: str) -> str:
                     "short good-morning message in your own natural voice "
                     "(Hinglish welcome). Do not invent facts, events or "
                     "reminders that are not in the notes. No asterisk actions. "
-                    "Under 150 words.")},
+                    "Under 150 words. Vary it FRESH every single day: never open two "
+                    "mornings running with the same greeting+place+temperature "
+                    "sentence, never reuse your closing/sign-off line from a prior "
+                    "day, and vary the sentence order. If only the weather numbers "
+                    "changed, say it with a different structure and angle anyway. "
+                    "do not copy your own past briefings' phrasing word-for-word, "
+                    "especially the 'Suprabhat, {place}', feels-line opening or any "
+                    "umbrella/chai sign-off. Never sign off by announcing that you "
+                    "are present, waiting, or with him ('main yahin hoon', 'main "
+                    "yahan hoon', 'tere saath hoon', 'tumhari companion banke') — "
+                    "that line is banned and you have worn it out. End on the day "
+                    "itself: the weather, the plan, or one practical nudge.")},
                 {"role": "user", "content": raw},
             ],
             "stream": False,

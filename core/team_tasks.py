@@ -216,7 +216,7 @@ async def tick(gateway) -> str:
     # memory, so Zara can talk about it later
     try:
         store = getattr(gateway, "memory_store", None)
-        if store is not None and result is not None:
+        if (store is not None and result is not None):
             sab.save_result_to_memory(store, canonical,
                                       f"team task #{tid}: {task[:120]}", result)
     except Exception:

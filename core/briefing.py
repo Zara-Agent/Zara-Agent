@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -272,11 +273,79 @@ _OVERNIGHT_LOOKBACK_H = 16
 _OVERNIGHT_MARKER = "finished a delegated task"
 
 
+def _briefing_place(raw: str) -> str:
+    """The authoritative place name from the weather line ('Gurugram · 27°C…').
+
+    Comes from Owner's live iPhone GPS via last_known_location.json. It is
+    DATA, not style, so it must survive the rephrase untouched.
+    """
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if "·" not in line:
+            continue
+        head = line.split("·", 1)[0].strip()
+        # drop any leading tag the caller may have prefixed onto the same
+        # line ("[Morning briefing] Gurugram · 27°C…"), and anything that is
+        # obviously not a place name (digits, degree signs)
+        if head.endswith("]"):
+            continue
+        if "]" in head:
+            head = head.rsplit("]", 1)[1].strip()
+        head = head.strip(" *_-—:")
+        if head and len(head) < 40 and "°" not in head and not any(
+                c.isdigit() for c in head):
+            return head
+    return ""
+
+
+_WEATHERISH_RE = re.compile(
+    r"°|feels like|\bbarish\b|\brain\b|\btemperature\b|\btemp\b|\bhumid\b|"
+    r"\bforecast\b|\bhal:\s*abhi\b|\bmausam\b",
+    re.IGNORECASE)
+
+
+def _drop_stale_weather(text: str) -> str:
+    """Remove weather sentences from the reflection.
+
+    The reflection is assembled from her OWN recent messages, which include
+    her OWN PAST BRIEFINGS — and those carry the old city
+    ("a chat message"). Feeding that back let the
+    rephrase copy a stale location that then competed with the live GPS
+    weather line, which is why the briefing said "the town" for months while the
+    data underneath was "Gurugram". Weather belongs to weather_line() alone,
+    so any weather-bearing sentence that is NOT the GPS line is dropped here.
+    """
+    if not text:
+        return text
+    keep = []
+    for sent in re.split(r"(?<=[.!?\n])\s+", text):
+        s = sent.strip()
+        if not s:
+            continue
+        if "·" in s:          # the authoritative GPS weather line
+            keep.append(s)
+            continue
+        if _WEATHERISH_RE.search(s):   # stale weather from a past briefing
+            continue
+        keep.append(s)
+    return "\n".join(keep)
+
+
 def rephrase_intro(raw: str) -> str:
     """One gemma call to say the soft intro (reflection + weather) in Zara's
-    warm Hinglish voice. Falls back to the raw text on any failure."""
+    warm Hinglish voice. Falls back to the raw text on any failure.
+
+    2026-10-03: the place name must not be varied. This prompt used to tell
+    her to avoid repeating "the same greeting+PLACE+temperature sentence",
+    which pushed the model to swap in a city from memory — she reported
+    "the town" every morning for months while the GPS data underneath was
+    correct ("Gurugram · 27°C now"). The anti-repetition rule is now scoped to
+    PHRASING ONLY, and the place is declared GPS-authoritative.
+    """
     import json as _json
     from urllib.request import Request, urlopen
+    raw = _drop_stale_weather(raw)
+    place = _briefing_place(raw)
     try:
         from core.config import OLLAMA_URL, MODEL
         payload = _json.dumps({
@@ -288,7 +357,27 @@ def rephrase_intro(raw: str) -> str:
                     "short good-morning message in your own natural voice "
                     "(Hinglish welcome). Do not invent facts, events or "
                     "reminders that are not in the notes. No asterisk actions. "
-                    "Under 120 words.")},
+                    "Under 120 words. "
+                    "THE PLACE NAME IS GPS DATA, NOT STYLE: the city in the "
+                    "weather line comes from Owner's live phone location. Write "
+                    "it EXACTLY as given, character for character. Never replace "
+                    "it with a city from memory, never 'correct' it, and never "
+                    "vary it from day to day — reporting a different city is a "
+                    "hard error, worse than repeating yourself. The same goes "
+                    "for the temperatures: report them as given. "
+                    "Vary the PHRASING instead, freshly every day: never open "
+                    "two mornings running with the same greeting or the same "
+                    "sentence structure, never reuse your closing/sign-off line "
+                    "from a prior day, and vary the sentence order. If only the "
+                    "weather numbers changed, say it with a different structure "
+                    "and angle anyway — but with the same place and numbers. "
+                    "Do NOT copy your own past briefings' phrasing word-for-word, "
+                    "especially the 'Suprabhat' opening or any umbrella/chai "
+                    "sign-off. Never sign off by announcing that you are present, "
+                    "waiting, or with him ('main yahin hoon', 'main yahan hoon', "
+                    "'tere saath hoon', 'tumhari companion banke') — that line is "
+                    "banned and you have worn it out. End on the day itself: the "
+                    "weather, the plan, or one practical nudge.")},
                 {"role": "user", "content": raw},
             ],
             "stream": False,
@@ -299,7 +388,43 @@ def rephrase_intro(raw: str) -> str:
         with urlopen(req, timeout=90) as resp:
             body = _json.loads(resp.read().decode("utf-8"))
         text = (body.get("message", {}) or {}).get("content", "").strip()
-        return text or raw
+        if not text:
+            return raw
+        # Deterministic guard: if the GPS place went missing from the rephrase,
+        # the model either dropped it or swapped it for a remembered city.
+        # Re-ask once, pinned to the place; if it still won't comply, fall back
+        # to the raw notes, which always carry the correct city.
+        if place and place.lower() not in text.lower():
+            logger.warning(
+                "briefing: rephrase dropped the GPS place %r — regenerating",
+                place)
+            try:
+                payload2 = _json.dumps({
+                    "model": MODEL,
+                    "messages": [
+                        {"role": "system", "content": (
+                            f"Rewrite the notes as a short warm Hinglish "
+                            f"good-morning message, under 120 words. You MUST "
+                            f"name the city exactly as {place!r} — your location "
+                            f"line is {place!r}. Do not name any other city.")},
+                        {"role": "user", "content": raw},
+                    ],
+                    "stream": False,
+                    "options": {"temperature": 0.2, "num_ctx": 16384},
+                }).encode("utf-8")
+                req2 = Request(OLLAMA_URL, data=payload2,
+                               headers={"Content-Type": "application/json"})
+                with urlopen(req2, timeout=90) as resp2:
+                    body2 = _json.loads(resp2.read().decode("utf-8"))
+                text2 = (body2.get("message", {}) or {}).get("content", "").strip()
+                if text2 and place.lower() in text2.lower():
+                    return text2
+            except Exception as e:  # noqa: BLE001
+                logger.warning("briefing: place-pinned retry failed: %s", e)
+            logger.warning(
+                "briefing: place still absent after retry — using raw notes")
+            return raw
+        return text
     except Exception as e:  # noqa: BLE001
         logger.warning("briefing: intro rephrase failed: %s", e)
         return raw

@@ -308,7 +308,17 @@ def llm_rerank(limit: int = 15) -> dict:
         with urlopen(req, timeout=120) as r:
             body = json.loads(r.read().decode("utf-8"))
         text = (body.get("message", {}) or {}).get("content", "")
+        # 2026-10-03: guard the bracket slice. When the model returned prose
+        # with no JSON array at all, text.find("[") was -1 and text[-1:0]
+        # sliced to "" — json.loads("") raises "Expecting value: line 1
+        # column 1 (char 0)", which is exactly the error this job logged
+        # every night. A missing array is "nothing to rank", not a failure.
         start, end = text.find("["), text.rfind("]")
+        if start == -1 or end == -1 or end < start:
+            logger.warning(
+                "job_pipeline: llm_rerank got no JSON array "
+                f"(len={len(text)}); skipping rerank")
+            return {"ranked": 0, "reason": "no-json-array"}
         ratings = json.loads(text[start:end + 1])
     except Exception as e:
         logger.warning(f"job_pipeline: llm_rerank failed: {e}")

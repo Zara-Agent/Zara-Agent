@@ -293,8 +293,23 @@ class Runner:
                         except Exception: pass
                     return
                 except asyncio.TimeoutError:
-                    last_err = f"timeout after {job.timeout_seconds}s"
+                    # 2026-10-03: name what was still running. A bare
+                    # "timeout after 600s" on the `dreaming` job told us
+                    # nothing for weeks, because tick_dreaming() chains four
+                    # nightlies (consolidation -> jobrank -> selfimprove) and
+                    # the log never said which one stalled. `fn` is the actual
+                    # job coroutine; report its name so the next failure is
+                    # diagnosable from the log line alone.
+                    _where = getattr(fn, "__qualname__", None) or getattr(
+                        fn, "__name__", repr(fn))
+                    last_err = (f"timeout after {job.timeout_seconds}s "
+                                f"(still inside {_where})")
                     log_lines.append(last_err)
+                    logger.error(
+                        "cron.jobs: job %r timed out after %.0fs inside %s "
+                        "— consider raising timeout_seconds or making that "
+                        "stage return early",
+                        job.name, job.timeout_seconds, _where)
                 except Exception as e:
                     last_err = f"{type(e).__name__}: {e}"
                     log_lines.append(last_err)

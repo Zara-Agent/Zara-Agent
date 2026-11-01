@@ -30,7 +30,9 @@ persistent goals across ticks instead of starting cold each time.
 """
 from __future__ import annotations
 
+import json
 import logging
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +42,31 @@ logger = logging.getLogger(__name__)
 
 _INTENTIONS_PATH = Path.home() / ".agent_data" / "intentions.md"
 _STAMP_PATH = Path.home() / ".agent_data" / "autonomy_last_action"
+_LOG_PATH = Path.home() / ".agent_data" / "autonomy_log.jsonl"
+_REPORTS_DIR = Path.home() / "storage" / "vault" / "Zara"
+
+# With proactive off she still works, but only with these: reading, research
+# and her own notes. No tool here can message anyone or change anything else.
+QUIET_TOOLS = frozenset({
+    "read_intentions", "add_intention", "save_report",
+    "add_standing_job", "list_standing_jobs",
+    "recall_facts", "recall_markdown", "read_memory_file",
+    "reach_search", "reach_trending", "reach_read", "deep_research",
+    "search_tools", "list_skills", "list_scheduled_tasks", "team_board",
+    "shorts_status", "linkedin_status",
+})
+
+_QUIET_SYSTEM = (
+    "\n\nQUIET MODE IS ON, and it overrides everything above. Owner has turned "
+    "unprompted messages off, so do not try to reach him. run_agent, "
+    "schedule_agent_task and every sending or changing tool are blocked. "
+    "You can read, research and keep notes: use read_intentions, add_intention, "
+    "reach_search, reach_read, deep_research, shorts_status, linkedin_status and "
+    "recall tools, and put anything worth keeping in save_report, which he "
+    "reads when he chooses. If something is worth doing on a rhythm, set it up "
+    "with add_standing_job. Only save something real and sourced. If there's "
+    "nothing useful to do, stay idle."
+)
 
 
 # ── intentions (persistent self-set goals) ──────────────────────────
@@ -177,12 +204,12 @@ async def run_autonomy_tick(gateway) -> str:
         return "disabled (ZARA_AUTONOMY != 1)"
     if gateway is None:
         return "skipped (no gateway)"
-    # The proactive off-switch silences ALL unprompted outreach, autonomy
-    # included — turning proactive off must actually stop everything.
+    # Proactive off silences her, not her work: the tick runs on QUIET_TOOLS,
+    # none of which can reach anyone. ZARA_AUTONOMY=0 is the full stop.
+    quiet = False
     try:
         import core.config as _cfg
-        if not getattr(_cfg, "PROACTIVE_ENABLED", True):
-            return "skipped (proactive off)"
+        quiet = not getattr(_cfg, "PROACTIVE_ENABLED", True)
     except Exception:
         pass
     if _is_quiet_hours():
@@ -224,14 +251,13 @@ async def run_autonomy_tick(gateway) -> str:
     intentions = read_intentions()
 
     reflection = _build_reflection(recent, intentions)
-    # Drive the gateway loop directly (NOT handle_user_message — no
-    # recall/write-gate pollution from a private reflection). Use the
-    # gateway's own session so send-tools target Owner, and inject the
-    # autonomy overlay via session extras so the orchestrator knows it's
-    # acting unprompted and should lean toward restraint.
-    session = gateway.session_for(chat_id) if hasattr(gateway, "session_for") else Session(chat_id)
-    session.set_extra("autonomy_reflection", _AUTONOMY_SYSTEM)
-    ctx = CallContext(gateway=gateway, session=session, chat_id=chat_id)
+    session = Session(chat_id)
+    if quiet:
+        session.tool_allowlist = QUIET_TOOLS
+    session.set_extra("autonomy_reflection",
+                      _AUTONOMY_SYSTEM + (_QUIET_SYSTEM if quiet else ""))
+    ctx = CallContext(gateway=gateway, session=session, chat_id=chat_id,
+                      extras={"tool_allowlist": QUIET_TOOLS} if quiet else {})
     try:
         result = await gateway.loop.run_turn(session, reflection, ctx=ctx)
         acted = _looks_like_action(result)
@@ -240,7 +266,10 @@ async def run_autonomy_tick(gateway) -> str:
         if acted:
             _mark_action()
         head = (result.assistant_text or "").strip()[:120].replace("\n", " ")
-        logger.info("autonomy: acted=%s :: %s", acted, head)
+        logger.info("autonomy: quiet=%s acted=%s :: %s", quiet, acted, head)
+        tools = [tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")
+                 for tc in getattr(result, "tool_calls", []) or []]
+        _log_tick(quiet, acted, tools, head)
         return f"acted={acted} :: {head}"
     except Exception as e:  # noqa: BLE001
         logger.exception("autonomy tick failed")
@@ -249,13 +278,79 @@ async def run_autonomy_tick(gateway) -> str:
         session.system_extras.pop("autonomy_reflection", None)
 
 
+def save_report(title: str, body: str, extras: Optional[dict] = None) -> str:
+    """Write a dated markdown report into the vault. Returns where it went.
+
+    In an unattended run ``extras`` holds the run's tool score: with no tool
+    result behind it the report is refused, because anything in it was made up,
+    and a run with failed tools says so at the top."""
+    title = (title or "").strip()[:120]
+    body = (body or "").strip()
+    if not title or not body:
+        return "[error] a report needs a title and a body"
+    if extras and extras.get("advice_only"):
+        # Coaching has no facts to check, so it says so instead.
+        body = f"> Coaching notes from Zara. Nothing here was checked.\n\n{body}"
+    elif extras and "tool_allowlist" in extras:
+        if extras.get("refuse_report"):
+            return f"[refused] {extras['refuse_report']}. Don't save a report."
+        missing = [m for m in extras.get("must_contain", [])
+                   if m not in body.replace(",", "")]
+        if missing:
+            return (f"[refused] the data says {', '.join(missing)} and your report "
+                    "doesn't. Use only the numbers in the tool result.")
+        if not extras.get("tools_ok"):
+            return ("[refused] no tool returned anything in this run, so there is "
+                    "nothing real to report. Say you couldn't check it, and stop.")
+        from core.report_check import OWN_HEADING, check_report
+        problems = check_report(body, extras.get("evidence", ""), extras.get("failed_args"))
+        if problems:
+            extras["refusals"] = extras.get("refusals", 0) + 1
+            if extras["refusals"] > 3:
+                return "[refused] too many unsupported lines. End this run without a report."
+            extras.setdefault("refused_lines", []).extend(problems)
+            listed = "\n".join(f"- {p}" for p in problems)
+            return ("[refused] these lines aren't backed by this run's tool results:\n"
+                    f"{listed}\nRemove or correct them using only what the tools returned, "
+                    f"or say you couldn't check. Your own ideas go under '## {OWN_HEADING.capitalize()}'.")
+        if extras.get("sceptic_failed"):
+            body = f"> Not reviewed: the second check couldn't run.\n\n{body}"
+        failed = extras.get("failed_tools")
+        if failed:
+            body = (f"> Unverified: these tools failed in this run: "
+                    f"{', '.join(sorted(set(failed)))}.\n\n{body}")
+        # Written by the code, not the model, so the report can be checked.
+        ran = "\n".join(f"- {line}" for line in extras.get("tool_log", []))
+        body += f"\n\n---\nWhat actually ran:\n{ran}"
+        if extras.get("verified"):
+            body += f"\n\nFrom the data, worked out by code:\n{extras['verified']}"
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60] or "report"
+    _REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    path = _REPORTS_DIR / f"{datetime.now():%Y-%m-%d-%H%M}-{slug}.md"
+    path.write_text(f"# {title}\n\n{body}\n", encoding="utf-8")
+    if extras is not None:
+        extras["report_saved"] = True
+    return f"saved to vault: Zara/{path.name}"
+
+
+def _log_tick(quiet: bool, acted: bool, tools: list, head: str) -> None:
+    try:
+        with _LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": int(time.time()), "quiet": quiet, "acted": acted,
+                                 "tools": tools, "head": head}) + "\n")
+    except OSError as e:
+        logger.warning("autonomy log failed: %s", e)
+
+
 def _looks_like_action(result) -> bool:
     """True if the reflection produced a real action (a tool call that
     sends/changes something), vs pure idle/introspection."""
     passive = {
         "read_file", "read_intentions", "recall_facts", "recall_markdown",
         "list_directory", "grep", "find_files", "repo_map", "session_stats",
-        "describe_skill", "search_tools",
+        "describe_skill", "search_tools", "list_skills", "read_memory_file",
+        "reach_search", "reach_trending", "reach_read", "shorts_status",
+        "linkedin_status", "list_scheduled_tasks", "team_board",
     }
     for tc in getattr(result, "tool_calls", []) or []:
         name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")

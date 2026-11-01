@@ -437,25 +437,37 @@ _FALLBACK_MODELS: Dict[str, List[str]] = {
     # 410) — ladders refreshed to models verified live on 2026-07-03.
     # 2026-07-29: kimi-k2.5 retires 2026-07-31 — dropped from every ladder.
     # qwen3-coder:480b-cloud retired 2026-07-24 (HTTP 410 nightly).
-    "coder": ["glm-5.2:cloud", "gpt-oss:120b-cloud"],
-    "reasoner": ["kimi-k2.6:cloud", "gpt-oss:120b-cloud"],
+    # 2026-10-03: ladders refreshed against the models VERIFIED live on
+    # Zara's NIM shim (probed: kimi-k3, kimi-k2.7-code, qwen3.5, glm-5.2,
+    # gpt-oss:120b, kimi-k2.6, minimax-m2, gemma4:31b, nemotron-3-ultra-550b
+    # and qwen3-coder:480b all returned real text; kimi-k2.5:cloud TIMED OUT
+    # at 90s and qwen3-vl:235b-cloud returned 502 Bad Gateway). Every ladder
+    # below previously opened on a model that is dead or slow on this shim.
+    # Keep the newest stable of each family first.
+    "coder": ["kimi-k2.7-code:cloud", "kimi-k3:cloud", "qwen3-coder:480b-cloud",
+              "glm-5.2:cloud", "gpt-oss:120b-cloud"],
+    "reasoner": ["kimi-k3:cloud", "gpt-oss:120b-cloud", "minimax-m2:cloud"],
     # 2026-07-24: kimi-k2.6:cloud returns a refusal ("I don't have real-time
     # access to news...") on ml_intern's news-brief payload — not a hard
-    # empty, but useless. Put kimi-k2.5 first so a single failure retries
-    # the working model before falling through to the refusaler.
+    # empty, but useless.
     # 2026-08-23: moved OFF :cloud entirely. The whole ollama.com
     # account is weekly-capped, and this ladder is what sent Nova to
     # gpt-oss:120b-cloud at 22:10, which 502'd mid-run and triggered
     # the qwen3:0.6b degrade that shipped a 93-char stub as her
     # briefing. super-120b is the OTHER entitled NIM model (the
     # primary is nemotron-3-ultra-550b) -- verified tool-calling on
-    # the shim the same day. The other agents' ladders are still all
-    # :cloud and still dead; not fixed here.
-    "ml_intern": ["nvidia/nemotron-3-super-120b-a12b"],
-    "recruiter": ["kimi-k2.6:cloud"],
+    # the shim the same day.
+    # 2026-10-03: added ultra as the second rung -- it is entitled and
+    # verified live, so a super-120b hiccup no longer falls straight to
+    # the capped :cloud tier.
+    "ml_intern": ["nvidia/nemotron-3-super-120b-a12b",
+                  "nvidia/nemotron-3-ultra-550b-a55b"],
+    # 2026-10-03: was kimi-k2.6:cloud alone. kimi-k2.5:cloud (the old
+    # first rung) now times out at 90s on this shim, so it is gone.
+    "recruiter": ["kimi-k2.6:cloud", "kimi-k3:cloud", "minimax-m2:cloud"],
     # 2026-07-30: researcher had NO ladder, so a single empty synthesis was
     # terminal and got archived as a successful (empty) report.
-    "researcher": ["gpt-oss:120b-cloud", "kimi-k2.6:cloud"],
+    "researcher": ["gpt-oss:120b-cloud", "kimi-k2.6:cloud", "kimi-k3:cloud"],
 }
 
 
@@ -760,7 +772,20 @@ class SubAgentRunner:
         # agent.model is swapped per-attempt and restored in finally.
         primary = getattr(agent, "model", None)
         fallbacks = [m for m in _FALLBACK_MODELS.get(name, []) if m and m != primary]
-        attempts = [primary] + fallbacks
+        # 2026-10-03: the agent's CONFIGURED model is prepended to its own
+        # ladder. 'coder' and 'reasoner' have primary = nemotron-3-ultra-550b
+        # (core/config.py) but their ladders only listed glm/gpt-oss/kimi, so
+        # `attempts` was [ultra, ...ladder] and every run spent attempt 1 on
+        # the model already known to come back empty — the warning fired
+        # nightly ("empty/failed on model=nvidia/nemotron-3-ultra-550b-a55b;
+        # retrying with fallback"). Put the model that actually works FIRST,
+        # keep the configured one as a later chance rather than the opener.
+        attempts: list = []
+        for m in list(fallbacks) + [primary]:
+            if m and m not in attempts:
+                attempts.append(m)
+        if not attempts:
+            attempts = [primary]
         last: Optional[SubAgentResult] = None
         try:
             for i, mdl in enumerate(attempts):

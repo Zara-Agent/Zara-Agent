@@ -360,6 +360,11 @@ def _spawn(item: dict) -> None:
 async def tick() -> str:
     """Cron callable (driven by cron.reminders.tick): fire any due
     scheduled-agent tasks in the background and reschedule them."""
+    try:
+        from core import standing_jobs
+        await standing_jobs.tick(gateway)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("standing jobs tick failed: %s", e)
     items = _load()
     if not items:
         return "no scheduled agents"

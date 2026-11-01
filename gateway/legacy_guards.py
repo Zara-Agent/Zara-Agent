@@ -11,6 +11,12 @@ import logging
 import re
 from typing import Any, Iterable, Optional
 
+from memory_layer.scaffold import (
+    _REPLY_WRAPPER_RX,
+    _strip_media_preamble,
+    extract_user_message,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -145,77 +151,11 @@ RECENCY_SUBJECT_RX = re.compile(
 )
 
 
-#: The structured text-reply wrapper built by main_v2.py::_resolve_reply_context.
-_REPLY_WRAPPER_RX = re.compile(
-    r"Their new message is:\s*(.*?)(?:\n\nThe earlier message shows|\Z)",
-    re.DOTALL,
-)
-
-
-def _strip_media_preamble(text: str) -> str:
-    r"""Drop a leading ``[...]`` pipeline preamble, counting bracket depth.
-
-    Every media path in main_v2.py / handlers.py prepends a bracketed
-    instruction block ahead of what Owner actually typed — file, photo,
-    voice, video, reel, sticker and save-video all share the shape
-    ``[ ...our instructions... ]\n\n{his text}``.
-
-    Depth-counting rather than a regex because those preambles embed free
-    text (vision descriptions, voice transcripts, file captions) that can
-    itself contain brackets and blank lines, so neither a greedy nor a
-    non-greedy ``\[.*\]`` cut is safe. Loops because handlers.py can stack
-    a reply preamble and a sticker preamble in one message.
-    """
-    out = text
-    for _ in range(4):              # bounded; preambles never nest deeper
-        s = out.lstrip()
-        if not s.startswith("["):
-            break
-        depth, close = 0, -1
-        for i, ch in enumerate(s):
-            if ch == "[":
-                depth += 1
-            elif ch == "]":
-                depth -= 1
-                if depth == 0:
-                    close = i
-                    break
-        if close == -1:
-            # Unbalanced — a stray "[" inside a caption. Fall back to the
-            # first "]" that ends a paragraph; if there is none, keep the
-            # text rather than guessing.
-            m = re.search(r"\]\s*\n\n", s)
-            if not m:
-                break
-            close = m.start()
-        out = s[close + 1:]
-    return out
-
-
-def extract_user_message(text: str) -> str:
-    """Return only what Owner actually TYPED.
-
-    Strips the scaffolding we inject ourselves — the structured reply
-    wrapper, any bracketed media preamble, and the ``> `` quote markers —
-    so the delegation guards can never match a work verb that WE wrote.
-
-    This is the whole of bug 1: a file reply injects "To use/read/analyze
-    it, call download_media ...", ``analy[sz]e`` is in WORK_REQUEST_RX, and
-    so a bare "a chat message" on a file reply spawned Sia (2026-08-18 04:46).
-    The text-reply wrapper was already stripped for exactly this reason;
-    the media preambles never were.
-
-    Idempotent — safe to call on already-extracted text.
-    """
-    if not text:
-        return ""
-    out = text
-    m = _REPLY_WRAPPER_RX.search(out)
-    if m:
-        out = m.group(1)
-    out = _strip_media_preamble(out)
-    out = re.sub(r"^\s*>\s?", "", out, flags=re.MULTILINE)
-    return out.strip()
+#: The structured text-reply wrapper and the media-preamble stripper now live
+#: in memory_layer/scaffold.py — imported at the top of this module, because
+#: the memory store needs the same split and memory_layer must not import
+#: gateway. Re-exported under their original names so the delegation guards
+#: (and tests/test_guard_wrapper_and_self.py) are unchanged.
 
 
 # Tools that mean "this turn scheduled work for later" — neither guard
@@ -288,10 +228,95 @@ def pre_engine(
                 # does not know about chat_id. Facts need it; recall does
                 # not, so degrade rather than lose the whole recall block.
                 rr = recall_fn(memory_store, text, ollama_url=_url)
-            if rr.prompt_block and hasattr(session, "set_extra"):
-                session.set_extra("memory_recall", rr.prompt_block)
+            _apply_recall(session, rr, chat_id)
         except Exception as e:
             logger.exception(f"recall failed for {chat_id}: {e}")
+
+
+def _recall_ledger(session: Any):
+    """The per-chat record of which memories were already served.
+
+    Held on the Session, which lives as long as the process: cooling then
+    survives across turns but not across a restart — and across a restart the
+    conversation buffer is empty, so re-serving is right there anyway.
+    """
+    try:
+        ledger = getattr(session, "recall_ledger", None)
+        if ledger is not None:
+            return ledger
+        from memory_layer.assembly import RecallLedger
+        ledger = RecallLedger()
+        session.recall_ledger = ledger
+        return ledger
+    except Exception:
+        # A session that cannot hold the ledger (a stub in a test, a frozen
+        # dataclass) still gets an un-deduped block rather than no block.
+        return None
+
+
+def _apply_recall(session: Any, rr: Any, chat_id: int) -> None:
+    """Decide what a recall result becomes in the prompt.
+
+    Two paths:
+      - ``ZARA_ASSEMBLY`` off (the default): the block recall rendered,
+        verbatim — the behaviour of every turn before 2026-09-21.
+      - on: reassembled with a character budget, per-category quotas and
+        cross-turn cooling (``memory_layer.assembly``).
+
+    One behaviour belongs to both: the block is CLEARED when there is nothing
+    to show. The old ``if rr.prompt_block`` guard only ever set it, so a turn
+    that recalled nothing kept serving the previous turn's memory word for
+    word — and cooling could never have worked on top of a block that never
+    clears.
+    """
+    try:
+        block = rr.prompt_block or ""
+    except Exception:
+        block = ""
+
+    if _assembly_on():
+        try:
+            from memory_layer.assembly import assemble_recall
+            ledger = _recall_ledger(session)
+            assembled = assemble_recall(
+                rr, ledger=ledger,
+                num_ctx=getattr(getattr(session, "_owner_config", None),
+                                "num_ctx", None))
+            if assembled is None:
+                # Nothing for the assembler to work with: an injected
+                # recall_fn from before the candidate fields, or the
+                # ZARA_MAG_FUSION=0 rollback. Keep what recall rendered.
+                pass
+            else:
+                if ledger is not None:
+                    ledger.commit(assembled)
+                block = assembled.block
+                logger.info("recall assembled (chat %s): %s",
+                            chat_id, assembled.summary())
+        except Exception as e:
+            # Assembly must never cost a turn its memory.
+            logger.exception(f"assembly failed for {chat_id}: {e}")
+
+    if not hasattr(session, "set_extra"):
+        return
+    if block:
+        session.set_extra("memory_recall", block)
+        return
+    try:
+        session.system_extras.pop("memory_recall", None)
+    except Exception:
+        try:
+            session.set_extra("memory_recall", "")
+        except Exception:
+            pass
+
+
+def _assembly_on() -> bool:
+    try:
+        from memory_layer.assembly import enabled
+        return enabled()
+    except Exception:
+        return False
 
 
 async def enforce_claimed_delegation(

@@ -47,6 +47,7 @@ class BufferedTurn:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     assistant_ts: float = 0.0
+    girl_chat: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +80,10 @@ class Session:
         # costs +0.70s on EVERY llm call (measured 2026-08-05). Casual turns
         # were paying for 53 tools to say hello.
         self.mode: str = "chat"
+        # When set, the model is only shown these tools (standing jobs, quiet
+        # autonomy). CallContext.extras["tool_allowlist"] enforces the same set.
+        self.tool_allowlist: Optional[frozenset] = None
+        self.model_override: Optional[str] = None
         # The mode actually in force for the CURRENT turn, set by the gateway
         # before the loop runs. None = fall back to self.mode.
         self.active_mode: Optional[str] = None
@@ -116,9 +121,19 @@ class Session:
         return cid
 
     def begin_turn(self, user_text: str) -> BufferedTurn:
-        turn = BufferedTurn(user_text=user_text, user_ts=time.time())
+        turn = BufferedTurn(user_text=user_text, user_ts=time.time(),
+                            girl_chat=False)
         self._turns.append(turn)
         return turn
+
+    def drop_girl_turns(self) -> int:
+        """Forget persona turns when persona chat ends. Left in the buffer they keep
+        feeding normal replies, and those replies do get saved."""
+        kept = [t for t in self._turns if not t.girl_chat]
+        dropped = len(self._turns) - len(kept)
+        self._turns.clear()
+        self._turns.extend(kept)
+        return dropped
 
     def recent_turns(self, limit: int | None = None) -> list[BufferedTurn]:
         if limit is None:

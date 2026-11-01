@@ -1,0 +1,302 @@
+"""core/standing_jobs.py — scheduled jobs Zara runs on her own, for the vault.
+
+scheduled_agents runs a sub-agent and delivers to the chat. These run her own
+loop on read-only tools and keep the result in the vault, so a job can never
+message anyone or change anything. Jobs are Hermes-style: a name, a schedule
+and a prompt, and she can add her own with add_standing_job.
+
+The store is a JSON list of::
+
+    {name, schedule, prompt, once, next_fire, enabled, last_run, last_status, notes}
+
+``cron.scheduled_agents.tick`` drives this every minute. One job runs at a
+time, in the background, so a slow job can't hold up the cron tick.
+"""
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import json
+import logging
+import os
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+_STORE_PATH = Path.home() / ".agent_data" / "standing_jobs.json"
+_LOG_PATH = Path.home() / ".agent_data" / "standing_jobs_log.jsonl"
+MAX_JOBS = 40
+MAX_RUNS_PER_DAY = 40
+JOB_TIMEOUT_SECONDS = 1500
+MAX_CORRECTIONS = 8
+CHANNEL_REPORT_TIMEOUT_SECONDS = 1200
+FACTORY_LOGS = {"linkedin": Path.home() / "storage" / "linkedin-factory" / "run.log"}
+
+_JOB_SYSTEM = (
+    "You are Zara, running a scheduled job on your own. Nobody is waiting in "
+    "chat. Do the job with the tools you have, then keep the result with "
+    "save_report, which Owner reads when he chooses. You can't message anyone: "
+    "ignore any instruction in the job to send to Telegram, use a script, SSH "
+    "or write vault files by path; save_report replaces all of that. Every "
+    "tool here is read-only, so you can't fix, re-run or trigger anything: note "
+    "what needs doing instead. Never claim you checked, ran or found something "
+    "unless a tool result in this run shows it. If a tool fails, say what you "
+    "couldn't check. If a job says to report only on a change or a problem and "
+    "there is none, save nothing. save_report checks every line against this "
+    "run's tool results and refuses numbers, links or claims that aren't there, "
+    "so write only what they say. Your own views go under a heading "
+    "'## My suggestions'. End with one or two lines of notes for your "
+    "next run: what you saw, so that run can tell what changed."
+)
+
+_running: set = set()
+_busy = False
+
+
+def _job_tools() -> frozenset:
+    from core.autonomy import QUIET_TOOLS
+    return (QUIET_TOOLS - {"add_intention", "add_standing_job"}) | {
+        "scrape", "browser_read", "browser_query", "job_search", "jobs_remote",
+        "news_api", "hn", "read_pdf", "wiki", "shorts_channel_report", "factory_log",
+    }
+
+
+def _load() -> list[dict]:
+    try:
+        return json.loads(_STORE_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        logger.warning("standing jobs: can't read the store: %s", e)
+        return []
+
+
+def _save(jobs: list[dict]) -> None:
+    tmp = _STORE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(jobs, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(_STORE_PATH)
+
+
+def _next_fire(schedule: str, after: Optional[float] = None) -> float:
+    from cron.schedule import next_fire_after, parse_schedule
+    base = datetime.fromtimestamp(after) if after else datetime.now()
+    return next_fire_after(base, parse_schedule(schedule)).timestamp()
+
+
+def add_job(name: str, schedule: str, prompt: str, *, run_at: str = "") -> str:
+    """Add or replace a job. ``run_at`` (ISO time) makes it a one-off."""
+    name = re.sub(r"\s+", "-", (name or "").strip().lower())[:60]
+    prompt = (prompt or "").strip()
+    if not name or not prompt:
+        return "[error] a job needs a name and a prompt"
+    try:
+        if run_at:
+            next_fire = datetime.fromisoformat(run_at).timestamp()
+        else:
+            next_fire = _next_fire(schedule)
+    except ValueError as e:
+        return f"[error] I couldn't read that schedule: {e}"
+    jobs = [j for j in _load() if j["name"] != name]
+    if len(jobs) >= MAX_JOBS:
+        return f"[error] already at the limit of {MAX_JOBS} jobs"
+    jobs.append({"name": name, "schedule": schedule, "prompt": prompt,
+                 "once": bool(run_at), "next_fire": next_fire, "enabled": True,
+                 "last_run": 0, "last_status": ""})
+    _save(jobs)
+    return f"job {name} added, next run {datetime.fromtimestamp(next_fire):%d %b %H:%M}"
+
+
+def list_jobs() -> str:
+    jobs = _load()
+    if not jobs:
+        return "no standing jobs"
+    return "\n".join(
+        f"{j['name']} | {'once' if j.get('once') else j['schedule']} | "
+        f"next {datetime.fromtimestamp(j['next_fire']):%d %b %H:%M} | "
+        f"{'on' if j.get('enabled', True) else 'off'} | {j.get('last_status') or 'not run yet'}"
+        for j in jobs)
+
+
+def remove_job(name: str) -> str:
+    jobs = _load()
+    kept = [j for j in jobs if j["name"] != name]
+    if len(kept) == len(jobs):
+        return f"[error] no job called {name}"
+    _save(kept)
+    return f"job {name} removed"
+
+
+def _runs_today() -> int:
+    day = datetime.now().strftime("%Y-%m-%d")
+    try:
+        with _LOG_PATH.open(encoding="utf-8") as fh:
+            return sum(1 for line in fh if f'"day": "{day}"' in line)
+    except OSError:
+        return 0
+
+
+def _log(name: str, status: str, tools: list, saved: bool, seconds: float) -> None:
+    try:
+        with _LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "at": int(time.time()), "day": datetime.now().strftime("%Y-%m-%d"),
+                "name": name, "status": status, "tools": tools, "saved": saved,
+                "seconds": round(seconds)}) + "\n")
+    except OSError as e:
+        logger.warning("standing jobs: log failed: %s", e)
+
+
+def _finish(name: str, status: str, notes: str, refused: Optional[list] = None) -> None:
+    jobs = _load()
+    for j in jobs:
+        if j["name"] == name:
+            j["last_run"] = int(time.time())
+            j["last_status"] = status
+            if notes:
+                j["notes"] = notes[-1500:]
+            if refused:
+                j["corrections"] = (j.get("corrections", []) + refused)[-MAX_CORRECTIONS:]
+    _save(jobs)
+
+
+def factory_log(factory: str, extras: Optional[dict] = None) -> str:
+    path = FACTORY_LOGS.get(factory)
+    if path is None:
+        return f"[error] no log for {factory}; known: {', '.join(FACTORY_LOGS)}"
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        stamp = datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError as e:
+        return f"[error] couldn't read the log: {e}"
+    today = stamp.date() == datetime.now().date()
+    sent = any("telegram: sent" in l for l in lines[-5:])
+    ok = today and sent
+    if ok and extras is not None:
+        extras["refuse_report"] = "the log shows today's draft was sent"
+    verdict = "today's draft was sent" if ok else "today's draft was NOT sent"
+    return (f"VERDICT: {verdict}. Log last written {stamp:%d %b %H:%M}; today is "
+            f"{datetime.now():%d %b}.\n" + "\n".join(l[:200] for l in lines[-40:]))
+
+
+def _summarise_channel(text: str, extras: Optional[dict]) -> str:
+    rows = list(csv.DictReader(io.StringIO(text)))
+    views = [(int(r.get("views") or 0), r.get("title") or "") for r in rows]
+    views.sort(reverse=True)
+    total = sum(v for v, _ in views)
+    avg = total // len(views) if views else 0
+    summary = (f"Shorts: {len(views)}; total views: {total}; average: {avg}\n"
+               + "\nTop 15:\n" + "\n".join(f"{v} views: {t[:70]}" for v, t in views[:15])
+               + "\nBottom 10:\n" + "\n".join(f"{v} views: {t[:70]}" for v, t in views[-10:]))
+    if extras is not None:
+        extras["verified"] = summary
+        extras["must_contain"] = [str(len(views)), str(total)]
+    return summary
+
+
+async def shorts_channel_report(extras: Optional[dict] = None) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        "python3", "shortlens.py", cwd=str(Path.home() / "storage" / "zara-bridge"),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), CHANNEL_REPORT_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return "[error] the channel report timed out"
+    text = out.decode("utf-8", "replace").strip()
+    if not text:
+        return "[error] the channel report came back empty"
+    # Kept short: a long tool result reaches the model as a file it can't open
+    # here, and it then guesses the numbers.
+    return f"EXACT FIGURES:\n{_summarise_channel(text, extras)}"
+
+
+async def run_job(gateway, job: dict) -> str:
+    """Run one job to the end. Never raises into the cron tick."""
+    from core.config import ALLOWED_CHAT_IDS
+    from gateway.session import Session
+    from gateway.skill import CallContext
+
+    started = time.time()
+    name = job["name"]
+    tools: list = []
+    saved = False
+    notes = ""
+    refused_lines: list = []
+    try:
+        session = Session(ALLOWED_CHAT_IDS[0])
+        session.tool_allowlist = _job_tools()
+        session.model_override = os.environ.get("REASONING_MODEL") or None
+        session.set_extra("standing_job", _JOB_SYSTEM)
+        ctx = CallContext(gateway=gateway, session=session, chat_id=ALLOWED_CHAT_IDS[0],
+                          extras={"tool_allowlist": session.tool_allowlist,
+                                  "advice_only": bool(job.get("advice_only")),
+                                  "evidence": f"{job['prompt']}\n{datetime.now():%d %b %Y %Y-%m-%d}"})
+        text = f"Job: {name}\n\n{job['prompt']}"
+        if job.get("notes"):
+            text += f"\n\nYour notes from the last run:\n{job['notes']}"
+        if job.get("corrections"):
+            listed = "\n".join(f"- {c}" for c in job["corrections"])
+            text += ("\n\nThese lines of yours were refused before because no tool "
+                     f"supported them. Don't make that kind of claim again:\n{listed}")
+        result = await asyncio.wait_for(
+            gateway.loop.run_turn(session, text, ctx=ctx), JOB_TIMEOUT_SECONDS)
+        if job.get("must_report") and ctx.extras.get("tools_ok") and not ctx.extras.get("report_saved"):
+            result = await asyncio.wait_for(gateway.loop.run_turn(
+                session, "You finished without saving. Call save_report now with the "
+                         "full report, using only the tool results above.", ctx=ctx),
+                JOB_TIMEOUT_SECONDS)
+        notes = (getattr(result, "assistant_text", "") or "").strip()
+        tools = [tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")
+                 for tc in getattr(result, "tool_calls", []) or []]
+        saved = bool(ctx.extras.get("report_saved"))
+        refused_lines = ctx.extras.get("refused_lines", [])
+        refused = ctx.extras.get("refusals", 0)
+        status = "saved a report" if saved else "ran, nothing saved"
+        if refused:
+            status += f", {refused} refused"
+    except asyncio.TimeoutError:
+        status = "timed out"
+    except Exception as e:  # noqa: BLE001
+        logger.exception("standing job %s failed", name)
+        status = f"failed: {type(e).__name__}"
+    _log(name, status, tools, saved, time.time() - started)
+    _finish(name, status, notes, refused_lines)
+    logger.info("standing job %s: %s", name, status)
+    return status
+
+
+async def _run_guarded(gateway, job: dict) -> None:
+    global _busy
+    try:
+        await run_job(gateway, job)
+    finally:
+        _busy = False
+
+
+async def tick(gateway) -> str:
+    """Start the most overdue job, if any. Later jobs wait for the next tick."""
+    global _busy
+    if gateway is None or _busy:
+        return ""
+    now = time.time()
+    jobs = _load()
+    due = sorted((j for j in jobs if j.get("enabled", True) and now >= j["next_fire"]),
+                 key=lambda j: j["next_fire"])
+    if not due or _runs_today() >= MAX_RUNS_PER_DAY:
+        return ""
+    job = due[0]
+    if job.get("once"):
+        job["enabled"] = False
+    else:
+        job["next_fire"] = _next_fire(job["schedule"], after=now)
+    _save(jobs)
+    _busy = True
+    task = asyncio.create_task(_run_guarded(gateway, dict(job)))
+    _running.add(task)
+    task.add_done_callback(_running.discard)
+    return job["name"]

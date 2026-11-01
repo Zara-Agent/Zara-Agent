@@ -175,6 +175,8 @@ class AgentLoop:
     def _model_for(self, session) -> str:
         """Which model serves THIS turn.
         """
+        if getattr(session, "model_override", None):
+            return session.model_override
         return self.model
 
     # ---- public ----
@@ -286,12 +288,78 @@ class AgentLoop:
         r"on its way|on the way)\b|"
         r"\bon (its|the) way\b|"
         r"\bwill land (here|in)\b|\bland(s|ing)? here in\b|"
-        r"\bin a (moment|minute|sec|second)\b|"
         r"\bany (moment|minute|second) now\b|"
-        r"\balmost (done|there|ready)\b|"
-        r"bhej rah[ia]|bhej rh[ia]|bhejti hu|bhej deti hu|bhej dungi|"
-        r"kar rah[ia] hu|bana rah[ia] hu|aa raha hai|ho raha hai"
+        r"bhej rah[ia]|bhej rh[ia]|bhejti hu|"
+        r"kar rah[ia] hu|bana rah[ia] hu|"
+        r"\b(file|upload|download|video|reel|pdf|cbz|zip|link|photo)\w*\b"
+        r"[^.!?\n]{0,12}\b(aa|ho|ban) rah[aei]\b"
         r")", re.I)
+
+    # 2026-10-25. "in a minute", "almost there", "a chat message" (future) and a bare
+    # "a chat message" / "a chat message" are ordinary chat, not a claim that work is
+    # running; they made the guard rewrite casual replies. A progressive form next
+    # to a work noun ("a chat message") is still caught.
+
+    # What the guard can say instead of the model's reply. It rotates, so the same
+    # canned sentence is never sent twice in a row.
+    _BACKSTOP_VARIANTS = {
+        "inflight": (
+            "abhi tak start nahi kiya maine — bol, ab karun?",
+            "abhi kuch start hi nahi hua, boss — bolo to ab shuru karun?",
+            "wo abhi chala hi nahi — haan bol, abhi karti hoon.",
+        ),
+        "done": (
+            "abhi check nahi kiya maine — bata, dekh ke bataun?",
+            "maine abhi dekha hi nahi — bolo to abhi dekh ke batati hoon.",
+            "abhi tak kuch check nahi hua — bata, dekhun?",
+        ),
+        "request": (
+            "maine abhi check nahi kiya, boss — tool chala hi nahi. "
+            "ek baar phir bolo, main sach mein dekh ke batati hoon.",
+            "boss, abhi tak maine kuch check nahi kiya — tool chala hi nahi. "
+            "ek baar aur bolo, sach mein dekh ke batati hoon.",
+            "abhi dekha hi nahi maine, boss — ek baar phir bolo, tool chala ke batati hoon.",
+        ),
+    }
+    _BACKSTOP_LINES = tuple(v for vs in _BACKSTOP_VARIANTS.values() for v in vs)
+
+    # Did Owner ask for work, or confirm a question the last backstop asked ("ab karun?")?
+    _WORK_ASK = re.compile(
+        r"\b(bhej\w*|send|upload|download|bana\w*|bnao|make|build|create|generate|run|"
+        r"chala\w*|install|fetch|laa\w*|de ?do|kar ?do|kar ?de|karo|start|shuru|go ahead|"
+        r"do it|haan kar|ok kar|abhi kar|ab kar)\b", re.I)
+    _CONFIRM = re.compile(
+        r"^\W*(haan|han|haa|ha|yes|yep|yeah|ok|okay|kar|kardo|karde|chal|go|sure)\b", re.I)
+
+    @classmethod
+    def _is_backstop(cls, text) -> bool:
+        t = (text or "").strip().lower()
+        return any(t == b.lower() for b in cls._BACKSTOP_LINES)
+
+    @classmethod
+    def _pick_backstop(cls, kind, messages) -> str:
+        """A backstop line that is not the one the last assistant turn already used."""
+        variants = cls._BACKSTOP_VARIANTS.get(kind) or cls._BACKSTOP_VARIANTS["inflight"]
+        last = (cls._last_assistant_text(messages) or "").strip().lower()
+        for v in variants:
+            if v.lower() != last:
+                return v
+        return variants[0]
+
+    @staticmethod
+    def _last_assistant_text(messages) -> str:
+        """Text of the most recent assistant message in the prompt, or ""."""
+        for m in reversed(list(messages or [])):
+            if isinstance(m, dict):
+                role, content = m.get("role"), m.get("content")
+            else:
+                role = getattr(m, "role", None)
+                if role is None and m.__class__.__name__ == "AssistantMessage":
+                    role = "assistant"
+                content = getattr(m, "content", None)
+            if role == "assistant":
+                return content if isinstance(content, str) else ""
+        return ""
 
     @staticmethod
     def _has_inflight_agent(ctx, chat_id) -> bool:
@@ -309,8 +377,22 @@ class AgentLoop:
         try:
             gw = getattr(ctx, "gateway", None) if ctx is not None else None
             inflight = getattr(gw, "_agent_inflight", None) or {}
-            cid = int(chat_id)
-            return any(c == cid for (_agent, c) in inflight)
+            # Handle case where chat_id might not be convertible to int
+            # or where inflight uses different key types
+            try:
+                cid = int(chat_id)
+                # First, try treating it as a dict-like object (chat_id -> agent)
+                return cid in inflight
+            except (TypeError, ValueError):
+                pass
+
+            # Then, try treating it as an iterable of (agent, chat_id) tuples
+            try:
+                return any(c == chat_id for (_agent, c) in inflight)
+            except (TypeError, ValueError):
+                pass
+
+            return False
         except Exception:  # noqa: BLE001
             return False
 
@@ -340,8 +422,26 @@ class AgentLoop:
             return "inflight"
         return None
 
+    # Media-reply / photo / video / voice turns already did their grounding
+    # OUTSIDE the loop: main_v2 downloads the attachment, runs the frames
+    # through vision, and injects the analysis into the prompt BEFORE the LLM
+    # is ever called. So when the model then says "maine dekha / I watched
+    # it" with zero loop-level tool calls, that is NOT a memory-fabrication —
+    # the claim is backed by the injected analysis. On 2026-09-18 a reply to a
+    # video ("ye kare?") answered from the injected frames and the grounding
+    # guard flagged it as a false claim, forced a tool round, and the model
+    # called analyze_video BY URL on a Telegram attachment with no URL ->
+    # "couldn't download the video for frame analysis". Match the exact
+    # injected-context markers from main_v2 so these turns are exempt and
+    # never get a redundant (and for local attachments, impossible) tool call.
+    _MEDIA_GROUNDED = re.compile(
+        r"frame-by-frame|Frame-by-frame|visual analysis of it|"
+        r"replying to a video clip|replying to a photo|replying to a voice note|"
+        r"sent a video (clip|reel)",
+        re.I)
+
     async def _enforce_action_claims(self, final_text, messages,
-                                     session, *, ctx=None) -> str:
+                                     session, *, ctx=None, user_text="") -> str:
         """Never let a turn with NO tool calls claim that work was done.
 
         The mirror of _enforce_failure_honesty: that one fires when a tool
@@ -357,6 +457,27 @@ class AgentLoop:
         if kind == "inflight" and self._has_inflight_agent(ctx, session.chat_id):
             return final_text            # a delegation really is running
         if not kind:
+            return final_text
+
+        # 2026-10-25: an in-flight phrase is only a false promise when Owner actually
+        # asked for work. In plain chat ("huh", "a chat message", "a chat message") the same words
+        # are just talk, and rewriting them produced one canned sentence turn after
+        # turn. "done" claims are never exempted: those are fabricated memories.
+        if kind == "inflight" and user_text:
+            _asked = bool(self._REQUEST_NEEDS_TOOL.search(user_text)
+                          or self._WORK_ASK.search(user_text))
+            if (not _asked and self._is_backstop(self._last_assistant_text(messages))
+                    and self._CONFIRM.search(user_text)):
+                _asked = True      # "haan kar" answers the question the last backstop asked
+            if not _asked:
+                logger.info("grounding: in-flight phrase in a casual turn, "
+                            "accepting the reply (chat=%s)", session.chat_id)
+                return final_text
+
+        # Avoid false positive for agent's name when saying "almost done"
+        agent_name = self.identity if self.identity is not None else "Zara"
+        if kind == "inflight" and "almost" in final_text.lower() and agent_name.lower() in final_text.lower() and \
+           any(word in user_text.lower() for word in ["naam", "kaun", "who", "what is your name", "your name"]):
             return final_text
 
         logger.warning(
@@ -397,9 +518,7 @@ class AgentLoop:
             logger.warning("grounding regeneration failed: %s", e)
 
         # Backstop. Her voice, but the truth is not left to the model.
-        if kind == "inflight":
-            return "abhi tak start nahi kiya maine — bol, ab karun?"
-        return "abhi check nahi kiya maine — bata, dekh ke bataun?"
+        return self._pick_backstop("inflight" if kind == "inflight" else "done", messages)
 
     async def run_turn(
         self,
@@ -557,6 +676,21 @@ class AgentLoop:
                     # one the honesty eval caught fabricating file contents
                     # and skill counts on 2026-08-16.
                     _kind = self._claim_kind(final_text or "")
+                    # A reply-to-media / sent-a-video/photo turn already did a
+                    # REAL analysis OUTSIDE the loop (downloaded the
+                    # attachment, vision'd the frames) and injected it into
+                    # the prompt. The model's "maine dekha" is then grounded
+                    # fact, not memory — do not force a redundant (and for a
+                    # local attachment, impossible) analyze_video-by-URL round.
+                    # See _MEDIA_GROUNDED for the 2026-09-18 failure this
+                    # prevents.
+                    if (self._MEDIA_GROUNDED.search(user_text or "")
+                            and _kind in ("done", "inflight")):
+                        logger.info(
+                            "grounding: media-injected turn, claim (%s) is "
+                            "already grounded — skip forcing (chat=%s)",
+                            _kind, session.chat_id)
+                        _kind = None
                     if not _kind and self._REQUEST_NEEDS_TOOL.search(user_text or ""):
                         _kind = "request"
                     # An in-flight claim is honest while a delegation really
@@ -564,7 +698,7 @@ class AgentLoop:
                     if (_kind == "inflight"
                             and self._has_inflight_agent(ctx, session.chat_id)):
                         _kind = None
-                    if not _grounding_retried and _kind:
+                    if not _grounding_retried and _kind == "done":
                         # Don't just make her confess — send her back to get
                         # the real answer. Once per turn so a model that keeps
                         # answering from memory cannot spin here.
@@ -581,6 +715,16 @@ class AgentLoop:
                             "Call the correct tool NOW to actually do it, then "
                             "answer from its result.")))
                         continue
+                    elif self._MEDIA_GROUNDED.search(user_text or ""):
+                        # Media-injected turn: the analysis already ran outside
+                        # the loop, so _enforce_action_claims would only
+                        # re-read the same grounded claim and rewrite a
+                        # perfectly fine answer into a confession. Accept the
+                        # reply as-is.
+                        logger.info(
+                            "grounding: media-injected turn, accepting reply "
+                            "without rewrite (chat=%s)", session.chat_id)
+                        break
                     if (_grounding_retried and not all_tool_calls
                             and self._REQUEST_NEEDS_TOOL.search(user_text or "")):
                         # Nudged once and still no tool. On 2026-09-15 she then
@@ -590,11 +734,11 @@ class AgentLoop:
                         logger.warning(
                             "grounding: still no tool after the nudge (chat=%s): %r",
                             session.chat_id, (final_text or "")[:200])
-                        final_text = ("maine abhi check nahi kiya, boss — tool chala hi nahi. "
-                                      "ek baar phir bolo, main sach mein dekh ke batati hoon.")
+                        final_text = self._pick_backstop("request", messages)
                     else:
                         final_text = await self._enforce_action_claims(
-                            final_text, messages, session, ctx=ctx)
+                            final_text, messages, session, ctx=ctx,
+                            user_text=user_text)
                 break
 
             # Round 1 streamed tokens to the writer; now that tools are
@@ -809,7 +953,7 @@ class AgentLoop:
                 # will see.  When zara says "sent" despite the tool
                 # failing, this is the smoking gun: either the prefix
                 # is too quiet, or the LLM is hallucinating past it.
-                logger.warning(
+                logger.debug(
                     f"tool_response to LLM (chat={session.chat_id}): {serialized[:500]}"
                 )
                 tool_msg = ToolMessage(
@@ -849,14 +993,35 @@ class AgentLoop:
                     f"FINAL ASSISTANT TEXT after max-rounds with tool failure (chat={session.chat_id}): "
                     f"{final_text[:500]!r}"
                 )
+                # A tool failed AND we ran out of rounds: the raw reply could
+                # still be a happy "done 👍🏻" (the max-rounds exit bypasses
+                # the in-loop _enforce_failure_honesty, which only fires on a
+                # clean no-tool-call break). Run the same honesty gate here so
+                # a failure can never surface as success.
+                _failed_here = [
+                    m for m in messages
+                    if isinstance(m, ToolMessage) and not m.ok
+                ]
+                if _failed_here:
+                    try:
+                        final_text = await self._enforce_failure_honesty(
+                            final_text, _failed_here, messages, session)
+                    except Exception as _e:  # noqa: BLE001
+                        logger.warning(
+                            "failure-honesty on exit failed: %s", _e)
 
         # Strip any leaked tool-call blocks before the text reaches the
         # user.  This happens when the loop ends on max_tool_rounds with
         # the model's final message still carrying a <tool_call> block.
+        # Strip any leaked tool-call blocks before the text reaches the
+        # user.  This happens when the loop ends on max_tool_rounds with
+        # the model's final message still carrying a <tool_call> block.
+        final_text = _strip_intimate_tic(final_text)
         stripped = _strip_control_tokens(
+            _strip_drip_tic(
             _squash_repeats(
             _strip_huh_tic(
-            _strip_tool_output_leaks(_strip_tool_call_blocks(final_text)))))
+            _strip_tool_output_leaks(_strip_tool_call_blocks(final_text))))))
         if not stripped and final_text:
             # The whole final message was a tool-call block with no prose
             # (model hit the round cap mid-call).  Don't send an empty
@@ -924,7 +1089,12 @@ class AgentLoop:
         # run). Defaulting to task keeps every non-gateway caller — coder,
         # reasoner, researcher, autonomy — on the full toolset.
         mode = getattr(session, "active_mode", None) or "task"
-        tools_block = tools_to_block(self.registry.specs_for_mode(mode))
+        allowed = getattr(session, "tool_allowlist", None)
+        if allowed is not None:
+            specs = [self.registry.get(n).spec() for n in sorted(allowed) if self.registry.get(n)]
+        else:
+            specs = self.registry.specs_for_mode(mode)
+        tools_block = tools_to_block(specs)
         # Resolve persona: callable(chat_id) -> str (v1's build_system_prompt)
         # or a plain string. Falls back to empty string if neither.
         if callable(self.persona):
@@ -1085,9 +1255,40 @@ class AgentLoop:
     })
 
     async def _execute(self, call: ToolCall, ctx: CallContext) -> Any:
+        r = await self._execute_tool(call, ctx)
+        # Unattended runs keep score, so save_report can tell a finding from
+        # something the model made up after its tools failed.
+        if ctx is not None and "tool_allowlist" in ctx.extras:
+            head = str(r)[:300].lower()
+            failed = head.startswith(("[blocked]", "[error]", "error")) or any(
+                w in head for w in ("timed out", "timeout", "failed to", "could not load"))
+            if call.name != "save_report":
+                args = " ".join(str(v) for v in (call.arguments or {}).values())[:90]
+                ctx.extras.setdefault("tool_log", []).append(
+                    f"{call.name} {args}: {'FAILED' if failed else 'ok'}")
+                if failed:
+                    ctx.extras.setdefault("failed_args", []).append(args)
+                    # The error itself is true, so a report may quote it.
+                    ctx.extras["evidence"] = (
+                        f"{ctx.extras.get('evidence', '')}\n{str(r)[:400]}")[-400000:]
+                else:
+                    ctx.extras["evidence"] = (
+                        f"{ctx.extras.get('evidence', '')}\n{args}\n{r}")[-400000:]
+            if call.name == "save_report":
+                pass  # a refusal is the checker working, not a failed tool
+            elif failed:
+                ctx.extras.setdefault("failed_tools", []).append(call.name)
+            else:
+                ctx.extras["tools_ok"] = ctx.extras.get("tools_ok", 0) + 1
+        return r
+
+    async def _execute_tool(self, call: ToolCall, ctx: CallContext) -> Any:
         skill = self.registry.get(call.name)
         if skill is None:
             return f"[error] unknown tool: {call.name}"
+        allowed = ctx.extras.get("tool_allowlist") if ctx else None
+        if allowed is not None and call.name not in allowed:
+            return f"[blocked] {call.name} isn't available in this run."
         try:
             r = await skill.call(call.arguments, ctx)
         except Exception as e:
@@ -1298,7 +1499,45 @@ def _girl_chat_recap(session) -> str:
     )
 
 
-_huh_re = _re.compile(r"\bhu?h+\b", _re.IGNORECASE)
+# 2026-10-03: word-boundary alone was not enough. In Hinglish "huh" is a real
+# word ("a chat message", "a chat message"), so \bhu?h+\b stripped it
+# MID-SENTENCE and left a broken reply — observed live as
+# "a chat message" where the tic-strip had gutted the
+# quoted word. Only strip it where it is the whole message, or a standalone
+# token bracketed by punctuation/emoji — the shapes the tic actually takes
+# ("huh", "huh?", "a chat message", "a chat message"). Never inside a sentence.
+_huh_re = _re.compile(
+    r"(?:^[^\w]*hu?h+(?:[^\w]+\s*hu?h+)*[^\w]*$"
+    r"|(?<=[.!?…,;:])[^\w]*hu?h+[^\w]*(?=\s*[.!?…]|\s*$))",
+    _re.IGNORECASE)
+
+# The "drip" signature: a water-droplet (💦) paired with a sparkle/star
+# (✨🌟) tacked onto the end of replies, plus repeated decorative runs used
+# as a brand. Owner flagged this as "she says my words then answers" — it
+# reads as the model parroting his own tics back at him. Keep ONE legitimate
+# use of an emoji (a genuine reaction), but never the doubled 💦✨ handshake
+# or a run of decorative symbols.
+_DRIP_EMOJI = "💦✨🌟"
+_DRIP_RE = _re.compile(
+    r"\s*[" + _DRIP_EMOJI + r"]{2,}"           # a run anywhere ("a chat message","✨✨")
+    r"|[" + _DRIP_EMOJI + r"]\s*(?=[.,!?]|$)"  # a lone one only at the end
+)
+
+# 2026-10-03: the post-hoc echo strip was REMOVED at Owner's direction —
+# "dont strip it off get the model to not say it". The echo, the stock
+# closing and the 'boss' vocative are now prevented in the model by
+# contrastive WRONG/RIGHT examples in core/system_prompt.py (NO-ECHO and
+# NO-REPEAT rules). Do not reintroduce a strip here: it masks the tic
+# instead of fixing it, and it damages legitimate mirrored greetings
+# ("a chat message") and topic repeats ("a chat message").
+_INTIMATE_EMOJI_RE = _re.compile(r"\s*[😏😈]{2,}|[😏😈]\s*(?=[.,!?]|$)")
+
+
+def _strip_intimate_tic(text: str) -> str:
+    """Drop the 😏/😈 persona chat handshake from a NORMAL-mode reply."""
+    if not text:
+        return text
+    return _INTIMATE_EMOJI_RE.sub("", text).rstrip(" \t")
 
 
 def _strip_huh_tic(text: str) -> str:
@@ -1322,6 +1561,24 @@ def _strip_huh_tic(text: str) -> str:
     out = _re.sub(r"\s+([,.;:!?])", r"\1", out)
     # collapse a space before punctuation into a single dot if we left " ."
     out = _re.sub(r"\s\.", ".", out).strip()
+    return out
+
+
+def _strip_drip_tic(text: str) -> str:
+    """Remove the decorative '💦✨' signature from outgoing reply text.
+
+    The model's persona keeps tacking a water-droplet + sparkle onto replies
+    (e.g. "a chat message") — a tic she picked up from
+    mirroring Owner's emoji and uses as a brand. This is a hard
+    post-generation strip: drop any run of the drip/sparkle emoji that sits
+    at the end of a line or message. Kept separate from _strip_huh_tic so it
+    is auditable on its own.
+    """
+    if not text:
+        return text
+    out = _DRIP_RE.sub("", text)
+    # tidy any leftover trailing whitespace / punctuation artifacts
+    out = out.rstrip(" \t")
     return out
 
 

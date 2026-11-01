@@ -179,6 +179,13 @@ EVOLUTION_MODEL     = os.environ.get("EVOLUTION_MODEL", "glm-5.2:cloud")
 # qwen3-vl:235b-instruct was RETIRED 2026-06-16 (HTTP 410). gemma4:31b-cloud
 # (also the main MODEL) is multimodal and verified on real photos.
 VISION_MODEL        = os.environ.get("VISION_MODEL", "gemma4:31b-cloud")
+# 2026-10-03: dedicated emitter for strict JSON-only jobs (nightly memory
+# consolidation). Must be a NON-REASONING model: on a reasoning model the
+# budget is spent inside the reasoning trace and `content` returns EMPTY, so
+# fact extraction silently produced 0 facts every night. gemma is the
+# designated emit-JSON-only emitter elsewhere in this codebase for the same
+# reason. Falls back to MODEL if unset.
+CONSOLIDATION_MODEL = os.environ.get("CONSOLIDATION_MODEL", "gemma4:31b-cloud")
 VISION_FRAMES       = int(os.environ.get("VISION_FRAMES", "5"))
 # Coding sub-agent model. Zara (MODEL) orchestrates; the coder does the
 # heavy lifting on a stronger code model. Cloud tag = zero phone-RAM cost.

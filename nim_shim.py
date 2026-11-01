@@ -81,6 +81,12 @@ REQ_TIMEOUT = int(os.environ.get("NIM_SHIM_TIMEOUT", "300"))
 # has already given up. Measured: healthy NIM replies in <1s at small prompt,
 # ~18s at her real ~21k-token prompt.
 PRIMARY_TIMEOUT = int(os.environ.get("NIM_PRIMARY_TIMEOUT", "75"))
+# A ladder of four rungs multiplies that wait by four: three hung model calls
+# at PRIMARY_TIMEOUT plus a final one allowed the full REQ_TIMEOUT is 525s of
+# a user staring at nothing. The walk is bounded in total instead, so a
+# longer ladder buys resilience without buying latency. Whichever comes
+# first — the per-attempt budget or this one — stops the walk.
+TOTAL_BUDGET = float(os.environ.get("NIM_TOTAL_BUDGET", "150"))
 
 
 # ---------------------------------------------------------------------------
@@ -166,10 +172,75 @@ _PAIRS: list[tuple[str, str]] = [
 # died, so routing its fallback across the network defeats the purpose.
 _NO_FAILOVER = {"qwen3:0.6b"}
 
+# ---------------------------------------------------------------------------
+# Dead hulls
+# ---------------------------------------------------------------------------
+# Probed 2026-09-21 with a real completion each (a /api/show 200 is not proof:
+# ollama.com serves retired tags over HTTP 200 with an error *body*, which is
+# exactly the shape that made these look healthy in the pairing table).
+#   qwen3-coder:480b-cloud  retired 2026-07-15
+#   kimi-k2.5:cloud         retired 2026-07-31
+#   qwen3-vl:235b-cloud     retired 2026-06-16
+#   minimax-m2:cloud        retired 2026-06-16
+#   gpt-oss:120b / kimi-k2.6 / gemma4:31b   bare aliases, no longer exist
+# Four of the ten :cloud tags the 2026-08-27 roster sweep covered were already
+# dead when it ran, so half the "lifeboats" were hulls. Two consequences, both
+# fixed below: a retired tag is never used as a FAILOVER TARGET (no failing
+# onto a dead hull), and never used as a first ATTEMPT (a request naming one
+# goes straight to its lifeboat instead of paying a round trip to fail).
+_RETIRED_OLLAMA: dict[str, str] = {
+    "qwen3-coder:480b-cloud": "retired 2026-07-15",
+    "kimi-k2.5:cloud": "retired 2026-07-31",
+    "qwen3-vl:235b-cloud": "retired 2026-06-16",
+    "minimax-m2:cloud": "retired 2026-06-16",
+    "gpt-oss:120b": "bare alias, no longer exists",
+    "kimi-k2.6": "bare alias, no longer exists",
+    "gemma4:31b": "bare alias, no longer exists",
+}
+# minimaxai/minimax-m3 went end-of-life 2026-09-09 and is NOT in _PAIRS, so on
+# 2026-09-21 a session switched to it 410'd with no second attempt: the shim
+# returned 502 and the gateway dropped the whole turn to the local 0.6B model.
+_RETIRED_NIM: dict[str, str] = {
+    "minimaxai/minimax-m3": "end-of-life 2026-09-09 (410)",
+}
+_RETIRED: dict[str, str] = {**_RETIRED_OLLAMA, **_RETIRED_NIM}
+
+# Where a request that names a retired or unpaired NIM model lands. All three
+# verified live 2026-09-21 (real completions, 0.26s-4.3s). Chosen for speed
+# first: this path exists because something already went wrong.
+_DEFAULT_LADDER: list[str] = [
+    t.strip() for t in os.environ.get(
+        "NIM_DEFAULT_LADDER", "gemma4:31b-cloud,qwen3.5:cloud,kimi-k2.6:cloud"
+    ).split(",") if t.strip()
+]
+
+
+def _build_ladders() -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Ordered candidate lists per direction, first row first.
+
+    The old code collapsed _PAIRS with ``setdefault`` to a single counterpart,
+    which threw away the intent already in the table: the orchestrator row is
+    followed by two more general nemotron-super rows, and the reasoner by four
+    more. Now they are rungs, so a request walks primary → siblings on the same
+    backend → the other backend, rather than betting on one model.
+
+    Retired tags are dropped from the candidate lists (never fail ONTO a dead
+    hull) but kept as keys, so a request naming one still resolves to a live
+    lifeboat instead of 502ing with no partner.
+    """
+    to_ollama: dict[str, list[str]] = {}
+    to_nim: dict[str, list[str]] = {}
+    for nim_id, ollama_tag in _PAIRS:
+        if ollama_tag not in _RETIRED_OLLAMA:
+            to_ollama.setdefault(nim_id, []).append(ollama_tag)
+        if nim_id not in _RETIRED_NIM:
+            to_nim.setdefault(ollama_tag, []).append(nim_id)
+    return to_ollama, to_nim
+
 
 def _build_failover_maps() -> tuple[dict[str, str], dict[str, str]]:
-    """First row wins, so the orchestrator pair defines nemotron-3-super's
-    Ollama lifeboat even though the coder row names it again."""
+    """First-row-wins maps: the preferred (rung 0) partner of each model.
+    Kept as the flat view the health endpoint and the roster tests read."""
     to_ollama: dict[str, str] = {}
     to_nim: dict[str, str] = {}
     for nim_id, ollama_tag in _PAIRS:
@@ -178,17 +249,21 @@ def _build_failover_maps() -> tuple[dict[str, str], dict[str, str]]:
     return to_ollama, to_nim
 
 
+OLLAMA_LADDER, NIM_LADDER = _build_ladders()
 OLLAMA_FALLBACK, NIM_FALLBACK = _build_failover_maps()
 
 # Optional operator override, e.g. NIM_PAIRS_EXTRA='{"some:tag":"nvidia/x"}'
+# Inserted at the FRONT: the operator's choice is tried before the table's.
 _extra = os.environ.get("NIM_PAIRS_EXTRA", "").strip()
 if _extra:
     try:
         for k, v in json.loads(_extra).items():
             if "/" in k:
                 OLLAMA_FALLBACK[k] = v
+                OLLAMA_LADDER[k] = [v, *OLLAMA_LADDER.get(k, [])]
             else:
                 NIM_FALLBACK[k] = v
+                NIM_LADDER[k] = [v, *NIM_LADDER.get(k, [])]
     except Exception as e:  # noqa: BLE001
         LOG.warning("NIM_PAIRS_EXTRA is not valid JSON, ignoring: %s", e)
 
@@ -198,13 +273,142 @@ def is_nim_model(name: str) -> bool:
     return "/" in (name or "")
 
 
-def partner_of(name: str) -> str | None:
-    """The same role's model on the other backend, or None if it has no
-    lifeboat (unknown model, or deliberately excluded)."""
+def partners_of(name: str) -> list[str]:
+    """Ordered candidate models on the other backend. Empty if none.
+
+    A retired or unpaired NIM id lands on _DEFAULT_LADDER rather than coming
+    back empty. An unpaired Ollama tag still returns [] — local models are a
+    deliberate last resort and must not be sent across the network.
+    """
     name = (name or "").strip()
     if not name or name in _NO_FAILOVER:
-        return None
-    return (OLLAMA_FALLBACK if is_nim_model(name) else NIM_FALLBACK).get(name)
+        return []
+    if is_nim_model(name):
+        return list(OLLAMA_LADDER.get(name) or _DEFAULT_LADDER)
+    return list(NIM_LADDER.get(name) or [])
+
+
+def partner_of(name: str) -> str | None:
+    """The preferred (first) model on the other backend, or None if it has no
+    lifeboat (unknown model, local degraded model, or deliberately excluded)."""
+    return (partners_of(name) or [None])[0]
+
+
+# ---------------------------------------------------------------------------
+# Circuit breaker
+# ---------------------------------------------------------------------------
+# The shim held NO state at all, so every request rebuilt its attempt list and
+# walked into the same flapping primary: on 2026-09-21, 19 NIM 5xx against 126
+# successes, each failure paying a second round trip plus a 1s sleep. Two of
+# those lines (15:31:00 twice) were the SAME request, and it still crossed from
+# nemotron-super to gemma4:31b-cloud on what was one transient 503.
+#
+# Keyed by (backend, model) rather than by backend: a dead *model* (a 410) must
+# not take its backend's healthy models down with it.
+_TRANSIENT_TTL = float(os.environ.get("NIM_BREAKER_TTL", "45"))
+_PERMANENT_TTL = float(os.environ.get("NIM_BREAKER_TTL_PERMANENT", "900"))
+_QUOTA_TTL = float(os.environ.get("NIM_BREAKER_TTL_QUOTA", "600"))
+_BREAKER_FAILS = max(1, int(os.environ.get("NIM_BREAKER_FAILS", "2")))
+# 400 is a malformed request: retrying it elsewhere cannot help, and it says
+# nothing about the model's health. Everything else is classified below.
+_PERMANENT_STATUS = {401, 403, 404, 410}
+_QUOTA_STATUS = {429}
+_NO_BREAKER = {400}
+
+
+class _Breaker:
+    """Short-lived failure memory, so a flap is skipped instead of re-paid."""
+
+    def __init__(self) -> None:
+        self._open_until: dict[tuple[str, str], float] = {}
+        self._fails: dict[tuple[str, str], int] = {}
+
+    def is_open(self, backend: str, model: str) -> bool:
+        until = self._open_until.get((backend, model))
+        if until is None:
+            return False
+        if time.monotonic() >= until:
+            # Half-open: the window expired, let one attempt through and let
+            # the outcome decide. A success below clears the count.
+            self._open_until.pop((backend, model), None)
+            self._fails.pop((backend, model), None)
+            return False
+        return True
+
+    def note_failure(self, backend: str, model: str, status: int) -> None:
+        if status in _NO_BREAKER:
+            return
+        key = (backend, model)
+        if status in _PERMANENT_STATUS:
+            # A dead hull stays dead; don't re-test it every 45 seconds.
+            ttl, why = _PERMANENT_TTL, "permanent"
+            self._fails[key] = _BREAKER_FAILS
+        elif status in _QUOTA_STATUS:
+            ttl, why = _QUOTA_TTL, "quota"
+            self._fails[key] = _BREAKER_FAILS
+        else:
+            ttl, why = _TRANSIENT_TTL, "transient"
+            self._fails[key] = self._fails.get(key, 0) + 1
+        if self._fails[key] >= _BREAKER_FAILS:
+            if not self.is_open(backend, model):
+                LOG.warning(
+                    "breaker OPEN on %s(%s) for %ds (%s: %d consecutive, last %s)",
+                    backend, model, int(ttl), why, self._fails[key], status)
+            self._open_until[key] = time.monotonic() + ttl
+
+    def note_success(self, backend: str, model: str) -> None:
+        key = (backend, model)
+        if self._open_until.pop(key, None) is not None:
+            LOG.info("breaker CLOSED on %s(%s) — recovered", backend, model)
+        self._fails.pop(key, None)
+
+    def snapshot(self) -> dict:
+        now = time.monotonic()
+        return {
+            "open": {f"{b}({m})": round(u - now) for (b, m), u in
+                     self._open_until.items() if u > now},
+            "consecutive_failures": {f"{b}({m})": n for (b, m), n in
+                                     self._fails.items()},
+        }
+
+    def reset(self) -> None:
+        """Forget everything. Used by the tests, and by an operator who wants
+        a flapping model re-tested right now instead of in 45 seconds."""
+        self._open_until.clear()
+        self._fails.clear()
+
+
+BREAKER = _Breaker()
+
+
+def _attempt_plan(requested: str) -> list[tuple[str, str]]:
+    """The ordered (backend, model) attempts for a request, primary first.
+
+    One definition shared by the streaming and non-streaming paths, so their
+    failover policy cannot drift apart. Rungs with an open breaker are dropped
+    unless that would leave nothing to try — an open breaker is a heuristic,
+    and refusing to make any attempt at all would turn a 45s penalty into a
+    hard outage.
+    """
+    primary = "nim" if is_nim_model(requested) else "ollama"
+    secondary = "ollama" if primary == "nim" else "nim"
+    attempts: list[tuple[str, str]] = []
+    if requested not in _RETIRED:
+        attempts.append((primary, requested))
+    else:
+        LOG.warning("requested model %s is retired (%s) — skipping straight to "
+                    "its lifeboat", requested, _RETIRED[requested])
+    if FAILOVER:
+        attempts += [(secondary, m) for m in partners_of(requested)]
+    if not attempts:  # failover off and the requested model is retired
+        attempts.append((primary, requested))
+
+    live = [(b, m) for b, m in attempts if not BREAKER.is_open(b, m)]
+    if not live:
+        LOG.warning("all %d attempt(s) have an open breaker — trying %s(%s) anyway",
+                    len(attempts), *attempts[0])
+        return attempts[:1]
+    return live
 
 
 # ---------------------------------------------------------------------------
@@ -378,6 +582,25 @@ class UpstreamFailure(Exception):
         self.detail = detail
 
 
+# ollama.com reports quota, auth and retirement as HTTP 200 with an error
+# *body*, and the old code blanket-labelled all of them 502. That hid the
+# distinction the failover ladder needs: a dead hull (410) must never be a
+# target again, a quota block (429) lifts on its own, and only a real 5xx is
+# worth another attempt. Words, not status codes — the body is all we get.
+_RETIRED_MARKERS = ("retired", "no longer available", "end of life",
+                    "end-of-life", "has been removed", "not found")
+_QUOTA_MARKERS = ("quota", "usage limit", "rate limit", "too many requests")
+
+
+def _classify_error_body(detail: str, default: int = 502) -> int:
+    low = (detail or "").lower()
+    if any(m in low for m in _QUOTA_MARKERS):
+        return 429
+    if any(m in low for m in _RETIRED_MARKERS):
+        return 410
+    return default
+
+
 async def _call_nim(body: dict, model: str, timeout_s: int) -> dict:
     """Non-streaming NIM call. Returns an Ollama-shaped dict."""
     if not NIM_API_KEY:
@@ -428,29 +651,48 @@ async def _call_nim(body: dict, model: str, timeout_s: int) -> dict:
 
 
 async def _call_ollama(body: dict, model: str, timeout_s: int) -> dict:
-    """Non-streaming Ollama call. Returns Ollama's dict as-is."""
+    """Non-streaming Ollama call. Returns Ollama's dict as-is.
+
+    Retries a 5xx once, matching _call_nim. The asymmetry was a real hole:
+    an ollama.com 5xx during a NIM flap went straight to failover with no
+    second look, while the identical blip on the NIM side got one.
+    """
     payload = dict(body)
     payload["model"] = model
     payload["stream"] = False
-    try:
-        timeout = aiohttp.ClientTimeout(total=timeout_s)
-        async with aiohttp.ClientSession(timeout=timeout) as s:
-            async with s.post(OLLAMA_CHAT_URL, json=payload) as r:
-                text = await r.text()
-                if r.status != 200:
-                    raise UpstreamFailure("ollama", model, r.status, text[:400])
-                data = json.loads(text)
-    except UpstreamFailure:
-        raise
-    except asyncio.TimeoutError:
-        raise UpstreamFailure("ollama", model, 504,
-                              f"timed out after {timeout_s}s")
-    except Exception as e:  # noqa: BLE001
-        raise UpstreamFailure("ollama", model, 502, f"{type(e).__name__}: {e}")
-    # Ollama reports auth drops as HTTP 200 with an error body — the exact
-    # case that made cloud outages look like empty successes.
+    attempts = int(os.environ.get(
+        "OLLAMA_5XX_RETRIES", os.environ.get("NIM_5XX_RETRIES", "1"))) + 1
+    for attempt in range(attempts):
+        try:
+            timeout = aiohttp.ClientTimeout(total=timeout_s)
+            async with aiohttp.ClientSession(timeout=timeout) as s:
+                async with s.post(OLLAMA_CHAT_URL, json=payload) as r:
+                    text = await r.text()
+                    if r.status != 200:
+                        raise UpstreamFailure("ollama", model, r.status,
+                                              text[:400] or f"HTTP {r.status}")
+                    data = json.loads(text)
+            break
+        except UpstreamFailure as e:
+            # 4xx is an answer, not a blip — and a 429 here is the quota block
+            # this shim exists to route around, so never spend a retry on it.
+            if e.status >= 500 and attempt + 1 < attempts:
+                LOG.warning("ollama %s on %s — retrying once before failover",
+                            e.status, model)
+                await asyncio.sleep(1.0)
+                continue
+            raise
+        except asyncio.TimeoutError:
+            raise UpstreamFailure("ollama", model, 504,
+                                  f"timed out after {timeout_s}s")
+        except Exception as e:  # noqa: BLE001
+            raise UpstreamFailure("ollama", model, 502, f"{type(e).__name__}: {e}")
+    else:  # pragma: no cover - loop always breaks or raises
+        raise UpstreamFailure("ollama", model, 502, "no attempt was made")
     if isinstance(data, dict) and data.get("error"):
-        raise UpstreamFailure("ollama", model, 502, str(data["error"])[:400])
+        detail = str(data["error"])[:400]
+        raise UpstreamFailure("ollama", model,
+                              _classify_error_body(detail), detail)
     return data
 
 
@@ -496,6 +738,8 @@ async def _pump_nim_sse(upstream, out: web.StreamResponse, model: str):
     Translate chunk by chunk so Zara's edit-in-place token streaming works."""
     tool_calls: list = []
     finish = "stop"
+    saw_terminal = False
+    wrote_content = False
     buf = b""
     async for chunk in upstream.content.iter_any():
         buf += chunk
@@ -506,6 +750,7 @@ async def _pump_nim_sse(upstream, out: web.StreamResponse, model: str):
                 continue
             data = line[5:].strip()
             if data == b"[DONE]":
+                saw_terminal = True
                 continue
             try:
                 d = json.loads(data)
@@ -515,15 +760,28 @@ async def _pump_nim_sse(upstream, out: web.StreamResponse, model: str):
             delta = ch.get("delta") or {}
             if ch.get("finish_reason"):
                 finish = ch["finish_reason"]
+                saw_terminal = True
             if delta.get("tool_calls"):
                 tool_calls.extend(delta["tool_calls"])
             piece = delta.get("content") or ""
             if piece:
+                wrote_content = True
                 await out.write(json.dumps({
                     "model": model,
                     "message": {"role": "assistant", "content": piece},
                     "done": False,
                 }).encode() + b"\n")
+    if not saw_terminal and not wrote_content:
+        # A truncated stream used to be sealed here with a synthetic done:true,
+        # so the gateway stored an empty assistant turn and the failure was
+        # indistinguishable from a reply (10 such rows, 4 on 2026-09-21 alone).
+        # No terminal marker AND no content means the response carried no
+        # answer at all — raise so the caller emits an error frame instead.
+        # Content without a terminal marker is left alone: a usable partial
+        # answer beats turning a working stream into a failure.
+        raise UpstreamFailure("nim", model, 502,
+                              "SSE stream ended with no content and no "
+                              "finish_reason")
     await out.write(json.dumps({
         "model": model,
         "message": {"role": "assistant", "content": "",
@@ -532,8 +790,17 @@ async def _pump_nim_sse(upstream, out: web.StreamResponse, model: str):
     }).encode() + b"\n")
 
 
-async def _pump_ollama_ndjson(upstream, out: web.StreamResponse):
+async def _pump_ollama_ndjson(upstream, out: web.StreamResponse, model: str):
+    """Verbatim copy, except for an error body. ollama.com reports quota, auth
+    drops and retirement as HTTP 200 with an error object *mid-stream*, and a
+    blind byte copy forwarded those as a healthy-looking (and empty) stream.
+    In NDJSON the only unescaped `"error"` bytes are a key — content values are
+    JSON-escaped — so this cannot trip on the model's own words."""
     async for chunk in upstream.content.iter_any():
+        if b'"error"' in chunk:
+            detail = chunk[:400].decode("utf-8", "replace")
+            raise UpstreamFailure("ollama", model,
+                                  _classify_error_body(detail), detail)
         await out.write(chunk)
 
 
@@ -570,17 +837,34 @@ def _err(status: int, message: str) -> web.Response:
     return web.json_response({"error": message}, status=status)
 
 
-async def _chat_streaming(request, body, primary, primary_model,
-                          partner_model) -> web.StreamResponse:
-    """Try the primary; if it fails BEFORE any bytes reach the client, fall
-    over to the partner. Once streaming has begun we are committed — a
-    mid-stream death ends the stream honestly rather than silently
-    restarting and duplicating text the user already saw."""
-    secondary = "ollama" if primary == "nim" else "nim"
-    attempts = [(primary, primary_model)]
-    if FAILOVER and partner_model:
-        attempts.append((secondary, partner_model))
+_CLIENT_GONE: tuple[type[BaseException], ...] = (
+    ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+try:  # aiohttp >=3.10 declares its own reset error; it is what write_eof()
+    from aiohttp import ClientConnectionResetError  # actually raises here
+    _CLIENT_GONE += (ClientConnectionResetError,)
+except ImportError:  # pragma: no cover
+    pass
 
+
+async def _write_error_frame(out: web.StreamResponse, message: str) -> None:
+    """A terminal frame on an already-committed stream. gateway.ollama_llm
+    raises on a dict carrying an 'error' key, so this degrades the turn
+    honestly instead of passing a truncated answer off as a complete one."""
+    try:
+        await out.write(json.dumps({"error": message,
+                                    "done": True}).encode() + b"\n")
+        await out.write_eof()
+    except _CLIENT_GONE:  # pragma: no cover - nobody left to tell
+        pass
+
+
+async def _chat_streaming(request, body, requested) -> web.StreamResponse:
+    """Walk the attempt ladder; move to the next rung if one fails BEFORE any
+    bytes reach the client. Once streaming has begun we are committed — a
+    mid-stream death ends the stream honestly rather than silently restarting
+    and duplicating text the user already saw."""
+    attempts = _attempt_plan(requested)
+    first = attempts[0]
     failures: list[str] = []
     timeout = aiohttp.ClientTimeout(total=REQ_TIMEOUT,
                                     sock_connect=30, sock_read=PRIMARY_TIMEOUT)
@@ -590,13 +874,15 @@ async def _chat_streaming(request, body, primary, primary_model,
             opener = _open_nim_stream if backend == "nim" else _open_ollama_stream
             upstream = await opener(session, body, model)
         except UpstreamFailure as e:
+            BREAKER.note_failure(backend, model, e.status)
             failures.append(str(e))
             await session.close()
-            LOG.warning("stream %s failed pre-flight (%s) — %s", backend, e,
-                        "failing over" if len(failures) < len(attempts)
-                        else "exhausted")
+            LOG.warning("stream %s(%s) failed pre-flight (%s) — %s", backend,
+                        model, e, "trying next rung"
+                        if (backend, model) != attempts[-1] else "exhausted")
             continue
         except Exception as e:  # noqa: BLE001
+            BREAKER.note_failure(backend, model, 502)
             failures.append(f"{backend}({model}) {type(e).__name__}: {e}")
             await session.close()
             continue
@@ -605,14 +891,41 @@ async def _chat_streaming(request, body, primary, primary_model,
             out = web.StreamResponse(status=200)
             out.content_type = "application/x-ndjson"
             await out.prepare(request)
-            if backend != primary:
+            if (backend, model) != first:
                 LOG.warning("FAILOVER stream: %s(%s) → %s(%s)",
-                            primary, primary_model, backend, model)
+                            first[0], first[1], backend, model)
             if backend == "nim":
                 await _pump_nim_sse(upstream, out, model)
             else:
-                await _pump_ollama_ndjson(upstream, out)
+                await _pump_ollama_ndjson(upstream, out, model)
+            BREAKER.note_success(backend, model)
             await out.write_eof()
+            return out
+        except _CLIENT_GONE as e:
+            # The client hung up mid-stream. Nothing to fail over to and
+            # nothing wrong with the backend — this is what surfaced as a bare
+            # aiohttp ClientConnectionResetError traceback on the SUCCESS path
+            # (from write_eof) and looked for all the world like a failover bug.
+            LOG.info("client went away mid-stream (%s) — not a backend failure",
+                     type(e).__name__)
+            return out
+        except UpstreamFailure as e:
+            # Committed: prepare() already sent a 200, so the ladder is closed
+            # for this request. Report the death rather than sealing it with a
+            # done:true that reads as a complete (empty) answer.
+            BREAKER.note_failure(backend, model, e.status)
+            LOG.warning("stream %s(%s) died mid-stream (%s) — committed, "
+                        "cannot fail over", backend, model, e)
+            await _write_error_frame(
+                out, f"{backend}({model}) died mid-stream: {e}")
+            return out
+        except Exception as e:  # noqa: BLE001
+            BREAKER.note_failure(backend, model, 502)
+            LOG.warning("stream %s(%s) died mid-stream (%s: %s) — committed, "
+                        "cannot fail over", backend, model, type(e).__name__, e)
+            await _write_error_frame(
+                out, f"{backend}({model}) died mid-stream: "
+                     f"{type(e).__name__}: {e}")
             return out
         finally:
             upstream.release()
@@ -634,35 +947,44 @@ async def handle_chat(request: web.Request) -> web.StreamResponse:
     if not requested:
         return _err(400, "shim: no model specified")
 
-    primary = "nim" if is_nim_model(requested) else "ollama"
-    partner = partner_of(requested)
-
     if body.get("stream"):
-        return await _chat_streaming(request, body, primary, requested, partner)
+        return await _chat_streaming(request, body, requested)
 
-    secondary = "ollama" if primary == "nim" else "nim"
-    attempts = [(primary, requested)]
-    if FAILOVER and partner:
-        attempts.append((secondary, partner))
-
+    attempts = _attempt_plan(requested)
+    first = attempts[0]
     failures: list[str] = []
+    deadline = time.monotonic() + TOTAL_BUDGET
     for i, (backend, model) in enumerate(attempts):
         # The last attempt gets the full budget; earlier ones trip sooner so
-        # a hung primary does not eat the whole timeout before we retry.
+        # a hung primary does not eat the whole timeout before we retry. Then
+        # clamp to whatever is left of the total walk budget.
         budget = REQ_TIMEOUT if i == len(attempts) - 1 else PRIMARY_TIMEOUT
+        remaining = deadline - time.monotonic()
+        if i and remaining < 1.0:
+            failures.append(
+                f"failover budget of {TOTAL_BUDGET:.0f}s exhausted after "
+                f"{i} attempt(s)")
+            LOG.warning("failover budget of %.0fs exhausted after %d of %d "
+                        "attempt(s) — stopping rather than making the user "
+                        "wait longer", TOTAL_BUDGET, i, len(attempts))
+            break
+        budget = min(budget, max(1, int(remaining)))
         t0 = time.perf_counter()
         try:
             data = await _call(backend, body, model, budget)
         except UpstreamFailure as e:
+            BREAKER.note_failure(backend, model, e.status)
             failures.append(str(e))
-            LOG.warning("%s failed (%s) — %s", backend, e,
-                        "failing over" if i + 1 < len(attempts) else "exhausted")
+            LOG.warning("%s(%s) failed (%s) — %s", backend, model, e,
+                        "trying next rung" if i + 1 < len(attempts)
+                        else "exhausted")
             continue
 
+        BREAKER.note_success(backend, model)
         ms = int((time.perf_counter() - t0) * 1000)
-        if backend != primary:
-            LOG.warning("FAILOVER: %s(%s) → %s(%s) after: %s",
-                        primary, requested, backend, model, "; ".join(failures))
+        if (backend, model) != first:
+            LOG.warning("FAILOVER: %s → %s(%s) after: %s",
+                        requested, backend, model, "; ".join(failures))
         LOG.info("chat %s via %s(%s) | %d prompt / %d completion tok | %dms",
                  requested, backend, model,
                  data.get("prompt_eval_count", 0),
@@ -682,7 +1004,23 @@ async def handle_health(request: web.Request) -> web.Response:
         "ollama_upstream": OLLAMA_UPSTREAM,
         "pairs_nim_to_ollama": OLLAMA_FALLBACK,
         "pairs_ollama_to_nim": NIM_FALLBACK,
+        "ladders_nim_to_ollama": OLLAMA_LADDER,
+        "ladders_ollama_to_nim": NIM_LADDER,
+        "default_ladder": _DEFAULT_LADDER,
+        "retired": _RETIRED,
         "no_failover": sorted(_NO_FAILOVER),
+        "timeouts": {"request_s": REQ_TIMEOUT, "per_attempt_s": PRIMARY_TIMEOUT,
+                     "total_walk_budget_s": TOTAL_BUDGET},
+        "breaker": BREAKER.snapshot(),
+        "breaker_policy": {
+            "transient_ttl_s": _TRANSIENT_TTL,
+            "permanent_ttl_s": _PERMANENT_TTL,
+            "quota_ttl_s": _QUOTA_TTL,
+            "consecutive_failures_to_open": _BREAKER_FAILS,
+            "permanent_statuses": sorted(_PERMANENT_STATUS),
+            "quota_statuses": sorted(_QUOTA_STATUS),
+            "never_opens_on": sorted(_NO_BREAKER),
+        },
     })
 
 
@@ -699,9 +1037,20 @@ def main() -> None:
         level=os.environ.get("NIM_SHIM_LOGLEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     LOG.info("nim_shim on %s:%d | key=%s failover=%s | %d NIM→Ollama, "
-             "%d Ollama→NIM pairs",
+             "%d Ollama→NIM ladders",
              LISTEN_HOST, LISTEN_PORT, "yes" if NIM_API_KEY else "NO",
-             FAILOVER, len(OLLAMA_FALLBACK), len(NIM_FALLBACK))
+             FAILOVER, len(OLLAMA_LADDER), len(NIM_LADDER))
+    # Log the resolved rungs, not just their count: the 2026-08-27 roster sweep
+    # that built the old pair table counted four tags as lifeboats for months
+    # after ollama.com had retired them, and nothing anywhere said so.
+    for nim_id in sorted(OLLAMA_LADDER):
+        LOG.info("  ladder %s → %s", nim_id,
+                 " → ".join(OLLAMA_LADDER[nim_id]) or "(none)")
+    for tag in sorted(NIM_LADDER):
+        LOG.info("  ladder %s → %s", tag, " → ".join(NIM_LADDER[tag]) or "(none)")
+    if _RETIRED:
+        LOG.warning("retired models known dead, never used as rungs: %s",
+                    ", ".join(f"{k} ({v})" for k, v in sorted(_RETIRED.items())))
     web.run_app(make_app(), host=LISTEN_HOST, port=LISTEN_PORT,
                 access_log=None)
 

@@ -515,11 +515,177 @@ async def ollama_llm(url: str, *,
     need them.
     """
     import aiohttp
+    from ollama_pool import OllamaPool
 
     base = url.rstrip("/")
     if not base.endswith("/api/chat"):
         base = base + "/api/chat"
     chat_url = base
+
+    # 2026-10-25: more than one way to reach Ollama. Endpoint 0 is the local
+    # daemon (as before); any API keys in the keys file become extra endpoints
+    # that take over when the daemon's cloud auth drops or its quota runs out,
+    # so Zara does not fall to the 0.6b model for a routine outage. With no keys
+    # file (or an unreadable one) this is exactly the old single-endpoint behaviour.
+    try:
+        _pool = OllamaPool.from_env(chat_url)
+    except Exception as _pe:  # noqa: BLE001
+        logger.warning("ollama pool: could not load keys (%s); using the local daemon only",
+                       type(_pe).__name__)
+        _pool = OllamaPool(chat_url)
+    if len(_pool.endpoints) > 1:
+        logger.info("ollama pool: local daemon + %d API key endpoint(s)",
+                    len(_pool.endpoints) - 1)
+
+    def _timeout(stream: bool):
+        # One endpoint: the old 600s. Several: 300s each, so a hung endpoint cannot
+        # eat the whole budget before the next one gets a turn.
+        return aiohttp.ClientTimeout(
+            total=300 if len(_pool.endpoints) > 1 else 600,
+            connect=15, sock_read=180 if stream else None)
+
+    class _PoolError(aiohttp.ClientError):
+        """Every endpoint failed and the last one was a key endpoint. Plain text with
+        the key scrubbed (aiohttp's own exceptions keep the request headers in
+        repr()), but .status is kept for callers that look at it."""
+        def __init__(self, msg, status=None):
+            super().__init__(msg)
+            self.status = status
+
+    def _exhausted(last_exc, last_ep):
+        if last_exc is None:
+            return aiohttp.ClientError("no ollama endpoint available")
+        if last_ep is not None and not last_ep.key:
+            return last_exc          # the local daemon's own exception: no key in it, type/status intact
+        if isinstance(last_exc, asyncio.TimeoutError):
+            return last_exc
+        return _PoolError(_pool.redact(f"{type(last_exc).__name__}: {last_exc}")[:300],
+                          getattr(last_exc, "status", None))
+
+    def _endpoints(local_only: bool, model: str = ""):
+        # local_only is for the degrade call to the tiny LOCAL model: ollama.com does
+        # not serve it, and its outcome must not touch the pool's health state.
+        if local_only:
+            return [e for e in _pool.endpoints if not e.key][:1]
+        return _pool.order(model)
+
+    async def _pool_post(payload: dict, local_only: bool = False) -> dict:
+        """POST the same payload to the first healthy endpoint, falling through
+        the pool on failure. Conversation context travels in `payload`, so which
+        endpoint answers makes no difference to what the model sees."""
+        last_exc, last_ep, track = None, None, not local_only
+        for ep in _endpoints(local_only, payload.get("model", "")):
+            body = dict(payload, model=ep.model_for(payload.get("model", "")))
+            marked = False
+            try:
+                async with aiohttp.ClientSession() as s:
+                    async with s.post(ep.url, json=body, headers=ep.headers(),
+                                      timeout=_timeout(False)) as r:
+                        if r.status >= 400:
+                            if track:
+                                _pool.fail(ep, r.status, r.headers.get("Retry-After"),
+                                           model=payload.get("model"))
+                                marked = True
+                            r.raise_for_status()
+                        data = await r.json()
+                        # Some auth-drop / server errors come back as HTTP 200
+                        # with an {"error": ...} body instead of a 4xx status —
+                        # treat those as a failed cloud call too so we degrade.
+                        if isinstance(data, dict) and data.get("error"):
+                            if track:
+                                _pool.fail(ep)
+                                marked = True
+                            raise aiohttp.ClientError(
+                                "ollama error body: " + _pool.redact(str(data["error"])))
+                        if track:
+                            _pool.ok(ep)
+                        return data
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - any endpoint-level failure moves on
+                if track and not marked:
+                    _pool.fail(ep)
+                last_exc, last_ep = e, ep
+                logger.warning("ollama %s via %s failed: %s: %s",
+                               payload.get("model"), ep.name, type(e).__name__,
+                               _pool.redact(str(e))[:200])
+        raise _exhausted(last_exc, last_ep) from None
+
+    async def _pool_stream(payload: dict, cb, local_only: bool = False) -> dict:
+        """Streaming twin of _pool_post. It only moves to the next endpoint when
+        the current one fails; if partial text already reached the writer, that
+        text is cleared first (cb(None)) so the reply is never spliced."""
+        last_exc, last_ep, track = None, None, not local_only
+        for ep in _endpoints(local_only, payload.get("model", "")):
+            body = dict(payload, model=ep.model_for(payload.get("model", "")))
+            acc: list[str] = []
+            tool_calls: list = []
+            final: dict = {}
+            marked = False
+            try:
+                async with aiohttp.ClientSession() as s:
+                    async with s.post(ep.url, json=body, headers=ep.headers(),
+                                      timeout=_timeout(True)) as r:
+                        if r.status >= 400:
+                            if track:
+                                _pool.fail(ep, r.status, r.headers.get("Retry-After"),
+                                           model=payload.get("model"))
+                                marked = True
+                            r.raise_for_status()
+                        buf = b""
+                        async for chunk in r.content.iter_any():
+                            buf += chunk
+                            while b"\n" in buf:
+                                line, buf = buf.split(b"\n", 1)
+                                line = line.strip()
+                                if not line:
+                                    continue
+                                try:
+                                    d = json.loads(line)
+                                except Exception:
+                                    continue
+                                if isinstance(d, dict) and d.get("error"):
+                                    if track:
+                                        _pool.fail(ep)
+                                        marked = True
+                                    raise aiohttp.ClientError(
+                                        "ollama error body: " + _pool.redact(str(d["error"])))
+                                m = d.get("message") or {}
+                                c = m.get("content")
+                                if c:
+                                    acc.append(c)
+                                    if cb is not None:
+                                        await cb(c)
+                                if m.get("tool_calls"):
+                                    tool_calls = m["tool_calls"]
+                                if d.get("done"):
+                                    final = d
+                                    break
+                            if final:
+                                break
+                if track:
+                    _pool.ok(ep)
+                return {
+                    "message": {"content": "".join(acc), "tool_calls": tool_calls},
+                    "prompt_eval_count": final.get("prompt_eval_count", 0),
+                    "eval_count": final.get("eval_count", 0),
+                    "total_duration": final.get("total_duration", 0),
+                }
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - any endpoint-level failure moves on
+                if track and not marked:
+                    _pool.fail(ep)
+                last_exc, last_ep = e, ep
+                logger.warning("ollama stream %s via %s failed: %s: %s",
+                               payload.get("model"), ep.name, type(e).__name__,
+                               _pool.redact(str(e))[:200])
+                if acc and cb is not None:
+                    try:
+                        await cb(None)
+                    except Exception:
+                        pass
+        raise _exhausted(last_exc, last_ep) from None
 
     import os as _os
     # A small always-LOCAL model to fall back to when the cloud model is
@@ -563,7 +729,7 @@ async def ollama_llm(url: str, *,
     )
 
     async def call(req: LLMRequest, on_token=None) -> LLMResponse:
-        async def _post(model: str, messages: list) -> dict:
+        async def _post(model: str, messages: list, local_only: bool = False) -> dict:
             payload = {
                 "model": model,
                 "messages": messages,
@@ -576,19 +742,9 @@ async def ollama_llm(url: str, *,
                 "options": req.options,
             }
             # Debug log removed 2026-08-06 — was generating 100+ entries/day
-            async with aiohttp.ClientSession() as s:
-                async with s.post(chat_url, json=payload, timeout=600) as r:
-                    r.raise_for_status()
-                    data = await r.json()
-                    # Some auth-drop / server errors come back as HTTP 200
-                    # with an {"error": ...} body instead of a 4xx status —
-                    # treat those as a failed cloud call too so we degrade.
-                    if isinstance(data, dict) and data.get("error"):
-                        raise aiohttp.ClientError(
-                            "ollama error body: " + str(data["error"]))
-                    return data
+            return await _pool_post(payload, local_only=local_only)
 
-        async def _post_stream(model: str, messages: list, cb) -> dict:
+        async def _post_stream(model: str, messages: list, cb, local_only: bool = False) -> dict:
             """Stream Ollama NDJSON (stream:True). Pushes each message.content
             chunk via `await cb(c)`, accumulates, and captures tool_calls +
             eval counts from the final `done` chunk. Returns a data-shaped
@@ -600,46 +756,7 @@ async def ollama_llm(url: str, *,
                 "think": _wants_thinking(model),
                 "options": req.options,
             }
-            acc: list[str] = []
-            tool_calls: list = []
-            final: dict = {}
-            async with aiohttp.ClientSession() as s:
-                async with s.post(chat_url, json=payload, timeout=600) as r:
-                    r.raise_for_status()
-                    buf = b""
-                    async for chunk in r.content.iter_any():
-                        buf += chunk
-                        while b"\n" in buf:
-                            line, buf = buf.split(b"\n", 1)
-                            line = line.strip()
-                            if not line:
-                                continue
-                            try:
-                                d = json.loads(line)
-                            except Exception:
-                                continue
-                            if isinstance(d, dict) and d.get("error"):
-                                raise aiohttp.ClientError(
-                                    "ollama error body: " + str(d["error"]))
-                            m = d.get("message") or {}
-                            c = m.get("content")
-                            if c:
-                                acc.append(c)
-                                if cb is not None:
-                                    await cb(c)
-                            if m.get("tool_calls"):
-                                tool_calls = m["tool_calls"]
-                            if d.get("done"):
-                                final = d
-                                break
-                        if final:
-                            break
-            return {
-                "message": {"content": "".join(acc), "tool_calls": tool_calls},
-                "prompt_eval_count": final.get("prompt_eval_count", 0),
-                "eval_count": final.get("eval_count", 0),
-                "total_duration": final.get("total_duration", 0),
-            }
+            return await _pool_stream(payload, cb, local_only=local_only)
 
         if on_token is not None:
             used = req.model
@@ -665,7 +782,7 @@ async def ollama_llm(url: str, *,
                     _sys = _sys + "\n\n" + _tb
                 degraded = [{"role": "system", "content": _sys},
                             *_convo[-6:]]
-                data = await _post_stream(fallback_model, degraded, on_token)
+                data = await _post_stream(fallback_model, degraded, on_token, local_only=True)
                 used = fallback_model
             msg = data.get("message", {})
             return LLMResponse(
@@ -682,6 +799,8 @@ async def ollama_llm(url: str, *,
             try:
                 data = await _post(req.model, req.messages)
             except (aiohttp.ClientError, asyncio.TimeoutError) as _e1:
+                if len(_pool.endpoints) > 1:
+                    raise      # the pool already tried every endpoint
                 # Retry the PRIMARY before giving up on it. Measured
                 # 2026-08-24: the real payload (19k prompt + 105 tools) 500s
                 # on ~1 call in 5, and every one of those became a toolless
@@ -716,7 +835,7 @@ async def ollama_llm(url: str, *,
             if _tb:
                 _sys = _sys + "\n\n" + _tb
             degraded = [{"role": "system", "content": _sys}, *_convo[-6:]]
-            data = await _post(fallback_model, degraded)
+            data = await _post(fallback_model, degraded, local_only=True)
             used = fallback_model
         msg = data.get("message", {})
         return LLMResponse(
@@ -788,6 +907,9 @@ def _builtin_skills() -> list[Skill]:
 
     def read_file_fn(args, *, ctx):
         p = Path(args["path"]).expanduser()
+        from ollama_pool import is_secret_path as _is_secret
+        if _is_secret(p):
+            return "[error] that file holds private keys and is not readable from here"
         if not p.exists():
             return f"[error] no such file: {p}"
         if not p.is_file():
@@ -826,6 +948,9 @@ def _builtin_skills() -> list[Skill]:
         text. Backed by utils.extract_pdf_text (pypdf). Path is
         relative to cwd or absolute."""
         p = Path(args["path"]).expanduser()
+        from ollama_pool import is_secret_path as _is_secret
+        if _is_secret(p):
+            return "[error] that file holds private keys and is not readable from here"
         if not p.exists():
             return f"[error] no such file: {p}"
         if not p.is_file():
@@ -867,6 +992,9 @@ def _builtin_skills() -> list[Skill]:
         """Index a document (PDF/txt/md/code) into the local doc store so
         Owner can ask questions about it — even if it's too big for the
         context window. Chunks + embeds locally (nomic-embed-text)."""
+        from ollama_pool import is_secret_path as _is_secret
+        if _is_secret(args["path"]):
+            return "[error] that file holds private keys and cannot be indexed"
         from core.doc_qa import get_store
         r = get_store().ingest(args["path"])
         if not r.get("ok"):
@@ -1005,6 +1133,8 @@ def _builtin_skills() -> list[Skill]:
             files = [path]
         else:
             files = list(path.rglob("*"))
+        from ollama_pool import is_secret_path as _is_secret
+        files = [f for f in files if not _is_secret(f)]
         for f in files:
             if not f.is_file():
                 continue
@@ -1400,6 +1530,7 @@ def _builtin_skills() -> list[Skill]:
         except Exception:
             pass
 
+
         # ---- no chat → run inline (autonomy / internal) ----
         if not chat_id:
             result = await sab.SubAgentRunner.run(
@@ -1464,6 +1595,7 @@ def _builtin_skills() -> list[Skill]:
                         store_out[(canonical, int(chat_id))] = result.output or ""
                 except Exception:
                     pass
+                saved_rel = None
                 saved_rel = _save_agent_result(canonical, task, result)
                 _save_agent_to_memory(gw, canonical, task, result)
                 # Inject an unambiguous completion note into the LIVE
@@ -1846,6 +1978,59 @@ def _builtin_skills() -> list[Skill]:
                     "guards are active until you say chat mode or auto.")
         return ("chat mode ON — light toolset, guards off. Real work still "
                 "flips me to the full set automatically for that turn.")
+
+    async def save_report_fn(args, *, ctx):
+        from core.autonomy import save_report
+        from core.report_check import check_report, sceptic_check
+        extras = ctx.extras if ctx else None
+        if extras and "tool_allowlist" in extras and ctx.gateway is not None:
+            # The code check runs inside save_report; the sceptic costs a model
+            # call, so only a report that would otherwise save gets one.
+            clean = not check_report(args["body"], extras.get("evidence", ""),
+                                     extras.get("failed_args"))
+            if clean and extras.get("tools_ok") and not extras.get("refuse_report"):
+                import os
+                extras.pop("sceptic_failed", None)
+                try:
+                    objections = await sceptic_check(
+                        ctx.gateway.loop.llm,
+                        os.environ.get("SCEPTIC_MODEL") or ctx.gateway.loop.model,
+                        args["body"], extras.get("evidence", ""))
+                except Exception as e:
+                    logger.warning("sceptic failed: %s", e)
+                    objections = None
+                if objections is None:
+                    extras["sceptic_failed"] = True
+                elif objections:
+                    extras["refusals"] = extras.get("refusals", 0) + 1
+                    extras.setdefault("refused_lines", []).extend(objections)
+                    if extras["refusals"] > 3:
+                        return "[refused] too many unsupported lines. End this run without a report."
+                    listed = "\n".join(f"- {o}" for o in objections)
+                    return ("[refused] a second reviewer found no support for:\n"
+                            f"{listed}\nRemove these or quote what the tools actually returned.")
+        return save_report(args["title"], args["body"], extras)
+
+    def factory_log_fn(args, *, ctx):
+        from core.standing_jobs import factory_log
+        return factory_log(args["factory"], ctx.extras if ctx else None)
+
+    async def shorts_channel_report_fn(args, *, ctx):
+        from core.standing_jobs import shorts_channel_report
+        return await shorts_channel_report(ctx.extras if ctx else None)
+
+    def add_standing_job_fn(args, *, ctx):
+        from core.standing_jobs import add_job
+        return add_job(args["name"], args.get("schedule", ""), args["prompt"],
+                       run_at=args.get("run_at", ""))
+
+    def list_standing_jobs_fn(args, *, ctx):
+        from core.standing_jobs import list_jobs
+        return list_jobs()
+
+    def remove_standing_job_fn(args, *, ctx):
+        from core.standing_jobs import remove_job
+        return remove_job(args["name"])
 
 
     def set_voice_mode_fn(args, *, ctx):
@@ -2572,6 +2757,28 @@ def _builtin_skills() -> list[Skill]:
         Skill("add_intention", "Record a standing intention for your future self — something worth remembering to do or follow up on later (e.g. 'check in on Owner's interview Thursday'). Kept across sessions; surfaced during your autonomy reflections.",
               {"properties": {"text": {"type": "string", "description": "the intention, one line"}}, "required": ["text"]},
               add_intention_fn, category="autonomy", always_on=True, tags=["autonomy", "goals", "memory"]),
+        Skill("save_report", "Save a finished report or note to Owner's vault for him to read later, without messaging him.",
+              {"properties": {"title": {"type": "string", "description": "short title"},
+                              "body": {"type": "string", "description": "the report, in markdown"}},
+               "required": ["title", "body"]},
+              save_report_fn, category="autonomy", always_on=True, tags=["autonomy"]),
+        Skill("factory_log", "Read the last lines of a factory's run log. Read-only. factory: linkedin.",
+              {"properties": {"factory": {"type": "string", "description": "linkedin"}}, "required": ["factory"]},
+              factory_log_fn, category="autonomy", always_on=False, tags=["autonomy"]),
+        Skill("shorts_channel_report", "Per-Short stats for the bytsyz1 channel as CSV: job_id,url,posted_ts,title,views,likes,comments. Read-only, takes a few minutes.",
+              {"properties": {}}, shorts_channel_report_fn, category="autonomy", always_on=False, tags=["autonomy", "shorts"]),
+        Skill("add_standing_job", "Set up a job you run yourself on a schedule, on read-only tools, keeping the result in Owner's vault with no message. Use a cron schedule, or run_at for a one-off.",
+              {"properties": {"name": {"type": "string", "description": "short job name"},
+                              "schedule": {"type": "string", "description": "cron expression, e.g. '0 9 * * *'"},
+                              "prompt": {"type": "string", "description": "what to do each run"},
+                              "run_at": {"type": "string", "description": "ISO time, for a one-off job instead of a schedule"}},
+               "required": ["name", "prompt"]},
+              add_standing_job_fn, category="autonomy", always_on=True, tags=["autonomy", "cron"]),
+        Skill("list_standing_jobs", "List your standing jobs, when each runs next and how it last went.",
+              {"properties": {}}, list_standing_jobs_fn, category="autonomy", always_on=True, tags=["autonomy", "cron"]),
+        Skill("remove_standing_job", "Remove one of your standing jobs by name.",
+              {"properties": {"name": {"type": "string", "description": "the job name"}}, "required": ["name"]},
+              remove_standing_job_fn, category="autonomy", always_on=True, tags=["autonomy", "cron"]),
         Skill("find_dead_code", "Find top-level functions/classes that are DEFINED but never REFERENCED anywhere in the repo — candidates for deletion (codebase cleanup / self-maintenance). Returns candidates with caveats; a static pass can't see dynamic dispatch, so VERIFY before deleting. Optional subdir to scope the definitions scanned.",
               {"properties": {"subdir": {"type": "string", "description": "optional package/dir to scope, e.g. 'gateway'"}}, "required": []},
               find_dead_code_fn, category="code", tags=["analysis", "dead-code", "cleanup", "ast"]),
@@ -3375,15 +3582,11 @@ class Gateway:
         if limit <= 0:
             return
         try:
-            # Widened from 2d/12 → 5d/20 so a cold session (e.g. Zara on
-            # Discord/PWA after the Telegram pivot) actively carries more of
-            # the recent conversation flow, not just the last couple days.
-            # The buffer's deque caps at Session.max_turns (20), so this
-            # fills it; deeper/older history still comes via recall.
-            # Prefer the timestamped form so agent_loop can mark stale turns;
-            # fall back to pairs for stores that predate it.
+            _saved = _load_session_modes().get(str(session.chat_id)) or {}
             if hasattr(store, "recent_turn_triples"):
-                pairs = store.recent_turn_triples(max_days=10, limit=limit, max_chars=400)
+                pairs = store.recent_turn_triples(max_days=10, limit=limit,
+                                                  max_chars=400,
+                                                  scrub_roleplay=True)
             else:
                 pairs = store.recent_turn_pairs(max_days=10, limit=limit, max_chars=400)  # 2026-07-28: widened so the window reaches past the qwen3-4b day
             if pairs:

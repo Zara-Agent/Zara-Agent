@@ -112,6 +112,24 @@ class WriteGate:
 
     # ---- write path ----
 
+    def _write_assistant(self, day: str, text: str) -> None:
+        """Write the assistant half of a turn — unless there is nothing to
+        write.
+
+        A blank ``assistant_text`` is not a reply. It is what a client that
+        hung up, an empty completion or a swallowed upstream error leaves
+        behind, and storing it produces the ``## HH:MM:SS — assistant`` +
+        ``>`` blocks that read as though she had answered (10 such rows, 4 of
+        them on 2026-09-21). The user half is still written — he did say
+        something, and that is the half with any content in it.
+
+        ``legacy/agent.py`` has guarded this on the v1 path for a while;
+        this gate, the v2 path, never did.
+        """
+        if not (text or "").strip():
+            return
+        self.store.append_turn(day, _now_iso(), "assistant", text)
+
     def offer(self, user_text: str, assistant_text: str) -> tuple[bool, str]:
         """Called AFTER the LLM produces a reply. Tries to write the
         turn. Returns ``(was_blocked, message_to_user)``.
@@ -130,9 +148,7 @@ class WriteGate:
         if scan_result.clean:
             # write immediately
             self.store.append_turn(day, ts_iso, "user", user_text)
-            self.store.append_turn(
-                day, _now_iso(), "assistant", assistant_text,
-            )
+            self._write_assistant(day, assistant_text)
             # any previous pending turn is now stale (the user moved
             # on with a clean turn) — discard it
             if self._pending is not None:
@@ -146,7 +162,7 @@ class WriteGate:
             # still captured.
             redacted_user = redact(user_text, scan_result)
             self.store.append_turn(day, ts_iso, "user", redacted_user)
-            self.store.append_turn(day, _now_iso(), "assistant", assistant_text)
+            self._write_assistant(day, assistant_text)
             self._pending = None
             return False, ""
         if self.mode == "drop":
@@ -191,9 +207,7 @@ class WriteGate:
             scan_result = scan(p.user_text)
             redacted_user = redact(p.user_text, scan_result) if not scan_result.clean else p.user_text
             self.store.append_turn(p.day, p.ts_iso, "user", redacted_user)
-            self.store.append_turn(
-                p.day, _now_iso(), "assistant", p.assistant_text,
-            )
+            self._write_assistant(p.day, p.assistant_text)
             self._pending = None
             return True
         if _DENY.match(user_text):

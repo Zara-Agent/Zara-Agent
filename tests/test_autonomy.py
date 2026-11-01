@@ -27,6 +27,7 @@ def _isolate(tmp: Path):
     """Point the intentions + stamp files at a tmp dir."""
     autonomy._INTENTIONS_PATH = tmp / "intentions.md"
     autonomy._STAMP_PATH = tmp / "stamp"
+    autonomy._LOG_PATH = tmp / "autonomy_log.jsonl"
     # autonomy honours the proactive off-switch; tests that exercise the
     # tick need it ON regardless of the persisted live state on the box.
     try:
@@ -161,3 +162,60 @@ def _run_all():
 
 if __name__ == "__main__":
     sys.exit(1 if _run_all() else 0)
+
+
+def test_proactive_off_runs_quietly_with_no_sending_tools():
+    """Proactive off silences her but keeps the work going, on tools that
+    cannot reach anyone."""
+    import core.config as _cfg
+    tmp = Path(tempfile.mkdtemp())
+    _isolate(tmp)
+    _cfg.PROACTIVE_ENABLED = False
+    os.environ["ZARA_AUTONOMY"] = "1"
+    autonomy._is_quiet_hours = lambda: False
+    gw = MagicMock()
+    gw.loop = MagicMock()
+    gw.loop.run_turn = AsyncMock(return_value=MagicMock(
+        assistant_text="saved a report",
+        tool_calls=[{"name": "save_report", "status": "ok"}]))
+    try:
+        out = asyncio.run(autonomy.run_autonomy_tick(gw))
+        assert out.startswith("acted=True"), out
+        ctx = gw.loop.run_turn.await_args.kwargs["ctx"]
+        allowed = ctx.extras["tool_allowlist"]
+        assert "save_report" in allowed
+        for name in ("run_agent", "send_message", "run_command", "write_file",
+                     "set_proactive", "schedule_agent_task"):
+            assert name not in allowed
+        assert (tmp / "autonomy_log.jsonl").exists()
+        gw.session_for.assert_not_called()
+    finally:
+        _cfg.PROACTIVE_ENABLED = True
+        os.environ["ZARA_AUTONOMY"] = "0"
+
+
+def test_blocked_tool_never_runs():
+    from gateway.agent_loop import AgentLoop
+    from gateway.skill import CallContext
+    called = []
+    skill = MagicMock()
+    skill.call = AsyncMock(side_effect=lambda *a: called.append(1))
+    loop = AgentLoop.__new__(AgentLoop)
+    loop.registry = MagicMock()
+    loop.registry.get = MagicMock(return_value=skill)
+    call = MagicMock()
+    call.name = "send_message"
+    ctx = CallContext(extras={"tool_allowlist": frozenset({"save_report"})})
+    out = asyncio.run(loop._execute(call, ctx))
+    assert out.startswith("[blocked]")
+    assert called == []
+
+
+def test_save_report_writes_to_the_vault_folder():
+    tmp = Path(tempfile.mkdtemp())
+    autonomy._REPORTS_DIR = tmp / "Zara"
+    assert autonomy.save_report("", "x").startswith("[error]")
+    out = autonomy.save_report("LinkedIn / watch!", "body")
+    files = list((tmp / "Zara").glob("*linkedin-watch.md"))
+    assert len(files) == 1 and "body" in files[0].read_text()
+    assert files[0].name in out

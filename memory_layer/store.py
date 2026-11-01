@@ -190,7 +190,7 @@ class Store:
     def append_turn(self, day: str, ts_iso: str, role: str,
                     content: str,
                     source_class: "str | SourceClass | None" = None,
-                    ) -> IndexEntry:
+                    ) -> "IndexEntry | None":
         """Append a turn to ``<day>.md`` and add a row to the index.
 
         Idempotency: if the same ``(day, ts_iso, role)`` triple is
@@ -209,8 +209,36 @@ class Store:
         EXTERNAL_TOOL explicitly. The fallback exists so an unconverted
         caller degrades to today's behaviour rather than writing a
         confident lie into the column.
+
+        Returns ``None`` when the turn is deliberately NOT written, which
+        happens for two shapes that are not memory:
+
+        * a ``user`` turn whose content was entirely scaffolding we built
+          ourselves — the reply wrapper or the sticker template — leaving
+          nothing Owner actually typed;
+        * an ``assistant`` turn that is the degraded-mode notice coming
+          back as her reply (see ``_is_stale_fallback_message``).
+
+        This is the one place every writer funnels through (v2 gateway, v1
+        legacy loop, the migrator, sub-agent results), so the two rules are
+        enforced once instead of at four call sites that can drift apart.
         """
         from .provenance import for_role as _for_role
+        from .scaffold import clean_user_turn as _clean_user_turn
+        machinery_written = False
+        if role == "user":
+            # Store what he typed, not the prompt we wrapped around it.
+            content, machinery_written = _clean_user_turn(content)
+            if not content.strip():
+                return None
+        elif role == "assistant" and self._is_stale_fallback_message(content):
+            # Storing this is what let a degraded turn outlive its own
+            # outage: the cloud recovered, but the stored line kept being
+            # rehydrated and re-emitted (measured 2026-09-21, six times).
+            return None
+        if machinery_written and source_class is None:
+            from .provenance import SourceClass as _SC
+            source_class = _SC.SYSTEM
         sc = (_coerce_sc(source_class) if source_class is not None
               else _for_role(role)).value
         block = render_turn_block(ts_iso, role, content)
@@ -378,8 +406,38 @@ class Store:
             return True
         return False
 
+    def _is_stale_fallback_message(self, text: str) -> bool:
+        """Detects a turn that is Zara (or a user echo of her) repeating the
+        canned 'cloud is down / local fallback' degrade note from a PRIOR
+        outage, so it is not replayed into a cold session as live fact.
+
+        On a real degrade the gateway swaps the system prompt for
+        `_degraded_note` and the 0.6b model often emits the literal
+        "running on a local fallback model because the cloud is down"
+        line, which gets stored as an ordinary assistant turn. When the
+        cloud later recovers, `_rehydrate_session` replays that stored
+        message into the new cloud model's context and it starts claiming
+        it is on the fallback even though it is running the flagship
+        model (measured 2026-09-21: turns in 1.7-4.4s, impossible for the
+        0.6b fallback). This scrub drops the stale note and the user's
+        echo of it from the rehydrate window. The live degrade path itself
+        is untouched.
+        """
+        t = (text or "").lower()
+        if "local fallback model" in t or "local fallback" in t:
+            # Any of the canned phrases means the stored line is the degrade
+            # note or its echo, not a genuine capability statement.
+            if ("cloud is down" in t or "cloud model is down" in t
+                    or "fallback to keep responding" in t
+                    or "using the local fallback" in t
+                    or "running on the local fallback" in t):
+                return True
+            return False
+        return False
+
     def _recent_turn_rows(self, *, max_days: int = 2, limit: int = 12,
-                          max_chars: int = 200) -> list[tuple[str, str, str]]:
+                          max_chars: int = 200,
+                          scrub_roleplay: bool = True) -> list[tuple[str, str, str]]:
         """Shared gather+filter behind ``recent_turn_pairs`` and
         ``recent_turn_triples``. Returns ``(role, content, ts_iso)``, newest
         last.
@@ -418,7 +476,9 @@ class Store:
             if ("<tool_response>" in low or "<tool_call>" in low
                     or low.startswith('{"ok"')):
                 continue
-            if self._looks_like_sexual_roleplay(low):
+            if scrub_roleplay and self._looks_like_sexual_roleplay(low):
+                continue
+            if self._is_stale_fallback_message(low):
                 continue
             rows.append((e.role, content[:max_chars], e.ts_iso))
         return rows[-limit:]
@@ -431,7 +491,8 @@ class Store:
             max_days=max_days, limit=limit, max_chars=max_chars)]
 
     def recent_turn_triples(self, *, max_days: int = 2, limit: int = 12,
-                            max_chars: int = 200) -> list[tuple[str, str, float]]:
+                            max_chars: int = 200,
+                            scrub_roleplay: bool = True) -> list[tuple[str, str, float]]:
         """``recent_turn_pairs`` plus a unix timestamp per turn.
 
         Rehydration used the pairs form and therefore had no idea how old
@@ -446,7 +507,8 @@ class Store:
         from datetime import datetime as _dt
         out: list[tuple[str, str, float]] = []
         for role, content, ts_iso in self._recent_turn_rows(
-                max_days=max_days, limit=limit, max_chars=max_chars):
+                max_days=max_days, limit=limit, max_chars=max_chars,
+                scrub_roleplay=scrub_roleplay):
             ts = 0.0
             for cand in (ts_iso, ts_iso.replace(" ", "T")):
                 try:
