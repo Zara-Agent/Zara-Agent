@@ -146,13 +146,17 @@ def _runs_today() -> int:
         return 0
 
 
-def _log(name: str, status: str, tools: list, saved: bool, seconds: float) -> None:
+def _log(name: str, status: str, tools: list, saved: bool, seconds: float,
+         failed: Optional[list] = None) -> None:
     try:
+        entry = {"at": int(time.time()), "day": datetime.now().strftime("%Y-%m-%d"),
+                 "name": name, "status": status, "tools": tools, "saved": saved,
+                 "seconds": round(seconds)}
+        if failed:
+            # What each failed tool said, so a "nothing saved" run can be diagnosed.
+            entry["failed"] = failed[:12]
         with _LOG_PATH.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({
-                "at": int(time.time()), "day": datetime.now().strftime("%Y-%m-%d"),
-                "name": name, "status": status, "tools": tools, "saved": saved,
-                "seconds": round(seconds)}) + "\n")
+            fh.write(json.dumps(entry) + "\n")
     except OSError as e:
         logger.warning("standing jobs: log failed: %s", e)
 
@@ -296,6 +300,7 @@ async def run_job(gateway, job: dict) -> str:
     saved = False
     notes = ""
     refused_lines: list = []
+    failed_why: list = []
     try:
         session = Session(ALLOWED_CHAT_IDS[0])
         session.tool_allowlist = _job_tools()
@@ -315,6 +320,14 @@ async def run_job(gateway, job: dict) -> str:
         result = await asyncio.wait_for(
             gateway.loop.run_turn(session, text, ctx=ctx), JOB_TIMEOUT_SECONDS)
         calls = list(getattr(result, "tool_calls", []) or [])
+        if not calls:
+            # The reasoning model sometimes answers with its plan ("Use deep_research.")
+            # and stops without calling anything (CDS, 2026-11-02 20:31). One nudge.
+            result = await asyncio.wait_for(gateway.loop.run_turn(
+                session, "You wrote a plan but called no tool. Do the job now: call "
+                         "the tools it needs, then save_report if it asks for a report.",
+                ctx=ctx), JOB_TIMEOUT_SECONDS)
+            calls += list(getattr(result, "tool_calls", []) or [])
         if job.get("must_report") and ctx.extras.get("tools_ok") and not ctx.extras.get("report_saved"):
             # Only save_report on the extra turn, so it can't wander off researching again.
             session.tool_allowlist = SAVE_ONLY
@@ -329,6 +342,7 @@ async def run_job(gateway, job: dict) -> str:
                  for tc in calls]
         saved = bool(ctx.extras.get("report_saved"))
         refused_lines = ctx.extras.get("refused_lines", [])
+        failed_why = ctx.extras.get("failed_why", [])
         if saved and job.get("notify", True) and ctx.extras.get("report_path"):
             _queue_report(name, ctx.extras["report_path"])
         refused = ctx.extras.get("refusals", 0)
@@ -340,7 +354,7 @@ async def run_job(gateway, job: dict) -> str:
     except Exception as e:  # noqa: BLE001
         logger.exception("standing job %s failed", name)
         status = f"failed: {type(e).__name__}"
-    _log(name, status, tools, saved, time.time() - started)
+    _log(name, status, tools, saved, time.time() - started, failed_why)
     _finish(name, status, notes, refused_lines)
     logger.info("standing job %s: %s", name, status)
     return status

@@ -2464,6 +2464,7 @@ def _builtin_skills() -> list[Skill]:
     from tools.pipeline_tools import (
         shorts_status_fn, shorts_render_fn, shorts_post_fn,
         linkedin_status_fn, linkedin_draft_fn,
+        linkedin_drafts_fn, linkedin_publish_fn,
     )
 
     skills.extend([
@@ -2493,6 +2494,16 @@ def _builtin_skills() -> list[Skill]:
               {"properties": {}, "required": []},
               linkedin_draft_fn, category="pipelines", always_on=False,
               tags=["linkedin", "draft", "write", "post"]),
+        Skill("linkedin_drafts", "List the LinkedIn drafts still waiting for approval (id and first line), newest last. Use before linkedin_publish when it is unclear which draft Owner means.",
+              {"properties": {}, "required": []},
+              linkedin_drafts_fn, category="pipelines", always_on=True,
+              tags=["linkedin", "draft", "pending", "approve"]),
+        Skill("linkedin_publish", "PUBLISH a waiting LinkedIn draft to Owner's real LinkedIn, exactly as tapping 'Post it' on the Telegram draft does, or skip it. Only when Owner explicitly says to send/post/publish it (e.g. he replies 'send' to your LinkedIn report). draft='latest' means today's newest draft; otherwise pass the 8-character id from linkedin_drafts. Never use it on your own initiative.",
+              {"properties": {"draft": {"type": "string", "description": "'latest' or a draft id from linkedin_drafts"},
+                              "action": {"type": "string", "enum": ["post", "skip"]}},
+               "required": []},
+              linkedin_publish_fn, category="pipelines", always_on=True,
+              tags=["linkedin", "publish", "send", "post", "approve"]),
         Skill("analyze_video", "Analyze/understand ANY video from a link — YouTube, Instagram reels, TikTok, etc. — even ones without captions. Returns the video's title, description, and either its transcript OR (when there are no captions) descriptions of sampled frames from the actual footage. Use this when the user shares a video link and wants you to summarise it, say what's in it, or answer questions about it. After it returns, YOU write the summary/answer.",
               {"properties": {"url": {"type": "string"}}, "required": ["url"]},
               analyze_video_fn, category="video", always_on=True, tags=["video", "reels", "tiktok", "youtube", "analyze", "summarise", "vision"]),

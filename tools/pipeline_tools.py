@@ -181,6 +181,30 @@ def _run_linkedin_draft() -> str:
     return out[-800:] or "(no output)"
 
 
+LI = Path("/home/user/storage/linkedin-factory")
+
+
+def _run_linkedin_act(argv: list) -> str:
+    """linkedin_act.py: list, post or skip a draft, the same path as the Telegram
+    button (2026-11-02: Owner replied "send" to her report and she couldn't act)."""
+    py = Path("/home/user/storage/shorts-poster/.venv/bin/python")
+    env = dict(os.environ)
+    agent_env = Path("/opt/zara/.agent_env")
+    if agent_env.is_file():
+        for line in agent_env.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                env.setdefault(k.replace("export ", "").strip(), v.strip().strip('"').strip("'"))
+    try:
+        p = subprocess.run([str(py), "linkedin_act.py", *argv], cwd=str(LI), env=env,
+                           capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        return "[error] LinkedIn publish timed out after 10m; check the feed before retrying"
+    out = (p.stdout or "").strip() or (p.stderr or "").strip()
+    return out[-1200:] or "(no output)"
+
+
 # ── tool entry points ─────────────────────────────────────────────────────────
 async def shorts_status_fn(args, *, ctx=None):
     return await asyncio.to_thread(_shorts_status)
@@ -206,3 +230,13 @@ async def shorts_post_fn(args, *, ctx=None):
 
 async def linkedin_draft_fn(args, *, ctx=None):
     return await asyncio.to_thread(_run_linkedin_draft)
+
+
+async def linkedin_drafts_fn(args, *, ctx=None):
+    return await asyncio.to_thread(_run_linkedin_act, ["--list"])
+
+
+async def linkedin_publish_fn(args, *, ctx=None):
+    draft = str((args or {}).get("draft") or "latest").strip() or "latest"
+    action = "--skip" if str((args or {}).get("action") or "post").lower() == "skip" else "--post"
+    return await asyncio.to_thread(_run_linkedin_act, [action, draft])

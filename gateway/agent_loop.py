@@ -1268,6 +1268,8 @@ class AgentLoop:
                     f"{call.name} {args}: {'FAILED' if failed else 'ok'}")
                 if failed:
                     ctx.extras.setdefault("failed_args", []).append(args)
+                    ctx.extras.setdefault("failed_why", []).append(
+                        f"{call.name}: {str(r)[:160]}")
                     # The error itself is true, so a report may quote it.
                     ctx.extras["evidence"] = (
                         f"{ctx.extras.get('evidence', '')}\n{str(r)[:400]}")[-400000:]

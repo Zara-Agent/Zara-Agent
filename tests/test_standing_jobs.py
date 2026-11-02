@@ -375,7 +375,7 @@ def test_required_report_gets_one_more_turn():
 
     async def turn(session, text, ctx=None):
         ctx.extras["tools_ok"] = 1
-        return MagicMock(assistant_text="", tool_calls=[])
+        return MagicMock(assistant_text="", tool_calls=[{"name": "deep_research"}])
     gw.loop.run_turn = AsyncMock(side_effect=turn)
     asyncio.run(_drain()(gw))
     assert gw.loop.run_turn.await_count == 2
@@ -512,3 +512,18 @@ def test_jobs_still_cannot_send_directly():
     allowed = sj._job_tools()
     for name in ("send_message", "run_agent", "run_command", "write_file"):
         assert name not in allowed
+
+
+def test_a_plan_with_no_tool_call_gets_one_nudge():
+    _isolate()
+    sj.add_job("lazy", "0 9 * * *", "p")
+    _make_due("lazy")
+    gw = _gateway()
+    replies = [MagicMock(assistant_text="Use deep_research.", tool_calls=[]),
+               MagicMock(assistant_text="done", tool_calls=[{"name": "deep_research"}])]
+    gw.loop.run_turn = AsyncMock(side_effect=replies)
+    asyncio.run(_drain()(gw))
+    assert gw.loop.run_turn.await_count == 2
+    assert "called no tool" in gw.loop.run_turn.await_args.args[1]
+    logged = json.loads(sj._LOG_PATH.read_text().splitlines()[-1])
+    assert logged["tools"] == ["deep_research"]
