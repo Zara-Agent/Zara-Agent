@@ -279,9 +279,16 @@ async def run_autonomy_tick(gateway) -> str:
         if acted:
             _mark_action()
         head = (result.assistant_text or "").strip()[:120].replace("\n", " ")
-        logger.info("autonomy: quiet=%s acted=%s :: %s", quiet, acted, head)
         tools = [tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")
                  for tc in getattr(result, "tool_calls", []) or []]
+        # Her own summary said "completed CDS research reports" on ticks where every
+        # save_report was refused (2026-11-02). The facts come from code, first.
+        if "save_report" in tools:
+            refused = ctx.extras.get("refusals", 0)
+            fact = (f"saved {ctx.extras.get('report_path', 'a report')}"
+                    if ctx.extras.get("report_saved") else "nothing saved")
+            head = f"[{fact}{f', {refused} refused' if refused else ''}] {head}"
+        logger.info("autonomy: quiet=%s acted=%s :: %s", quiet, acted, head)
         _log_tick(quiet, acted, tools, head)
         return f"acted={acted} :: {head}"
     except Exception as e:  # noqa: BLE001

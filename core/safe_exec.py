@@ -51,7 +51,11 @@ _ALLOWED_BINS = {
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "find",
     "echo", "pwd", "which", "mkdir", "touch", "true", "false",
     "diff", "sort", "uniq", "tree", "stat", "date",
+    # read-only health checks for her own upkeep (2026-11-02)
+    "df", "free", "uptime", "systemctl",
 }
+# systemctl: look only. Starting, stopping or editing a unit stays with Owner.
+_SYSTEMCTL_OK = {"is-active", "is-enabled", "is-failed", "status", "list-timers", "list-units", "show"}
 # git: read-ish subcommands always allowed (no network, no history rewrite).
 _GIT_OK = {"status", "diff", "log", "show", "branch", "ls-files",
            "rev-parse", "blame", "remote", "config"}
@@ -143,6 +147,12 @@ def validate(command: str) -> tuple[list[str] | None, str | None]:
                     f"clean). Read subcommands: {', '.join(sorted(_GIT_OK))}; "
                     f"local writes (add/commit/branch…) need "
                     f"ZARA_EXEC_ALLOW_GIT_WRITE=1.")
+
+    if base == "systemctl":
+        subs = [a for a in argv[1:] if not a.startswith("-")]
+        if not subs or subs[0] not in _SYSTEMCTL_OK:
+            return None, (f"systemctl may only look: {', '.join(sorted(_SYSTEMCTL_OK))}. "
+                          "Starting, stopping or changing services is not allowed.")
 
     if base in ("npm", "npx") and len(argv) > 1 and argv[1] in _NPM_INSTALL:
         if not _install_allowed():

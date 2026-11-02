@@ -61,6 +61,9 @@ _running: set = set()
 _busy = False
 
 
+SAVE_ONLY = frozenset({"save_report"})
+
+
 def _job_tools() -> frozenset:
     from core.autonomy import QUIET_TOOLS
     return (QUIET_TOOLS - {"add_intention", "add_standing_job"}) | {
@@ -311,14 +314,19 @@ async def run_job(gateway, job: dict) -> str:
                      f"supported them. Don't make that kind of claim again:\n{listed}")
         result = await asyncio.wait_for(
             gateway.loop.run_turn(session, text, ctx=ctx), JOB_TIMEOUT_SECONDS)
+        calls = list(getattr(result, "tool_calls", []) or [])
         if job.get("must_report") and ctx.extras.get("tools_ok") and not ctx.extras.get("report_saved"):
+            # Only save_report on the extra turn, so it can't wander off researching again.
+            session.tool_allowlist = SAVE_ONLY
+            ctx.extras["tool_allowlist"] = SAVE_ONLY
             result = await asyncio.wait_for(gateway.loop.run_turn(
                 session, "You finished without saving. Call save_report now with the "
                          "full report, using only the tool results above.", ctx=ctx),
                 JOB_TIMEOUT_SECONDS)
+            calls += list(getattr(result, "tool_calls", []) or [])
         notes = (getattr(result, "assistant_text", "") or "").strip()
         tools = [tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")
-                 for tc in getattr(result, "tool_calls", []) or []]
+                 for tc in calls]
         saved = bool(ctx.extras.get("report_saved"))
         refused_lines = ctx.extras.get("refused_lines", [])
         if saved and job.get("notify", True) and ctx.extras.get("report_path"):

@@ -382,6 +382,28 @@ def test_required_report_gets_one_more_turn():
     assert "save_report" in gw.loop.run_turn.await_args.args[1]
 
 
+def test_extra_turn_can_only_save():
+    _isolate()
+    sj.add_job("must", "0 9 * * *", "p")
+    jobs = sj._load()
+    jobs[0]["must_report"] = True
+    sj._save(jobs)
+    _make_due("must")
+    gw = _gateway()
+    seen = []
+
+    async def turn(session, text, ctx=None):
+        ctx.extras["tools_ok"] = 1
+        seen.append((session.tool_allowlist, ctx.extras["tool_allowlist"]))
+        return MagicMock(assistant_text="", tool_calls=[{"name": "deep_research"}])
+    gw.loop.run_turn = AsyncMock(side_effect=turn)
+    asyncio.run(_drain()(gw))
+    assert "deep_research" in seen[0][0]
+    assert seen[1] == (sj.SAVE_ONLY, sj.SAVE_ONLY)
+    logged = json.loads(sj._LOG_PATH.read_text().splitlines()[-1])
+    assert logged["tools"] == ["deep_research", "deep_research"]
+
+
 def test_advice_job_saves_with_a_label_and_no_evidence():
     tmp = _isolate()
     autonomy._REPORTS_DIR = tmp / "Zara"
@@ -404,6 +426,8 @@ def _outbox(tmp):
 def test_saved_report_is_queued_for_telegram_and_refused_one_is_not():
     tmp = _isolate()
     _outbox(tmp)
+    real_quiet = sj._is_quiet
+    sj._is_quiet = lambda hour: True  # keep the queue from flushing mid-test
     sj.add_job("a", "0 9 * * *", "p")
     _make_due("a")
     gw = _gateway()
@@ -418,8 +442,11 @@ def test_saved_report_is_queued_for_telegram_and_refused_one_is_not():
     sj.add_job("b", "0 9 * * *", "p")
     _make_due("b")
     gw2 = _gateway()
-    asyncio.run(_drain()(gw2))
-    assert len(json.loads(sj._OUTBOX_PATH.read_text())) == 1
+    try:
+        asyncio.run(_drain()(gw2))
+        assert len(json.loads(sj._OUTBOX_PATH.read_text())) == 1
+    finally:
+        sj._is_quiet = real_quiet
 
 
 def _report(tmp, name="r.md", body="# T\n\nFound it\n\n---\nWhat actually ran:\n- x: ok\n"):

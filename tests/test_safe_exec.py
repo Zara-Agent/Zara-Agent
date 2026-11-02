@@ -220,3 +220,13 @@ def _run_all() -> None:
 
 if __name__ == "__main__":
     _run_all()
+
+
+def test_systemctl_can_only_look():
+    for ok in ("systemctl is-active zara-telegram", "systemctl --user list-timers", "df -h", "uptime"):
+        argv, err = safe_exec.validate(ok)
+        assert err is None, (ok, err)
+    for bad in ("systemctl stop zara-telegram", "systemctl --user restart shorts-factory",
+                "systemctl enable foo", "systemctl", "systemctl --user disable x"):
+        argv, err = safe_exec.validate(bad)
+        assert argv is None and err, bad
