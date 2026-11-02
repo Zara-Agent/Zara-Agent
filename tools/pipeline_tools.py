@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import os
 import sqlite3
 import subprocess
@@ -202,6 +203,8 @@ def _run_linkedin_act(argv: list) -> str:
     except subprocess.TimeoutExpired:
         return "[error] LinkedIn publish timed out after 10m; check the feed before retrying"
     out = (p.stdout or "").strip() or (p.stderr or "").strip()
+    # Never hand a bot token back to the model (Telegram URLs carry it).
+    out = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot<token>", out)
     return out[-1200:] or "(no output)"
 
 
