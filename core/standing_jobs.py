@@ -246,6 +246,36 @@ def _is_quiet(hour: int) -> bool:
     return hour >= QUIET_START or hour < QUIET_END
 
 
+LINKEDIN_INBOX = Path.home() / ".agent_data" / "linkedin_drafts_for_zara.json"
+
+
+async def flush_linkedin_drafts(send) -> int:
+    """Send LinkedIn drafts the factory handed to Zara (linkedin-factory data/.via_zara).
+    The draft id is in the message, so Owner's "send" reply tells her which one to
+    post with linkedin_publish. Held during quiet hours like reports."""
+    if _is_quiet(datetime.now().hour):
+        return 0
+    try:
+        items = json.loads(LINKEDIN_INBOX.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    sent = 0
+    while items:
+        d = items[0]
+        text = (f"📝 LinkedIn draft {d['job'][:8]} ({len(d['text'])} chars"
+                + (f", {d['formula']}" if d.get("formula") else "") + ")\n"
+                "Reply \"send\" to post it or \"skip\" to drop it.\n\n" + d["text"])
+        try:
+            await send(text[:4000])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("linkedin draft %s not sent: %s", d["job"][:8], e)
+            break
+        items.pop(0)
+        LINKEDIN_INBOX.write_text(json.dumps(items, indent=1), encoding="utf-8")
+        sent += 1
+    return sent
+
+
 async def flush_outbox(send) -> int:
     """Send waiting reports. ``send`` is an async callable taking the text."""
     if _is_quiet(datetime.now().hour):
@@ -374,6 +404,7 @@ async def tick(gateway) -> str:
     if gateway is None:
         return ""
     await flush_outbox(_send_to_owner)
+    await flush_linkedin_drafts(_send_to_owner)
     if _busy:
         return ""
     now = time.time()

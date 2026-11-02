@@ -527,3 +527,26 @@ def test_a_plan_with_no_tool_call_gets_one_nudge():
     assert "called no tool" in gw.loop.run_turn.await_args.args[1]
     logged = json.loads(sj._LOG_PATH.read_text().splitlines()[-1])
     assert logged["tools"] == ["deep_research"]
+
+
+def test_linkedin_drafts_go_to_the_chat_with_their_id(tmp_path, monkeypatch):
+    inbox = tmp_path / "li.json"
+    inbox.write_text(json.dumps([{"job": "0331f21bxxxx", "text": "Post body", "formula": "Hook"}]))
+    monkeypatch.setattr(sj, "LINKEDIN_INBOX", inbox)
+    monkeypatch.setattr(sj, "_is_quiet", lambda hour: False)
+    sent = []
+
+    async def send(text):
+        sent.append(text)
+    assert asyncio.run(sj.flush_linkedin_drafts(send)) == 1
+    assert "LinkedIn draft 0331f21b" in sent[0] and "Post body" in sent[0] and '"send"' in sent[0]
+    assert json.loads(inbox.read_text()) == []
+
+
+def test_linkedin_drafts_wait_out_quiet_hours(tmp_path, monkeypatch):
+    inbox = tmp_path / "li.json"
+    inbox.write_text(json.dumps([{"job": "a", "text": "t"}]))
+    monkeypatch.setattr(sj, "LINKEDIN_INBOX", inbox)
+    monkeypatch.setattr(sj, "_is_quiet", lambda hour: True)
+    assert asyncio.run(sj.flush_linkedin_drafts(lambda t: None)) == 0
+    assert len(json.loads(inbox.read_text())) == 1

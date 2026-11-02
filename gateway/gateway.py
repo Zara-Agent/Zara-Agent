@@ -2498,7 +2498,7 @@ def _builtin_skills() -> list[Skill]:
               {"properties": {}, "required": []},
               linkedin_drafts_fn, category="pipelines", always_on=True,
               tags=["linkedin", "draft", "pending", "approve"]),
-        Skill("linkedin_publish", "PUBLISH a waiting LinkedIn draft to Owner's real LinkedIn, exactly as tapping 'Post it' on the Telegram draft does, or skip it. Only when Owner explicitly says to send/post/publish it (e.g. he replies 'send' to your LinkedIn report). draft='latest' means today's newest draft; otherwise pass the 8-character id from linkedin_drafts. Never use it on your own initiative.",
+        Skill("linkedin_publish", "PUBLISH a waiting LinkedIn draft to Owner's real LinkedIn, exactly as tapping 'Post it' on the Telegram draft does, or skip it. Only when Owner explicitly says to send/post/publish it (e.g. he replies 'send' to your LinkedIn report). When he replies to one of your 'LinkedIn draft <id>' messages, pass that id (and action='skip' if he says skip). draft='latest' means today's newest draft; otherwise pass the 8-character id from linkedin_drafts. Never use it on your own initiative.",
               {"properties": {"draft": {"type": "string", "description": "'latest' or a draft id from linkedin_drafts"},
                               "action": {"type": "string", "enum": ["post", "skip"]}},
                "required": []},
