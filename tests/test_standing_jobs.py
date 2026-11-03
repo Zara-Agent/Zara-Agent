@@ -576,3 +576,24 @@ def test_extra_turn_carries_the_evidence_and_retries_once():
     # the job turn, the no-tool nudge, then two save-only attempts
     assert len(prompts) == 4
     assert "https://example.com/a" in prompts[2] and "https://example.com/a" in prompts[3]
+
+
+def test_jobs_read_only_saved_tool_results(tmp_path=None):
+    from gateway.agent_loop import AgentLoop
+    from gateway.skill import CallContext
+    root = Path(tempfile.mkdtemp()).resolve()
+    saved = root / "reach_read-1.txt"
+    saved.write_text("x")
+    loop = AgentLoop.__new__(AgentLoop)
+    loop.registry = MagicMock()
+    skill = MagicMock()
+    skill.call = AsyncMock(return_value="data")
+    loop.registry.get = MagicMock(return_value=skill)
+    ctx = CallContext(extras={"tool_allowlist": frozenset({"read_file"}), "read_roots": [root]})
+    ok = MagicMock(); ok.name = "read_file"; ok.arguments = {"path": str(saved)}
+    bad = MagicMock(); bad.name = "read_file"; bad.arguments = {"path": "/etc/passwd"}
+    sneaky = MagicMock(); sneaky.name = "read_file"; sneaky.arguments = {"path": str(root / ".." / "x")}
+    assert asyncio.run(loop._execute_tool(ok, ctx)) == "data"
+    assert asyncio.run(loop._execute_tool(bad, ctx)).startswith("[blocked]")
+    assert asyncio.run(loop._execute_tool(sneaky, ctx)).startswith("[blocked]")
+    assert "read_file" in sj._job_tools()

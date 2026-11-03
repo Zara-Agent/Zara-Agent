@@ -1291,6 +1291,13 @@ class AgentLoop:
         allowed = ctx.extras.get("tool_allowlist") if ctx else None
         if allowed is not None and call.name not in allowed:
             return f"[blocked] {call.name} isn't available in this run."
+        roots = ctx.extras.get("read_roots") if ctx else None
+        if roots is not None and call.name == "read_file":
+            # Unattended runs may open only the results this loop saved to disk.
+            from pathlib import Path as _P
+            want = _P(str((call.arguments or {}).get("path", ""))).expanduser().resolve()
+            if not any(want == r or r in want.parents for r in roots):
+                return "[blocked] read_file only opens this run's saved tool results."
         try:
             r = await skill.call(call.arguments, ctx)
         except Exception as e:

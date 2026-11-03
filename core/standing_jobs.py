@@ -71,7 +71,14 @@ def _job_tools() -> frozenset:
     return (QUIET_TOOLS - {"add_intention", "add_standing_job"}) | {
         "scrape", "browser_read", "browser_query", "job_search", "jobs_remote",
         "news_api", "hn", "read_pdf", "wiki", "shorts_channel_report", "factory_log",
+        "read_file",  # confined to read_roots, see run_job
     }
+
+
+def _read_roots() -> list:
+    """The one folder a job may read: long tool results saved to disk."""
+    from gateway.middleware.offload import OffloadMiddleware
+    return [Path(OffloadMiddleware().dir).resolve()]
 
 
 def _load() -> list[dict]:
@@ -341,6 +348,7 @@ async def run_job(gateway, job: dict) -> str:
         ctx = CallContext(gateway=gateway, session=session, chat_id=ALLOWED_CHAT_IDS[0],
                           extras={"tool_allowlist": session.tool_allowlist,
                                   "advice_only": bool(job.get("advice_only")),
+                                  "read_roots": _read_roots(),
                                   "evidence": f"{job['prompt']}\n{datetime.now():%d %b %Y %Y-%m-%d}"})
         text = f"Job: {name}\n\n{job['prompt']}"
         if job.get("notes"):
