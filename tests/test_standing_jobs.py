@@ -375,6 +375,8 @@ def test_required_report_gets_one_more_turn():
 
     async def turn(session, text, ctx=None):
         ctx.extras["tools_ok"] = 1
+        if session.tool_allowlist == sj.SAVE_ONLY:
+            ctx.extras["report_saved"] = True
         return MagicMock(assistant_text="", tool_calls=[{"name": "deep_research"}])
     gw.loop.run_turn = AsyncMock(side_effect=turn)
     asyncio.run(_drain()(gw))
@@ -395,6 +397,8 @@ def test_extra_turn_can_only_save():
     async def turn(session, text, ctx=None):
         ctx.extras["tools_ok"] = 1
         seen.append((session.tool_allowlist, ctx.extras["tool_allowlist"]))
+        if session.tool_allowlist == sj.SAVE_ONLY:
+            ctx.extras["report_saved"] = True
         return MagicMock(assistant_text="", tool_calls=[{"name": "deep_research"}])
     gw.loop.run_turn = AsyncMock(side_effect=turn)
     asyncio.run(_drain()(gw))
@@ -550,3 +554,25 @@ def test_linkedin_drafts_wait_out_quiet_hours(tmp_path, monkeypatch):
     monkeypatch.setattr(sj, "_is_quiet", lambda hour: True)
     assert asyncio.run(sj.flush_linkedin_drafts(lambda t: None)) == 0
     assert len(json.loads(inbox.read_text())) == 1
+
+
+def test_extra_turn_carries_the_evidence_and_retries_once():
+    _isolate()
+    sj.add_job("must", "0 9 * * *", "p")
+    jobs = sj._load()
+    jobs[0]["must_report"] = True
+    sj._save(jobs)
+    _make_due("must")
+    gw = _gateway()
+    prompts = []
+
+    async def turn(session, text, ctx=None):
+        ctx.extras["tools_ok"] = 1
+        ctx.extras["evidence"] = "FOUND-ARTICLE https://example.com/a"
+        prompts.append(text)
+        return MagicMock(assistant_text="", tool_calls=[])
+    gw.loop.run_turn = AsyncMock(side_effect=turn)
+    asyncio.run(_drain()(gw))
+    # the job turn, the no-tool nudge, then two save-only attempts
+    assert len(prompts) == 4
+    assert "https://example.com/a" in prompts[2] and "https://example.com/a" in prompts[3]

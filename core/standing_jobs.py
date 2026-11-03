@@ -62,6 +62,8 @@ _busy = False
 
 
 SAVE_ONLY = frozenset({"save_report"})
+SAVE_DIGEST_CHARS = 12000
+SAVE_ATTEMPTS = 2
 
 
 def _job_tools() -> frozenset:
@@ -360,13 +362,23 @@ async def run_job(gateway, job: dict) -> str:
             calls += list(getattr(result, "tool_calls", []) or [])
         if job.get("must_report") and ctx.extras.get("tools_ok") and not ctx.extras.get("report_saved"):
             # Only save_report on the extra turn, so it can't wander off researching again.
+            # The tool results ride in the prompt: after a long run they are buried in
+            # history the model stops reading, and it saved nothing (2026-11-03).
             session.tool_allowlist = SAVE_ONLY
             ctx.extras["tool_allowlist"] = SAVE_ONLY
-            result = await asyncio.wait_for(gateway.loop.run_turn(
-                session, "You finished without saving. Call save_report now with the "
-                         "full report, using only the tool results above.", ctx=ctx),
-                JOB_TIMEOUT_SECONDS)
-            calls += list(getattr(result, "tool_calls", []) or [])
+            digest = str(ctx.extras.get("evidence", ""))[-SAVE_DIGEST_CHARS:]
+            for attempt in range(SAVE_ATTEMPTS):
+                ask = ("You finished without saving. Call save_report now with the "
+                       "full report, using only the tool results below. Do not call "
+                       "any other tool.\n\nTool results from this run:\n" + digest)
+                if attempt:
+                    ask = ("save_report was not called. Call it now, with a title and "
+                           "a short body of what the tool results show.\n\n" + digest)
+                result = await asyncio.wait_for(
+                    gateway.loop.run_turn(session, ask, ctx=ctx), JOB_TIMEOUT_SECONDS)
+                calls += list(getattr(result, "tool_calls", []) or [])
+                if ctx.extras.get("report_saved"):
+                    break
         notes = (getattr(result, "assistant_text", "") or "").strip()
         tools = [tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")
                  for tc in calls]
