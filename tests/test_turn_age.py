@@ -75,6 +75,7 @@ def test_kill_switch_disables_marking(monkeypatch):
 
 def test_stale_threshold_is_configurable(monkeypatch):
     monkeypatch.setenv("ZARA_TURN_STALE_SECS", "10")
+    monkeypatch.setenv("ZARA_STAMP_SAME_DAY", "1")  # threshold test; same-day stamps are off by default
     out = _with_age("x", time.time() - 60)
     assert out != "x"
 

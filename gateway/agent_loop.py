@@ -1801,6 +1801,12 @@ def _with_age(text: str, ts: float) -> str:
     age = time.time() - ts
     if age < stale_after:
         return text
+    # 2026-11-06: same-day turns are the live conversation. Stamping them
+    # "2 hours ago" made her treat this afternoon's chat as background and
+    # re-ask "a chat message". Only turns from an earlier day get a stamp.
+    if os.environ.get("ZARA_STAMP_SAME_DAY", "0") != "1" and \
+            time.localtime(ts)[:3] == time.localtime()[:3]:
+        return text
     stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
     return f"[{stamp} \u2014 {_humanise_age(age)}] {text}"
 

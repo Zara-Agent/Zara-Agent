@@ -269,3 +269,15 @@ def test_rate_gate_gives_up_waiting_after_max_wait_instead_of_hanging():
 def test_rate_gate_disabled_with_zero():
     g = N._RateGate(0, 1.0)
     assert asyncio.run(g.wait()) == 0.0
+
+
+# --- history stamps: today's turns read as live, older days stay stamped ------------
+def test_same_day_turns_are_not_stamped_but_older_days_are(monkeypatch):
+    import time as _t
+    monkeypatch.delenv("ZARA_STAMP_SAME_DAY", raising=False)
+    now = _t.time()
+    midnight = _t.mktime(_t.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+    if now - midnight > 2 * 3600 + 60:          # a turn 2 h ago is still today
+        assert AL._with_age("hectic", now - 2 * 3600) == "hectic"
+    assert AL._with_age("old", now - 3 * 86400).startswith("[")
+    assert AL._with_age("fresh", now - 60) == "fresh"
