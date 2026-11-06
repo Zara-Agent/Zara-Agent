@@ -385,6 +385,42 @@ class _Breaker:
 
 BREAKER = _Breaker()
 
+class _RateGate:
+    """Sliding-window limiter for the NVIDIA key (build.nvidia.com free tier is
+    ~40 requests/minute for the whole key). Zara fires ~10 calls in 15 s on a
+    tool turn, so she hit 429 on her own, got banned off the strong model and
+    fell to a weak one. Waiting a few seconds for a slot beats failing over."""
+
+    def __init__(self, per_minute: int, max_wait_s: float) -> None:
+        self.per_minute, self.max_wait_s = per_minute, max_wait_s
+        self._stamps: list[float] = []
+        self._lock = None
+
+    async def wait(self) -> float:
+        import asyncio
+        if self.per_minute <= 0:
+            return 0.0
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        waited = 0.0
+        async with self._lock:
+            while True:
+                now = time.monotonic()
+                self._stamps = [t for t in self._stamps if now - t < 60.0]
+                if len(self._stamps) < self.per_minute:
+                    self._stamps.append(now)
+                    return waited
+                sleep_for = 60.0 - (now - self._stamps[0]) + 0.05
+                if waited + sleep_for > self.max_wait_s:
+                    self._stamps.append(now)   # give up waiting; let upstream decide
+                    return waited
+                await asyncio.sleep(sleep_for)
+                waited += sleep_for
+
+
+NIM_GATE = _RateGate(int(os.environ.get("NIM_RPM", "32")),
+                     float(os.environ.get("NIM_RPM_MAX_WAIT_S", "20")))
+
 _LIFEBOATS = [t.strip() for t in os.environ.get(
     "NIM_LIFEBOATS",
     "nvidia/nemotron-3-ultra-550b-a55b,mistralai/mistral-large-4-1t-a52b,nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b").split(",") if t.strip()]  # probed live w/ tool calls 2026-11-06
@@ -637,6 +673,7 @@ async def _call_nim(body: dict, model: str, timeout_s: int) -> dict:
     for attempt in range(attempts):
         try:
             timeout = aiohttp.ClientTimeout(total=timeout_s)
+            await NIM_GATE.wait()
             async with aiohttp.ClientSession(timeout=timeout) as s:
                 async with s.post(NIM_CHAT_URL, json=payload,
                                   headers=headers) as r:
@@ -731,6 +768,7 @@ async def _open_nim_stream(session, body: dict, model: str):
     headers = {"Authorization": f"Bearer {NIM_API_KEY}",
                "Content-Type": "application/json",
                "Accept": "text/event-stream"}
+    await NIM_GATE.wait()
     resp = await session.post(NIM_CHAT_URL, json=payload, headers=headers)
     if resp.status != 200:
         detail = (await resp.text())[:400]

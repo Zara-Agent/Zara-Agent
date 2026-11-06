@@ -244,3 +244,28 @@ def test_render_rejects_bad_series_and_chapter():
 def test_system_prompt_tells_her_not_to_reask_answered_questions():
     from core.system_prompt import build_system_prompt
     assert "CONTINUITY" in build_system_prompt()
+
+
+# --- nim_shim: client-side rate gate keeps us under the key's rpm -------------------
+def test_rate_gate_allows_a_burst_under_the_limit_without_waiting():
+    g = N._RateGate(5, 5.0)
+
+    async def go():
+        return [await g.wait() for _ in range(5)]
+
+    assert asyncio.run(go()) == [0.0] * 5
+
+
+def test_rate_gate_gives_up_waiting_after_max_wait_instead_of_hanging():
+    g = N._RateGate(2, 0.2)
+
+    async def go():
+        await g.wait(); await g.wait()
+        return await g.wait()          # 3rd would need ~60 s; max_wait is 0.2 s
+
+    assert asyncio.run(go()) == 0.0
+
+
+def test_rate_gate_disabled_with_zero():
+    g = N._RateGate(0, 1.0)
+    assert asyncio.run(g.wait()) == 0.0
