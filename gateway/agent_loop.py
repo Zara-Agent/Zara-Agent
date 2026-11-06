@@ -1071,7 +1071,7 @@ class AgentLoop:
         # user.  This happens when the loop ends on max_tool_rounds with
         # the model's final message still carrying a <tool_call> block.
         final_text = _strip_intimate_tic(final_text)
-        final_text = _strip_emoji_and_baba(final_text)
+        final_text = _strip_emoji_and_baba(final_text, keep_emoji=False)
         stripped = _strip_control_tokens(
             _strip_drip_tic(
             _squash_repeats(
@@ -1145,7 +1145,7 @@ class AgentLoop:
                         "I got an empty reply from the model and did nothing. [unfinished]")
             logger.warning("empty final reply replaced (chat=%s, tools=%s)",
                            getattr(session, "chat_id", "?"), _done)
-        final_text = _strip_emoji_and_baba(stripped)
+        final_text = _strip_emoji_and_baba(stripped, keep_emoji=False)
         final_text = await self.middleware.after_turn(mw_ctx, final_text)
 
         return TurnResult(
@@ -1837,11 +1837,12 @@ _EMOJI_ALL_RE = _re.compile(
 _BABA_RE = _re.compile(r"[,]?\s*\bbaba\b[,.!]?", _re.IGNORECASE)
 
 
-def _strip_emoji_and_baba(text):
-    """Owner banned emoji and 'baba' (2026-11-06). Prompts did not hold; strip in code."""
+def _strip_emoji_and_baba(text, keep_emoji=False):
+    """Owner banned emoji and 'baba' (2026-11-06). Prompts did not hold; strip in code.
+    persona chat keeps her emoji (Owner, 2026-11-06); 'baba' is banned everywhere."""
     if not text:
         return text
-    out = _EMOJI_ALL_RE.sub("", text)
+    out = text if keep_emoji else _EMOJI_ALL_RE.sub("", text)
     out = _BABA_RE.sub("", out)
     out = _re.sub(r"[ \t]{2,}", " ", out)
     out = _re.sub(r" +([,.!?])(?=\s|$)", r"\1", out)

@@ -426,6 +426,8 @@ _LIFEBOATS = [t.strip() for t in os.environ.get(
     "nvidia/nemotron-3-ultra-550b-a55b,mistralai/mistral-large-4-1t-a52b,nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b").split(",") if t.strip()]  # probed live w/ tool calls 2026-11-06
 
 
+
+
 def _attempt_plan(requested: str) -> list[tuple[str, str]]:
     """The ordered (backend, model) attempts for a request, primary first.
 
@@ -451,7 +453,8 @@ def _attempt_plan(requested: str) -> list[tuple[str, str]]:
     # (429/402) plus a retired NIM model left no live rung and Zara fell to the
     # 0.6B local model. These are tried only after everything above fails.
     if FAILOVER and requested not in _NO_FAILOVER:
-        for m in _LIFEBOATS:
+        _boats = list(_LIFEBOATS)
+        for m in _boats:
             if m not in _RETIRED and ("nim", m) not in attempts:
                 attempts.append(("nim", m))
 
