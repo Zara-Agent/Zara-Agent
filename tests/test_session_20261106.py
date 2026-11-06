@@ -281,3 +281,28 @@ def test_same_day_turns_are_not_stamped_but_older_days_are(monkeypatch):
         assert AL._with_age("hectic", now - 2 * 3600) == "hectic"
     assert AL._with_age("old", now - 3 * 86400).startswith("[")
     assert AL._with_age("fresh", now - 60) == "fresh"
+
+
+# --- report delivery: Nova's brief always comes as .md; short chats stay inline ------
+class _FakeClient:
+    def __init__(self):
+        self.msgs, self.files = [], []
+
+    async def send_message(self, chat, text):
+        self.msgs.append(text)
+
+    async def send_file(self, chat, path, caption=""):
+        self.files.append((path, caption))
+
+
+def test_nova_brief_under_threshold_still_gets_a_md():
+    c = _FakeClient()
+    brief = "ML brief. " + ("Finding about a new model release with a link. " * 30)
+    asyncio.run(SAB.deliver_agent_result(c, 1, "ml_intern", brief, "success"))
+    assert c.files and c.files[0][0].endswith(".md")
+
+
+def test_short_reply_from_other_agents_stays_inline():
+    c = _FakeClient()
+    asyncio.run(SAB.deliver_agent_result(c, 1, "coder", "done, 2 files changed", "success"))
+    assert not c.files and c.msgs

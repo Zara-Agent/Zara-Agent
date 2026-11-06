@@ -1384,9 +1384,15 @@ def _builtin_skills() -> list[Skill]:
             # again by deliver_agent_result as "<pet>'s full report", so Owner
             # got the same report twice. Skip the duplicate copy here.
             try:
-                if str(fpath).endswith(".md") and (result.output or "").strip() and \
-                        Path(fpath).read_text(encoding="utf-8", errors="ignore").strip() == (result.output or "").strip():
-                    continue
+                if str(fpath).endswith(".md") and (result.output or "").strip():
+                    import re as _re_md
+                    _n = lambda x: _re_md.sub(r"[\W_]+", " ", x).strip().lower()
+                    _f = _n(Path(fpath).read_text(encoding="utf-8", errors="ignore"))
+                    _o = _n(result.output or "")
+                    # Same report with a header/sources wrapper (Zoya's research_*.md):
+                    # deliver_agent_result already attaches it as "<pet>'s full report".
+                    if _f == _o or (len(_o) > 200 and (_o[:300] in _f or _f[:300] in _o)):
+                        continue
             except Exception:
                 pass
             try:

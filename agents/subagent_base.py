@@ -391,7 +391,10 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
             f"**{pet_name(canonical)}** ({canonical}) {_icon}\n{body[:1500]}"))
     except Exception:
         pass
-    if status == "success" and len(body) > _FILE_DELIVERY_THRESHOLD:
+    # 2026-11-06: Nova's ML brief and Zoya's research are reports Owner keeps,
+    # so they always come with the .md, not only when longer than the threshold.
+    _always_file = canonical in ("ml_intern", "researcher") and len(body) > 600
+    if status == "success" and (len(body) > _FILE_DELIVERY_THRESHOLD or _always_file):
         pet = pet_name(canonical)
         # Inline TL;DR first so the key answer lands in chat (not
         # buried in the file), THEN the full report as a .md attachment
