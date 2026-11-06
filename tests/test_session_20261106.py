@@ -357,3 +357,44 @@ def test_girl_chat_keeps_emoji_but_not_baba():
     assert "\U0001F618" not in AL._strip_emoji_and_baba(t)
 
 
+
+
+# --- ollama: rotate the key pool when the daemon's account is capped --------------------
+class _Ep:
+    def __init__(self, name):
+        self.name, self.url, self.key = name, "https://ollama.example/api/chat", "k-" + name
+
+    def headers(self):
+        return {"Authorization": "Bearer x"}
+
+    def model_for(self, m):
+        return m
+
+
+def test_ollama_rotates_keys_when_daemon_account_is_capped(monkeypatch):
+    calls = []
+
+    async def fake_at(url, headers, body, model, timeout_s):
+        calls.append(url)
+        if url == N.OLLAMA_CHAT_URL:
+            raise N.UpstreamFailure("ollama", model, 429, "weekly usage limit")
+        if len(calls) == 2:
+            raise N.UpstreamFailure("ollama", model, 429, "this key capped too")
+        return {"message": {"content": "hi"}}
+
+    monkeypatch.setattr(N, "_call_ollama_at", fake_at)
+    monkeypatch.setattr(N, "_KEY_EPS", [_Ep("key1"), _Ep("key2")])
+    monkeypatch.setattr(N, "_KEY_COOL", {})
+    out = asyncio.run(N._call_ollama({"messages": []}, "gemma4:31b-cloud", 30))
+    assert out["message"]["content"] == "hi" and len(calls) == 3
+    assert "key1" in N._KEY_COOL and "key2" not in N._KEY_COOL
+
+
+def test_ollama_non_quota_error_does_not_rotate(monkeypatch):
+    async def fake_at(url, headers, body, model, timeout_s):
+        raise N.UpstreamFailure("ollama", model, 500, "boom")
+
+    monkeypatch.setattr(N, "_call_ollama_at", fake_at)
+    monkeypatch.setattr(N, "_KEY_EPS", [_Ep("key1")])
+    with pytest.raises(N.UpstreamFailure):
+        asyncio.run(N._call_ollama({"messages": []}, "m", 30))

@@ -708,7 +708,7 @@ async def _call_nim(body: dict, model: str, timeout_s: int) -> dict:
     return nim_to_ollama(data, model, time.perf_counter_ns() - started)
 
 
-async def _call_ollama(body: dict, model: str, timeout_s: int) -> dict:
+async def _call_ollama_at(url: str, headers: dict, body: dict, model: str, timeout_s: int) -> dict:
     """Non-streaming Ollama call. Returns Ollama's dict as-is.
 
     Retries a 5xx once, matching _call_nim. The asymmetry was a real hole:
@@ -724,7 +724,7 @@ async def _call_ollama(body: dict, model: str, timeout_s: int) -> dict:
         try:
             timeout = aiohttp.ClientTimeout(total=timeout_s)
             async with aiohttp.ClientSession(timeout=timeout) as s:
-                async with s.post(OLLAMA_CHAT_URL, json=payload) as r:
+                async with s.post(url, json=payload, headers=headers or None) as r:
                     text = await r.text()
                     if r.status != 200:
                         raise UpstreamFailure("ollama", model, r.status,
@@ -780,16 +780,80 @@ async def _open_nim_stream(session, body: dict, model: str):
     return resp
 
 
-async def _open_ollama_stream(session, body: dict, model: str):
+# 2026-11-07: the Pi's daemon is signed in to ONE ollama.com account. When that
+# account hit its weekly cap, every request fell to NVIDIA although five other
+# keys in ollama_keys still had quota. On a quota/auth refusal from the daemon,
+# rotate through the key pool before giving up on Ollama.
+_OLLAMA_QUOTA = (401, 402, 403, 429)
+_KEY_EPS = None
+_KEY_COOL: dict = {}
+
+
+def _ollama_key_endpoints():
+    global _KEY_EPS
+    if _KEY_EPS is None:
+        try:
+            import ollama_pool as _P
+            _KEY_EPS = [e for e in _P.OllamaPool.from_env(OLLAMA_CHAT_URL).endpoints if e.key]
+        except Exception as e:  # noqa: BLE001
+            LOG.warning("ollama key pool unavailable: %s", type(e).__name__)
+            _KEY_EPS = []
+    now = time.monotonic()
+    return [e for e in _KEY_EPS if _KEY_COOL.get(e.name, 0) <= now]
+
+
+def _cool_key(ep, status: int) -> None:
+    _KEY_COOL[ep.name] = time.monotonic() + (3600 if status == 429 else 900)
+
+
+async def _call_ollama(body: dict, model: str, timeout_s: int) -> dict:
+    try:
+        return await _call_ollama_at(OLLAMA_CHAT_URL, {}, body, model, timeout_s)
+    except UpstreamFailure as e:
+        if e.status not in _OLLAMA_QUOTA:
+            raise
+        last = e
+    for ep in _ollama_key_endpoints():
+        try:
+            data = await _call_ollama_at(ep.url, ep.headers(), body, ep.model_for(model), timeout_s)
+            LOG.info("ollama %s served via %s (daemon account quota-blocked)", model, ep.name)
+            return data
+        except UpstreamFailure as e2:
+            if e2.status in _OLLAMA_QUOTA:
+                _cool_key(ep, e2.status)
+            last = e2
+    raise last
+
+
+async def _open_ollama_stream_at(session, url: str, headers: dict, body: dict, model: str):
     payload = dict(body)
     payload["model"] = model
     payload["stream"] = True
-    resp = await session.post(OLLAMA_CHAT_URL, json=payload)
+    resp = await session.post(url, json=payload, headers=headers or None)
     if resp.status != 200:
         detail = (await resp.text())[:400]
         resp.release()
         raise UpstreamFailure("ollama", model, resp.status, detail)
     return resp
+
+
+async def _open_ollama_stream(session, body: dict, model: str):
+    try:
+        return await _open_ollama_stream_at(session, OLLAMA_CHAT_URL, {}, body, model)
+    except UpstreamFailure as e:
+        if e.status not in _OLLAMA_QUOTA:
+            raise
+        last = e
+    for ep in _ollama_key_endpoints():
+        try:
+            resp = await _open_ollama_stream_at(session, ep.url, ep.headers(), body, ep.model_for(model))
+            LOG.info("ollama %s streaming via %s (daemon account quota-blocked)", model, ep.name)
+            return resp
+        except UpstreamFailure as e2:
+            if e2.status in _OLLAMA_QUOTA:
+                _cool_key(ep, e2.status)
+            last = e2
+    raise last
 
 
 async def _pump_nim_sse(upstream, out: web.StreamResponse, model: str):
