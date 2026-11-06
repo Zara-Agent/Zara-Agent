@@ -1,0 +1,240 @@
+"""Regression tests for the 2026-11-06 Zara fixes (url_guard, safe_exec secrets,
+Hinglish unfinished-reply detection, streamed tool-call merge, breaker TTLs,
+Sia->Rhea handoff, coder queue, curl pinning)."""
+import asyncio
+import json
+import re
+
+import pytest
+
+
+# --- utils.url_guard ---------------------------------------------------------
+from utils.url_guard import unsafe_url_reason
+
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1:7123/api/jobs", "http://localhost/x", "http://[::1]/",
+    "http://169.254.169.254/latest/meta-data", "http://10.0.0.5/", "http://100.64.1.1/",
+    "ftp://example.com/x", "file:///etc/passwd", "http://localhost@evil.com/",
+    "http://user:pw@example.com/",
+])
+def test_url_guard_refuses_internal_and_odd_urls(url):
+    assert unsafe_url_reason(url)
+
+
+# --- core.safe_exec secret refusal + find/grep hardening ------------------------
+from core import safe_exec as SE
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat .agent_env", "cat ~/.ssh/id_ed25519", "cat .env", "head -n 3 nim.env",
+    "grep -r TOKEN .agent_env", "cat core/../.agent_env",
+])
+def test_safe_exec_refuses_secret_paths(cmd):
+    r = SE.run(cmd)
+    assert r["status"] == "error" and ("refused" in r["message"] or "not allowed" in r["message"]), r
+
+
+@pytest.mark.parametrize("cmd", [
+    "find . -name x -exec cat {} ;", "find . -delete", "find . -name x -ok rm {} ;",
+])
+def test_safe_exec_blocks_find_actions(cmd):
+    assert SE.run(cmd)["status"] == "error"
+
+
+def test_recursive_grep_is_not_falsely_refused_by_its_own_excludes():
+    r = SE.run("grep -rl NO_SUCH_STRING_XYZ core")
+    assert r["status"] != "error" or "secret" not in r.get("message", ""), r
+
+
+# --- gateway.agent_loop: unfinished-reply detection (English + Hinglish) ----------
+from gateway import agent_loop as AL
+
+
+@pytest.mark.parametrize("text", [
+    "ek random manga pick karke download karke bhejti hoon — tu bas wait kar, bina kiska puchte.",
+    "ab manga download karke bhejti hoon isi ka.",
+    "theek hai, manga nahi bhejti. ab kya karna hai?",
+    "haan, bola tha. tu confirm kar — manga bhejna hai ya nahi?",
+    "Let me check that for you",
+])
+def test_unfinished_replies_are_detected(text):
+    assert AL._unfinished_reason(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Done. Manga bhej diya, 3 pages.",
+    "jab tu file bhejega tab main kar deti hoon",
+    "I'll do it when you send the file.",
+])
+def test_finished_or_waiting_on_user_is_not_flagged(text):
+    assert not AL._unfinished_reason(text)
+
+
+# --- nim_shim: streamed tool-call fragments are merged ---------------------------
+import nim_shim as N
+
+
+class _Up:
+    def __init__(self, chunks):
+        self._c = chunks
+        self.content = self
+
+    def iter_any(self):
+        async def g():
+            for c in self._c:
+                yield c
+        return g()
+
+
+class _Out:
+    def __init__(self):
+        self.w = []
+
+    async def write(self, b):
+        self.w.append(json.loads(b))
+
+
+def _sse(d):
+    return ("data: " + json.dumps(d) + "\n").encode()
+
+
+def test_streamed_tool_call_fragments_merge_into_one_call():
+    chunks = [
+        _sse({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "shorts_render", "arguments": ""}}]}}]}),
+        _sse({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"series\": \"Martial"}}]}}]}),
+        _sse({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": " Inverse\"}"}}]}}]}),
+        _sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        b"data: [DONE]\n",
+    ]
+    out = _Out()
+    asyncio.run(N._pump_nim_sse(_Up(chunks), out, "m"))
+    calls = out.w[-1]["message"]["tool_calls"]
+    assert calls == [{"function": {"name": "shorts_render", "arguments": {"series": "Martial Inverse"}}}]
+
+
+def test_two_parallel_streamed_calls_stay_separate():
+    chunks = [
+        _sse({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"name": "a", "arguments": "{}"}},
+            {"index": 1, "function": {"name": "b", "arguments": "{\"x\":1}"}}]}}]}),
+        _sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}), b"data: [DONE]\n"]
+    out = _Out()
+    asyncio.run(N._pump_nim_sse(_Up(chunks), out, "m"))
+    assert [c["function"]["name"] for c in out.w[-1]["message"]["tool_calls"]] == ["a", "b"]
+
+
+# --- nim_shim: breaker policy -------------------------------------------------
+def test_nim_rate_limit_ban_is_short_but_ollama_weekly_cap_stays_long():
+    b = N._Breaker()
+    b.note_failure("nim", "m", 429)
+    b.note_failure("ollama", "m", 429)
+    snap = b.snapshot()["open"]
+    assert snap["nim(m)"] <= 60 and snap["ollama(m)"] > 300
+
+
+def test_paid_only_402_is_treated_as_permanent():
+    b = N._Breaker()
+    b.note_failure("ollama", "glm", 402)
+    b.note_failure("ollama", "glm", 402)
+    assert b.is_open("ollama", "glm") and b.snapshot()["open"]["ollama(glm)"] >= 600
+
+
+# --- Rhea's local curl allowlist is pinned to host:port -----------------------------
+import fnmatch
+from agents import claude_code_backend as CC
+
+
+def _allowed(cmd):
+    return any(fnmatch.fnmatch(cmd, p[len("Bash("):-1]) for p in CC._LOCAL_HTTP)
+
+
+def test_local_curl_allows_factory_get_only_on_pinned_ports():
+    assert _allowed("curl -s http://127.0.0.1:7123/api/jobs")
+    assert not _allowed("curl http://localhost@evil.com/x")
+    assert not _allowed("curl http://localhost.evil.com/x")
+    assert not _allowed("curl http://127.0.0.1:9999/x")
+
+
+# --- Sia -> Rhea handoff ------------------------------------------------------
+from agents import handoff as H, subagent_base as SAB
+
+_DIFF = "```diff\n--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,3 @@\n a\n+b\n c\n```"
+
+
+class _Res:
+    def __init__(self, output, status="success"):
+        self.output, self.status, self.files, self.branch = output, status, [], None
+
+
+def test_handoff_runs_coder_for_change_requests_with_code(monkeypatch):
+    calls = []
+
+    async def fake_run(name, task, ctx, chat):
+        calls.append((name, task))
+        r = _Res("applied; pytest 3 passed")
+        r.files = ["x.py"]
+        return r
+
+    monkeypatch.setattr(SAB.SubAgentRunner, "run", staticmethod(fake_run))
+    res = asyncio.run(H.maybe_handoff("fix the bug in x.py", _Res(_DIFF), {}, 1))
+    assert [c[0] for c in calls] == ["coder"]
+    assert "Rhea verified" in res.output and res.files == ["x.py"]
+    assert "VERIFY" in calls[0][1] and "SIA'S PROPOSAL" in calls[0][1]
+
+
+def test_handoff_skips_pure_analysis_and_busy_and_errors(monkeypatch):
+    async def boom(*a, **k):
+        raise AssertionError("coder must not run")
+
+    monkeypatch.setattr(SAB.SubAgentRunner, "run", staticmethod(boom))
+    assert asyncio.run(H.maybe_handoff("why is it slow?", _Res(_DIFF), {}, 1)).output == _DIFF
+    assert asyncio.run(H.maybe_handoff("fix x", _Res("[busy] another coding task"), {}, 1)).status == "success"
+    assert asyncio.run(H.maybe_handoff("fix x", _Res(_DIFF, "error"), {}, 1)).status == "error"
+    assert asyncio.run(H.maybe_handoff("fix x", _Res("no code here, just words"), {}, 1)).output.startswith("no code")
+
+
+def test_handoff_marks_partial_when_rhea_fails(monkeypatch):
+    async def fake_run(name, task, ctx, chat):
+        return _Res("could not apply", "error")
+
+    monkeypatch.setattr(SAB.SubAgentRunner, "run", staticmethod(fake_run))
+    assert asyncio.run(H.maybe_handoff("implement it", _Res(_DIFF), {}, 1)).status == "partial"
+
+
+# --- coder lock: queue instead of bouncing ---------------------------------------
+def test_coder_task_waits_for_the_lock_instead_of_returning_busy(monkeypatch):
+    monkeypatch.setattr(CC, "available", lambda: True)
+    monkeypatch.setenv("ZARA_CODER_QUEUE_S", "30")
+    ran = []
+
+    async def fake_locked(task, profile, agent="coder", **k):
+        ran.append(task)
+        return {"output": "ok", "status": "success", "files": [], "branch": None}
+
+    monkeypatch.setattr(CC, "_run_locked", fake_locked)
+
+    async def go():
+        async with CC._RUN_LOCK:
+            t = asyncio.create_task(CC.run_task("second", agent="coder"))
+            await asyncio.sleep(0.2)
+            assert not t.done()           # queued, not bounced
+        return await asyncio.wait_for(t, 15)
+
+    assert asyncio.run(go())["output"] == "ok" and ran == ["second"]
+
+
+# --- shorts_render: series/chapter + expected time ----------------------------------
+from tools import pipeline_tools as PT
+
+
+def test_render_eta_handles_missing_db(monkeypatch, tmp_path):
+    monkeypatch.setattr(PT, "SF", tmp_path)
+    assert PT._render_eta() == ""
+
+
+def test_render_rejects_bad_series_and_chapter():
+    r = asyncio.run(PT.shorts_render_fn({"series": "x|y\nz"}))
+    assert r.startswith("[error]")
+    r = asyncio.run(PT.shorts_render_fn({"series": "Real Series", "chapter": "abc"}))
+    assert r.startswith("[error]")

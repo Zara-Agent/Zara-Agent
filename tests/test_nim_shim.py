@@ -40,12 +40,16 @@ def test_every_production_model_has_a_partner_both_ways():
     """The user's requirement: bidirectional failover for every agent. A role
     with a one-way lifeboat is the bug this test exists to catch."""
     for nim_id, ollama_tag in S._PAIRS:
+        if nim_id in S._RETIRED or ollama_tag in S._RETIRED:
+            continue  # retired rungs are never used, so they need no partner
         assert S.partner_of(nim_id), f"{nim_id} has no Ollama lifeboat"
         assert S.partner_of(ollama_tag), f"{ollama_tag} has no NIM lifeboat"
 
 
 def test_partner_is_on_the_opposite_backend():
     for nim_id, ollama_tag in S._PAIRS:
+        if nim_id in S._RETIRED or ollama_tag in S._RETIRED:
+            continue
         assert not S.is_nim_model(S.partner_of(nim_id))
         assert S.is_nim_model(S.partner_of(ollama_tag))
 
@@ -201,7 +205,7 @@ def _body(model):
 def test_nim_primary_is_used_when_healthy(monkeypatch):
     _install(monkeypatch, nim="from-nim", ollama="from-ollama")
     r = _run(S.handle_chat(_FakeRequest(
-        _body("nvidia/nemotron-3-super-120b-a12b"))))
+        _body("nvidia/nemotron-3-ultra-550b-a55b"))))  # super-120b is retired (404)
     assert json.loads(r.body)["_backend"] == "nim"
 
 

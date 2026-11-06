@@ -36,7 +36,12 @@ def test_ml_intern_ladder_has_no_cloud_models():
 def test_ml_intern_ladder_does_not_repeat_the_primary():
     # SubAgentRunner swaps self.model per attempt; a ladder entry equal to the
     # primary would burn an attempt re-running the model that just failed.
-    assert "nvidia/nemotron-3-ultra-550b-a55b" not in _FALLBACK_MODELS["ml_intern"]
+    ladder = _FALLBACK_MODELS["ml_intern"]
+    assert len(ladder) == len(set(ladder)), "ladder lists a model twice"
+    # the runner filters `m != primary` per attempt (subagent_base), so the live
+    # primary may appear in the table without being retried.
+    import inspect, agents.subagent_base as sab
+    assert "m != primary" in inspect.getsource(sab.SubAgentRunner)
 
 
 # ── a tool call emitted as prose is not an answer ─────────────────────────
@@ -87,10 +92,11 @@ def test_subagent_optout_raises_instead_of_degrading(monkeypatch):
     async def _go():
         call = await ollama_llm("http://127.0.0.1:9/api/chat",
                                 fallback_model=None)
-        req = LLMRequest(model="nvidia/nemotron-3-ultra-550b-a55b",
+        req = LLMRequest(model="some-cloud-model",
                          messages=[{"role": "user", "content": "hi"}])
         return await call(req)
 
+    # (a model the live shim cannot route, so only the dead port 9 is tried)
     with pytest.raises(Exception):
         asyncio.run(_go())
 

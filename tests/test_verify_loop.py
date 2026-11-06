@@ -107,7 +107,7 @@ def _run_task_with(scripted_loop, monkeypatched=None):
     import gateway.session as sesmod
     import gateway.skill as skmod
 
-    async def _fake_llm(url): return object()
+    async def _fake_llm(url, **kw): return object()
     orig = {
         "llm": gwmod.ollama_llm,
         "AL": almod.AgentLoop,
