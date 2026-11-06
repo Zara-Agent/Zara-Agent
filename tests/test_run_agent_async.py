@@ -84,7 +84,7 @@ def _install_fake_subagents(monkey_result=None, *, delay=0.0, raises=False):
     # it the background job raises AttributeError and every delivery
     # assertion in this file fails with an empty inbox.
     async def deliver_agent_result(client, chat_id, canonical,
-                                   output, status="success"):
+                                   output, status="success", **_kw):
         if client is None or not chat_id:
             return
         await client.send_message(

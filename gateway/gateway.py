@@ -1379,6 +1379,7 @@ def _builtin_skills() -> list[Skill]:
         # (Telegram blocked, file too big) or he's reading this in the PWA;
         # a tap downloads the file to his device.
         link_lines: list[str] = []
+        own_report = False
         for fpath in (result.files or []):
             # 2026-11-06: a .md that IS the text output (Zoya's report) is sent
             # again by deliver_agent_result as "<pet>'s full report", so Owner
@@ -1392,7 +1393,7 @@ def _builtin_skills() -> list[Skill]:
                     # Same report with a header/sources wrapper (Zoya's research_*.md):
                     # deliver_agent_result already attaches it as "<pet>'s full report".
                     if _f == _o or (len(_o) > 200 and (_o[:300] in _f or _f[:300] in _o)):
-                        continue
+                        own_report = True   # Owner: keep the agent's own research_*.md, not a second copy
             except Exception:
                 pass
             try:
@@ -1431,7 +1432,8 @@ def _builtin_skills() -> list[Skill]:
         # results land as a .md file attachment instead of a scroll of
         # chunked messages.
         await sab.deliver_agent_result(
-            client, chat_id, canonical, body, result.status)
+            client, chat_id, canonical, body, result.status,
+            attach=not own_report)
 
     async def queue_task_fn(args, *, ctx):
         """Add a task to the persistent team queue (core.team_tasks)."""

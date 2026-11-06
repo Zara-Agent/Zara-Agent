@@ -102,7 +102,7 @@ def _install_fake_subagents():
     # and that is how the regression survived. Keep this in step with
     # agents.subagent_base.deliver_agent_result.
     async def deliver_agent_result(client, chat_id, canonical, output,
-                                   status="success"):
+                                   status="success", **_kw):
         if client is None or not chat_id:
             return
         await client.send_message(

@@ -295,7 +295,8 @@ class _FakeClient:
         self.files.append((path, caption))
 
 
-def test_nova_brief_under_threshold_still_gets_a_md():
+def test_nova_brief_under_threshold_still_gets_a_md(monkeypatch, tmp_path):
+    monkeypatch.setattr(SAB, "_LAST_BRIEF", tmp_path / "last.txt")
     c = _FakeClient()
     brief = "ML brief. " + ("Finding about a new model release with a link. " * 30)
     asyncio.run(SAB.deliver_agent_result(c, 1, "ml_intern", brief, "success"))
@@ -306,3 +307,44 @@ def test_short_reply_from_other_agents_stays_inline():
     c = _FakeClient()
     asyncio.run(SAB.deliver_agent_result(c, 1, "coder", "done, 2 files changed", "success"))
     assert not c.files and c.msgs
+
+
+# --- Nova: always a file, but not for "nothing new" or a repeat of the last brief -----
+def test_nova_brief_file_then_repeat_is_skipped(monkeypatch, tmp_path):
+    monkeypatch.setattr(SAB, "_LAST_BRIEF", tmp_path / "last.txt")
+    brief = "ML brief: three new model releases and one benchmark. " * 4
+    c = _FakeClient(); asyncio.run(SAB.deliver_agent_result(c, 1, "ml_intern", brief, "success"))
+    assert c.files and c.files[0][0].endswith(".md")
+    c2 = _FakeClient(); asyncio.run(SAB.deliver_agent_result(c2, 1, "ml_intern", brief + " ", "success"))
+    assert not c2.files and "no new" in c2.msgs[0].lower()
+
+
+def test_nova_nothing_new_gets_no_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(SAB, "_LAST_BRIEF", tmp_path / "last.txt")
+    c = _FakeClient()
+    asyncio.run(SAB.deliver_agent_result(c, 1, "ml_intern", "No new ML papers or releases today.", "success"))
+    assert not c.files
+
+
+def test_short_nova_brief_still_a_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(SAB, "_LAST_BRIEF", tmp_path / "last.txt")
+    c = _FakeClient()
+    asyncio.run(SAB.deliver_agent_result(c, 1, "ml_intern", "One release: Kyutai shipped pocket-tts v2.", "success"))
+    assert c.files
+
+
+def test_researcher_with_own_md_gets_tldr_only():
+    c = _FakeClient()
+    asyncio.run(SAB.deliver_agent_result(c, 1, "researcher", "Finding. " * 200, "success", attach=False))
+    assert not c.files and c.msgs and "file above" in c.msgs[-1]
+
+
+# --- same-report detection (Zoya's research_*.md vs her reply) ----------------------
+def test_is_same_report_matches_wrapped_copy(tmp_path):
+    body = "OpenAI released a cyber model. Apple launched five products. " * 10
+    f = tmp_path / "research_x.md"
+    f.write_text("# Research: x\n\n" + body + "\n\n## Sources\n- https://example.com\n")
+    assert SAB.is_same_report(f, body)
+    g = tmp_path / "other.md"; g.write_text("A totally different document about cooking pasta. " * 10)
+    assert not SAB.is_same_report(g, body)
+    assert not SAB.is_same_report(tmp_path / "chart.png", body)

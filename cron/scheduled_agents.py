@@ -307,6 +307,8 @@ async def _run_and_deliver(item: dict) -> None:
         logger.warning(
             f"scheduled_agents: no telethon/chat to deliver {item.get('id')}")
         return
+    from agents.subagent_base import is_same_report as _same
+    own_report = any(_same(f, _out) for f in (getattr(result, "files", None) or []))
     for fpath in (getattr(result, "files", None) or []):
         try:
             await telethon_client.send_file(int(chat_id), fpath)
@@ -322,7 +324,8 @@ async def _run_and_deliver(item: dict) -> None:
     # and nothing arrived".
     try:
         await deliver_agent_result(
-            telethon_client, int(chat_id), agent, _out, _status)
+            telethon_client, int(chat_id), agent, _out, _status,
+            attach=not own_report)   # Owner: keep only the agent's own report .md
         logger.info(
             "scheduled_agents: DELIVERED %s (%d chars) to chat %s",
             agent, len(_out), chat_id)

@@ -1,3 +1,4 @@
+from pathlib import Path
 import logging
 import os
 import re
@@ -368,8 +369,39 @@ def _tldr(body: str, max_chars: int = 700) -> str:
     return b[:max_chars].rstrip() + "\u2026"
 
 
+_LAST_BRIEF = Path.home() / ".agent_data" / "last_ml_brief.txt"
+_NOTHING_NEW_RE = re.compile(r"\b(no new|nothing new|no fresh|no notable|no significant new|koi naya nahi)\b", re.I)
+
+
+def _brief_is_stale(body: str) -> bool:
+    """True when Nova's brief has nothing new: it says so, or it repeats the last one."""
+    import difflib
+    head = body[:600]
+    if _NOTHING_NEW_RE.search(head) and len(body) < 1500:
+        return True
+    try:
+        last = _LAST_BRIEF.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    norm = lambda x: re.sub(r"[\W_]+", " ", x).lower().strip()[:4000]
+    return difflib.SequenceMatcher(None, norm(last), norm(body)).ratio() >= 0.85
+
+
+def is_same_report(path, output: str) -> bool:
+    """True when an agent's .md file is its text reply wrapped in a header/sources."""
+    try:
+        if not str(path).endswith(".md") or not (output or "").strip():
+            return False
+        n = lambda x: re.sub(r"[\W_]+", " ", x).strip().lower()
+        f, o = n(Path(path).read_text(encoding="utf-8", errors="ignore")), n(output)
+        return f == o or (len(o) > 200 and (o[:300] in f or f[:300] in o))
+    except Exception:
+        return False
+
+
 async def deliver_agent_result(client, chat_id: int, canonical: str,
-                               output: str, status: str = "success") -> None:
+                               output: str, status: str = "success",
+                               attach: bool = True) -> None:
     """Deliver a finished sub-agent's text result to Telegram.
 
     Short and mid-length results (<=4000 chars) and any error go as normal
@@ -393,7 +425,34 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
         pass
     # 2026-11-06: Nova's ML brief and Zoya's research are reports Owner keeps,
     # so they always come with the .md, not only when longer than the threshold.
-    _always_file = canonical in ("ml_intern", "researcher") and len(body) > 600
+    # 2026-11-06 (Owner): Nova's ML brief ALWAYS comes as a .md -- unless there is
+    # nothing new or it repeats the last brief, then one short line and no file.
+    if status == "success" and canonical == "ml_intern" and body:
+        if _brief_is_stale(body):
+            try:
+                await client.send_message(chat_id, "Nova: no new ML/AI findings since the last brief.")
+            except Exception:
+                logger.warning("deliver_agent_result: stale-brief note failed")
+            return
+        try:
+            _LAST_BRIEF.parent.mkdir(parents=True, exist_ok=True)
+            _LAST_BRIEF.write_text(body, encoding="utf-8")
+        except OSError:
+            pass
+    _always_file = canonical == "ml_intern" or (canonical == "researcher" and len(body) > 600)
+    if status == "success" and not attach and len(body) > 600:
+        # The agent's own report .md was already sent (Zoya's research_*.md):
+        # just the TL;DR here, no second copy.
+        pet = pet_name(canonical)
+        tldr = _tldr(body)
+        intro = _AGENT_INTRO_TEMPLATES.get(canonical, "{pet}'s done 👇").format(pet=pet)
+        for chunk in _chunks(f"{intro}\n\n{tldr}\n\n📄 Full report is the file above." if tldr
+                             else f"{intro}\n\n📄 Full report is the file above."):
+            try:
+                await client.send_message(chat_id, chunk)
+            except Exception:
+                logger.warning("deliver_agent_result: TL;DR send failed")
+        return
     if status == "success" and (len(body) > _FILE_DELIVERY_THRESHOLD or _always_file):
         pet = pet_name(canonical)
         # Inline TL;DR first so the key answer lands in chat (not
