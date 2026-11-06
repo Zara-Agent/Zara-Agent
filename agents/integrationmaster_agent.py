@@ -1,52 +1,63 @@
-"""
-integrationmaster_agent.py — Dynamically generated sub-agent
-"""
-import asyncio
-import json
-import logging
-import re
-from datetime import datetime
-from pathlib import Path
-from typing import Dict, List, Optional
+"""Integration status sub-agent (rebuilt 2026-11-06).
 
-from core.config import DATA_DIR
+The previous version returned the same hard-coded 'roadmap' text for every
+task. This one only reports what it actually checked on this machine."""
+import asyncio
+import logging
+import os
+import shutil
+import subprocess
+from typing import Dict, Optional
+
 from agents.subagent_base import BaseSubAgent, SubAgentResult, register
 
 logger = logging.getLogger(__name__)
+REPO = "/opt/zara"
+
+
+def _run(argv, timeout=20):
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or p.stderr).strip()
+    except Exception as e:  # noqa: BLE001
+        return -1, f"{type(e).__name__}: {e}"
+
+
+def _checks() -> list:
+    rows = []
+    # GitHub
+    code, out = _run(["git", "-C", REPO, "remote", "get-url", "origin"])
+    rows.append(("GitHub remote", code == 0, out[:120]))
+    code, out = _run(["git", "-C", REPO, "ls-remote", "--heads", "origin"], timeout=30)
+    rows.append(("GitHub reachable (git ls-remote)", code == 0,
+                 f"{len(out.splitlines())} branches" if code == 0 else out[:160]))
+    gh = shutil.which("gh")
+    rows.append(("gh CLI installed", bool(gh), gh or "not installed"))
+    rows.append(("GITHUB_TOKEN set", bool(os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")), "env"))
+    # WhatsApp
+    wa = shutil.which("whatsapp") or shutil.which("whatsapp-cli")
+    rows.append(("WhatsApp CLI installed", bool(wa), wa or "not installed"))
+    keys = [k for k in os.environ if k.startswith(("WHATSAPP", "WA_"))]
+    rows.append(("WhatsApp API env vars", bool(keys), ", ".join(sorted(keys)) or "none"))
+    return rows
+
 
 class IntegrationmasterAgent(BaseSubAgent):
     name = "integrationmaster"
-    description = "Integration Expert for WhatsApp and GitHub"
-    system_prompt = "You are an expert software architect specializing in API integrations. Your goal is to provide a concrete, technical roadmap to port Zara's capabilities to WhatsApp and GitHub."
+    description = ("Checks the REAL status of Zara's GitHub and WhatsApp integrations on "
+                   "this machine (installed tools, remotes, reachability, env). Read-only.")
+    system_prompt = "Report only what the checks show."
 
-    async def run_task(
-        self, task: str, context: Optional[Dict] = None, chat_id: Optional[int] = None
-    ) -> SubAgentResult:
-        output = (
-            "📋 **WhatsApp & GitHub Integration Roadmap**\n\n"
-            "Here is the concrete technical architecture to integrate Zara with WhatsApp and GitHub:\n\n"
-            "### 1. WhatsApp Personal Account Integration via `whatsapp-cli`\n"
-            "- **CLI Choice:** We will use **`eddmann/whatsapp-cli`** (Go-based, highly efficient).\n"
-            "- **Login & Device Pairing:**\n"
-            "  - Run `whatsapp login` inside a Termux session. It prints a terminal-based QR code.\n"
-            "  - Scan the QR code with WhatsApp on your phone under 'Linked Devices' to authenticate.\n"
-            "- **Real-time Daemon (`sync --follow`):**\n"
-            "  - Run `whatsapp sync --follow` in a persistent tmux pane (`zara-whatsapp-sync`). This continuously syncs incoming messages to a local SQLite database.\n"
-            "- **Python Dispatcher Bridge:**\n"
-            "  - We will deploy a lightweight Python bridge daemon that polls the local SQLite database for new rows or tails the message event logs.\n"
-            "  - When a new message arrives, it routes it straight to Zara's standard LLM pipeline.\n"
-            "  - To reply, it invokes the CLI command:\n"
-            "    `whatsapp send --chat <sender_jid> \"<text>\"`\n\n"
-            "### 2. Zero-Ban Risk Alternative (WhatsApp Business Cloud API)\n"
-            "- **Framework:** Use **`PyWa`** (Python framework for the official WhatsApp Business Cloud API).\n"
-            "- **Webhook:** Connects via a webhook hosted on our FastAPI/Flask dashboard server (`zara-server` on port 8080).\n"
-            "- **Security:** Zero risk of phone number bans and provides complete stability.\n\n"
-            "### 3. GitHub Automation and CLI Integration\n"
-            "- **Tool:** Use the official **GitHub CLI (`gh`)** or the Python library **`PyGithub`**.\n"
-            "- **Capability:** Authorize using `gh auth login`. Allows Zara to automatically pull issues, comment on pull requests, read repository files, and push code changes directly."
-        )
-        return SubAgentResult(status="ok", output=output)
+    async def run_task(self, task: str, context: Optional[Dict] = None,
+                       chat_id: Optional[int] = None) -> SubAgentResult:
+        rows = await asyncio.get_event_loop().run_in_executor(None, _checks)
+        lines = ["Integration status (checked live on the Pi):"]
+        for name, ok, detail in rows:
+            lines.append(f"- {'OK ' if ok else 'NO '} {name}: {detail}")
+        missing = [n for n, ok, _ in rows if not ok]
+        lines.append("")
+        lines.append("Not set up: " + ", ".join(missing) if missing else "Everything checked is set up.")
+        return SubAgentResult(output="\n".join(lines), status="success", tool_calls=len(rows))
 
-# Register the sub-agent
-_agent_instance = IntegrationmasterAgent()
-register(_agent_instance)
+
+register(IntegrationmasterAgent())

@@ -129,7 +129,7 @@ def _split_welded_name(name: str) -> tuple[str, dict | None]:
     start, end = tail.find("{"), tail.rfind("}")
     if start != -1 and end > start:
         try:
-            obj = json.loads(tail[start:end + 1])
+            obj = json.loads(tail[start:end + 1], strict=False)
             if isinstance(obj, dict):
                 return clean, obj
         except Exception:
@@ -139,7 +139,7 @@ def _split_welded_name(name: str) -> tuple[str, dict | None]:
     out: dict[str, Any] = {}
     for k, v in _KV_RX.findall(tail):
         try:
-            out[k] = json.loads(v)
+            out[k] = json.loads(v, strict=False)
         except Exception:
             out[k] = v.strip('"')
     # The last value is often left unterminated, because the weld happened
@@ -171,7 +171,7 @@ def _coerce_args(args: Any) -> tuple[dict, str | None]:
         if not s:
             return {}, None
         try:
-            parsed = json.loads(s)
+            parsed = json.loads(s, strict=False)
         except json.JSONDecodeError:
             # Non-JSON string arg — keep it under a generic key rather
             # than dropping it, so a single-string tool still works.
@@ -220,7 +220,7 @@ def _call_from_dict(obj: Any, raw: str, _depth: int = 0) -> ToolCall | None:
     # Depth-capped so a pathologically nested payload can't recurse away.
     if _depth < 3 and name.lstrip().startswith("{"):
         try:
-            inner = json.loads(name)
+            inner = json.loads(name, strict=False)
         except Exception:
             inner = None
         if isinstance(inner, dict):
@@ -288,7 +288,7 @@ def _try_parse_call_body(body: str) -> ToolCall | None:
         body = fence_match.group(1).strip()
 
     try:
-        obj = json.loads(body)
+        obj = json.loads(body, strict=False)
     except json.JSONDecodeError as e:
         return ToolCall(name="", arguments={}, raw=body, ok=False, error=f"invalid JSON: {e}")
 
@@ -325,7 +325,7 @@ def _try_parse_portable_body(text: str, calls: list[ToolCall]) -> str:
     for m in matches:
         body = m.group(1).strip()
         try:
-            obj = json.loads(body)
+            obj = json.loads(body, strict=False)
         except Exception:
             continue
         # Only treat a fence as a tool call if it normalizes to one —
@@ -349,7 +349,7 @@ def _try_parse_bare_json(text: str, calls: list[ToolCall]) -> str:
     if not (is_obj or is_arr):
         return text
     try:
-        obj = json.loads(stripped)
+        obj = json.loads(stripped, strict=False)
     except json.JSONDecodeError:
         return text
     found = [c for c in _calls_from_obj(obj, stripped) if c.ok]
@@ -381,7 +381,7 @@ def _try_parse_python_tag(text: str, calls: list[ToolCall]) -> str:
         if not body:
             continue
         try:
-            obj = json.loads(body)
+            obj = json.loads(body, strict=False)
         except Exception:
             continue
         found = [c for c in _calls_from_obj(obj, body) if c.ok]
@@ -401,7 +401,7 @@ def _try_parse_function_xml(text: str, calls: list[ToolCall]) -> str:
         args: dict = {}
         if body:
             try:
-                parsed = json.loads(body)
+                parsed = json.loads(body, strict=False)
             except Exception:
                 parsed = None
             if isinstance(parsed, dict):
@@ -446,7 +446,7 @@ def _try_parse_flat_call(text: str, calls: list[ToolCall]) -> str:
         return ""
     args, err = None, None
     try:
-        args = json.loads(body)
+        args = json.loads(body, strict=False)
     except Exception:
         # tolerate trailing prose after the object
         depth, end = 0, None
@@ -460,7 +460,7 @@ def _try_parse_flat_call(text: str, calls: list[ToolCall]) -> str:
                     break
         if end:
             try:
-                args = json.loads(body[:end])
+                args = json.loads(body[:end], strict=False)
             except Exception:
                 args = None
     if not isinstance(args, dict):

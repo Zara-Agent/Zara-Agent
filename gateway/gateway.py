@@ -906,6 +906,19 @@ def _builtin_skills() -> list[Skill]:
         return msg if ok else f"[error] {msg}"
 
     def read_file_fn(args, *, ctx):
+        _raw = str(args.get("path") or "").strip()
+        if _raw.lower().startswith(("http://", "https://")):
+            # 2026-11-06: agents (the recruiter) passed URLs to read_file and got
+            # "no such file: https:/api.github.com/...". Fetch it instead.
+            from utils.url_guard import unsafe_url_reason as _bad
+            _why = _bad(_raw)
+            if _why:
+                return f"[error] refused to fetch {_raw}: {_why}"
+            try:
+                from utils.web_utils import web_fetch as _wf
+                return _wf(_raw, summarize=False)[:20000]
+            except Exception as _e:  # noqa: BLE001
+                return f"[error] could not fetch {_raw}: {_e}"
         p = Path(args["path"]).expanduser()
         from ollama_pool import is_secret_path as _is_secret
         if _is_secret(p):
@@ -1367,6 +1380,15 @@ def _builtin_skills() -> list[Skill]:
         # a tap downloads the file to his device.
         link_lines: list[str] = []
         for fpath in (result.files or []):
+            # 2026-11-06: a .md that IS the text output (Zoya's report) is sent
+            # again by deliver_agent_result as "<pet>'s full report", so Owner
+            # got the same report twice. Skip the duplicate copy here.
+            try:
+                if str(fpath).endswith(".md") and (result.output or "").strip() and \
+                        Path(fpath).read_text(encoding="utf-8", errors="ignore").strip() == (result.output or "").strip():
+                    continue
+            except Exception:
+                pass
             try:
                 await client.send_file(chat_id, fpath)
             except Exception as fe:
@@ -1480,6 +1502,58 @@ def _builtin_skills() -> list[Skill]:
         return ctx_text, missing
 
 
+    def _grounding_problem(result):
+        """2026-11-06 (Owner): sub-agents must not hand back random info.
+        Deterministic checks only: (1) a confident answer with an explicit 0
+        tool calls is from memory, not from work; (2) every file path it cites
+        must exist on disk (or in its git worktree)."""
+        import os as _os, re as _r2
+        out = getattr(result, "output", "") or ""
+        if getattr(result, "tool_calls", None) == 0 and len(out.strip()) > 80:
+            return "answered without using any tool"
+        paths = set(_r2.findall(r"(?<![\w.])((?:/|~/)[\w.\-/]+\.[A-Za-z0-9]{1,6})(?::\d+)?", out))
+        paths = {p for p in paths if not p.startswith(("/tmp/rhea-worktrees", "/proc", "/dev", "//"))
+                 and "://" not in p}
+        missing = [p for p in paths if not _os.path.exists(_os.path.expanduser(p))]
+        if paths and len(missing) * 2 > len(paths):
+            return f"cites files that do not exist: {', '.join(sorted(missing)[:4])}"
+        return ""
+
+    async def _run_subagent_with_retry(sab, canonical, task, agent_context, chat_id, pet):
+        """2026-11-06 (Owner): a sub-agent that crashes or hangs must not leave him
+        waiting. Each run gets a hard timeout; on error/timeout it is retried
+        once automatically with the failure in context, then delivered as-is."""
+        import os as _os
+        limit = float(_os.environ.get("ZARA_SUBAGENT_TIMEOUT_S", "1800"))
+        last = None
+        for attempt in (1, 2):
+            t = task if attempt == 1 else (
+                f"{task}\n\n---\n[auto-retry] Your previous attempt did not finish: "
+                f"{(getattr(last, 'output', '') or '')[:600]}\nContinue from what already "
+                f"exists (check files/state first) and finish the task.")
+            try:
+                last = await asyncio.wait_for(
+                    sab.SubAgentRunner.run(canonical, t, agent_context, chat_id), limit)
+            except asyncio.TimeoutError:
+                last = sab.SubAgentResult(output=f"timed out after {int(limit)}s", status="error")
+            except Exception as e:  # noqa: BLE001
+                last = sab.SubAgentResult(output=f"crashed: {type(e).__name__}: {e}", status="error")
+            if getattr(last, "status", "") in ("success", "partial"):
+                problem = _grounding_problem(last)
+                if not problem:
+                    return last
+                logger.warning("run_agent: %s attempt %d ungrounded: %s", canonical, attempt, problem)
+                if attempt == 2:
+                    last.output = (f"[not verified: {problem}]\n\n" + (last.output or ""))
+                    return last
+                last = sab.SubAgentResult(
+                    output=f"your answer was not grounded: {problem}. Only state what tools showed you; "
+                           f"cite real paths you actually opened.", status="error")
+                continue
+            logger.warning("run_agent: %s attempt %d failed (%s) %s", canonical, attempt,
+                           getattr(last, "status", "?"), "- retrying" if attempt == 1 else "- giving up")
+        return last
+
     async def run_agent_fn(args, *, ctx):
         """Delegate a task to a registered sub-agent (coder/Rhea,
         reasoner/Sia, recruiter/Myra, researcher/Zoya, …).
@@ -1559,7 +1633,7 @@ def _builtin_skills() -> list[Skill]:
             _claim_id = _rcp.insert_claim(
                 chat_id=int(chat_id) if chat_id else None,
                 kind="assign", subagent=canonical, task_text=task,
-                evidence=_rcp.evidence_spec_for(canonical))
+                evidence=_rcp.evidence_spec_for(canonical, task=task))
         except Exception as _e:
             logger.debug("receipts: insert_claim skipped: %s", _e)
         async def _job():
@@ -1570,8 +1644,8 @@ def _builtin_skills() -> list[Skill]:
                         gw, after, chat_id, canonical)
                     if dep_text:
                         job_task = dep_text + "\n\n---\n\n" + task
-                result = await sab.SubAgentRunner.run(
-                    canonical, job_task, agent_context, chat_id)
+                result = await _run_subagent_with_retry(
+                    sab, canonical, job_task, agent_context, chat_id, pet)
             except Exception as e:
                 logger.exception(f"run_agent background job failed: {e}")
                 result = sab.SubAgentResult(
@@ -2079,7 +2153,8 @@ def _builtin_skills() -> list[Skill]:
         # Compact, model-friendly rendering.
         parts = [f"exit_code={result['exit_code']}"]
         if result.get("stdout"):
-            parts.append("stdout:\n" + result["stdout"])
+            _n = len([l for l in result["stdout"].splitlines() if l.strip()])
+            parts.append(f"stdout ({_n} non-empty lines - use this number, do not count by hand):\n" + result["stdout"])
         if result.get("stderr"):
             parts.append("stderr:\n" + result["stderr"])
         if result.get("truncated"):
@@ -2465,6 +2540,7 @@ def _builtin_skills() -> list[Skill]:
         shorts_status_fn, shorts_render_fn, shorts_post_fn,
         linkedin_status_fn, linkedin_draft_fn,
         linkedin_drafts_fn, linkedin_publish_fn,
+        roblox_propose_fn, roblox_make_fn, roblox_status_fn,
     )
 
     skills.extend([
@@ -2482,8 +2558,8 @@ def _builtin_skills() -> list[Skill]:
               {"properties": {}, "required": []},
               linkedin_status_fn, category="pipelines", always_on=True,
               tags=["linkedin", "draft", "post", "pipeline", "status"]),
-        Skill("shorts_render", "Start rendering a NEW YouTube Short. The topic is sourced automatically (Trendshift, Hacker News, news). Takes several minutes; it does not upload anything. Only use when asked to make/render a new video.",
-              {"properties": {}, "required": []},
+        Skill("shorts_render", "Start rendering a NEW YouTube Short. The topic is sourced automatically (Trendshift, Hacker News, news). Takes several minutes; it does not upload anything. Only use when asked to make/render a new video. To make a Short from a SPECIFIC manga, pass series (and chapter); without them the topic is picked automatically, so never call it bare when Owner named a manga.",
+              {"properties": {"series": {"type": "string", "description": "manga series name, e.g. Martial Inverse"}, "chapter": {"type": "string", "description": "chapter number, e.g. 1"}}, "required": []},
               shorts_render_fn, category="pipelines", always_on=False,
               tags=["shorts", "render", "make", "video", "create"]),
         Skill("shorts_post", "Upload the next ready Short to YouTube now, instead of waiting for the 09:00/18:00 window. Respects the 2-per-day cap and returns what it did. This PUBLISHES to the real channel — only use when explicitly asked to post/upload now.",
@@ -2504,6 +2580,20 @@ def _builtin_skills() -> list[Skill]:
                "required": []},
               linkedin_publish_fn, category="pipelines", always_on=True,
               tags=["linkedin", "publish", "send", "post", "approve"]),
+        Skill("roblox_propose", "Come up with 3 ideas for a new Roblox-style blocky-character story video and send them to Owner on Telegram to choose from. Renders nothing. Use when asked for Roblox video ideas, or on your own to suggest a new one (never make one without his pick).",
+              {"properties": {}, "required": []},
+              roblox_propose_fn, category="pipelines", always_on=False,
+              tags=["roblox", "story", "video", "ideas", "propose"]),
+        Skill("roblox_make", "Write and render the Roblox-style story video for an idea Owner APPROVED (about 20 minutes on the Pi; the finished video is sent to Telegram, never posted). Only after he picked an idea number; get the proposal id from roblox_status.",
+              {"properties": {"proposal": {"type": "string", "description": "proposal id from roblox_status"},
+                              "idea": {"type": "string", "description": "idea number he picked, 1-3"}},
+               "required": ["proposal", "idea"]},
+              roblox_make_fn, category="pipelines", always_on=False,
+              tags=["roblox", "story", "video", "render", "make", "approve"]),
+        Skill("roblox_status", "Latest Roblox-video proposal (with ids and idea numbers) and latest render job state.",
+              {"properties": {}, "required": []},
+              roblox_status_fn, category="pipelines", always_on=True,
+              tags=["roblox", "story", "video", "status"]),
         Skill("analyze_video", "Analyze/understand ANY video from a link — YouTube, Instagram reels, TikTok, etc. — even ones without captions. Returns the video's title, description, and either its transcript OR (when there are no captions) descriptions of sampled frames from the actual footage. Use this when the user shares a video link and wants you to summarise it, say what's in it, or answer questions about it. After it returns, YOU write the summary/answer.",
               {"properties": {"url": {"type": "string"}}, "required": ["url"]},
               analyze_video_fn, category="video", always_on=True, tags=["video", "reels", "tiktok", "youtube", "analyze", "summarise", "vision"]),

@@ -152,10 +152,16 @@ class FilesystemAgent(BaseSubAgent):
         files_sent: List[str] = []
 
         # ── parse intent ──────────────────────────────────────────────────────
-        task_lower = task.lower()
+        # 2026-11-06: match intent on the ORIGINAL request with whole words.
+        # Substring matching on the full brief sent a retry note containing
+        # "RuntimeError" ("run") down the run-code path instead of listing files.
+        import re as _rx
+        _orig = (ctx.get("task_raw") or task).split("\n---")[0].lower()
+        task_lower = " ".join(_rx.findall(r"[a-z0-9_.]+", _orig))
+        task_lower = f" {task_lower} "
 
         # Intent: run code
-        if any(k in task_lower for k in ["run", "execute", "code", "python", "script"]):
+        if any(k in task_lower for k in [" run ", " execute ", " code ", " python ", " script "]):
             prompt = [
                 {"role": "system", "content": (
                     "Write a clean Python script that accomplishes the task. "
@@ -173,17 +179,28 @@ class FilesystemAgent(BaseSubAgent):
             )
 
         # Intent: tree / list
-        if any(k in task_lower for k in ["tree", "list", "ls", "show files", "browse"]):
-            path = ctx.get("path", os.path.expanduser("~"))
+        if any(k in task_lower for k in [" tree ", " list ", " ls ", " show files ", " browse "]):
+            # 2026-11-06: the folder named in the task was ignored and every
+            # listing came back as ~ (a random answer). Use the task's path.
+            import re as _re
+            _m = _re.search(r"(?<![\w])((?:/|~/)[\w.\-/]+)", task)
+            path = ctx.get("path") or (os.path.expanduser(_m.group(1).rstrip(".,")) if _m
+                                       else os.path.expanduser("~"))
             if not is_path_safe(path):
                 return SubAgentResult(status="error", output="❌ Path not allowed")
+            if not os.path.exists(path):
+                return SubAgentResult(status="error", output=f"❌ No such path: {path}")
+            _ext = _re.search(r"(?:end(?:s|ing)? (?:in|with)|\*)\s*(\.[A-Za-z0-9]{1,6})\b", task)
+            if _ext and os.path.isdir(path):
+                names = sorted(f for f in os.listdir(path) if f.endswith(_ext.group(1)))
+                return SubAgentResult(output=f"{len(names)} {_ext.group(1)} files in {path}:\n" + "\n".join(names))
             tree = await asyncio.get_event_loop().run_in_executor(
                 None, file_tree, path, 3, 80
             )
             return SubAgentResult(output=tree)
 
         # Intent: zip and send
-        if any(k in task_lower for k in ["zip", "compress", "archive", "send folder"]):
+        if any(k in task_lower for k in [" zip ", " compress ", " archive ", " send folder "]):
             path = ctx.get("path", "")
             if not path or not is_path_safe(path):
                 return SubAgentResult(status="error", output="❌ Specify a valid path")

@@ -202,6 +202,8 @@ _RETIRED_OLLAMA: dict[str, str] = {
 # returned 502 and the gateway dropped the whole turn to the local 0.6B model.
 _RETIRED_NIM: dict[str, str] = {
     "minimaxai/minimax-m3": "end-of-life 2026-09-09 (410)",
+    "nvidia/nemotron-3-super-120b-a12b": "404 function not found 2026-11-06",
+    "nvidia/nemotron-nano-12b-v2-vl": "410 end of life 2026-11-06",
 }
 _RETIRED: dict[str, str] = {**_RETIRED_OLLAMA, **_RETIRED_NIM}
 
@@ -311,7 +313,7 @@ _QUOTA_TTL = float(os.environ.get("NIM_BREAKER_TTL_QUOTA", "600"))
 _BREAKER_FAILS = max(1, int(os.environ.get("NIM_BREAKER_FAILS", "2")))
 # 400 is a malformed request: retrying it elsewhere cannot help, and it says
 # nothing about the model's health. Everything else is classified below.
-_PERMANENT_STATUS = {401, 403, 404, 410}
+_PERMANENT_STATUS = {401, 402, 403, 404, 410}  # 402 = paid-only Ollama model: stop paying 3s per call to rediscover it
 _QUOTA_STATUS = {429}
 _NO_BREAKER = {400}
 
@@ -344,7 +346,10 @@ class _Breaker:
             ttl, why = _PERMANENT_TTL, "permanent"
             self._fails[key] = _BREAKER_FAILS
         elif status in _QUOTA_STATUS:
-            ttl, why = _QUOTA_TTL, "quota"
+            # NIM's 429 is a per-minute rate limit (Zara fires ~10 calls a turn);
+            # a 10-minute ban dropped her onto a weak fallback that stops with
+            # "wait kar". Ollama's 429 is a weekly cap, so that stays long.
+            ttl, why = (float(os.environ.get("NIM_BREAKER_TTL_RATE", "45")) if backend == "nim" else _QUOTA_TTL), "quota"
             self._fails[key] = _BREAKER_FAILS
         else:
             ttl, why = _TRANSIENT_TTL, "transient"
@@ -380,6 +385,10 @@ class _Breaker:
 
 BREAKER = _Breaker()
 
+_LIFEBOATS = [t.strip() for t in os.environ.get(
+    "NIM_LIFEBOATS",
+    "nvidia/nemotron-3-ultra-550b-a55b,mistralai/mistral-large-4-1t-a52b,nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b").split(",") if t.strip()]  # probed live w/ tool calls 2026-11-06
+
 
 def _attempt_plan(requested: str) -> list[tuple[str, str]]:
     """The ordered (backend, model) attempts for a request, primary first.
@@ -402,6 +411,13 @@ def _attempt_plan(requested: str) -> list[tuple[str, str]]:
         attempts += [(secondary, m) for m in partners_of(requested)]
     if not attempts:  # failover off and the requested model is retired
         attempts.append((primary, requested))
+    # 2026-11-06: last-resort NIM lifeboats on EVERY plan. Ollama cloud quota
+    # (429/402) plus a retired NIM model left no live rung and Zara fell to the
+    # 0.6B local model. These are tried only after everything above fails.
+    if FAILOVER and requested not in _NO_FAILOVER:
+        for m in _LIFEBOATS:
+            if m not in _RETIRED and ("nim", m) not in attempts:
+                attempts.append(("nim", m))
 
     live = [(b, m) for b, m in attempts if not BREAKER.is_open(b, m)]
     if not live:
@@ -537,8 +553,10 @@ def _norm_tool_calls(raw: list) -> list[dict]:
         name = fn.get("name") or tc.get("name") or ""
         args = fn.get("arguments", tc.get("arguments", {}))
         if isinstance(args, str):
+            if not args.strip():
+                args = {}
             try:
-                args = json.loads(args)
+                args = json.loads(args) if args != {} else {}
             except Exception:  # noqa: BLE001
                 args = {"_raw": args}
         if name:
@@ -762,7 +780,26 @@ async def _pump_nim_sse(upstream, out: web.StreamResponse, model: str):
                 finish = ch["finish_reason"]
                 saw_terminal = True
             if delta.get("tool_calls"):
-                tool_calls.extend(delta["tool_calls"])
+                # OpenAI-style streams send ONE call as many fragments: the first
+                # has id+name, the rest only an `index` and a slice of the
+                # arguments string. Extending the list made each fragment its
+                # own "call", so nameless ones were dropped and the real one got
+                # empty args -> the model's tool call vanished -> "blank reply".
+                for frag in delta["tool_calls"]:
+                    if not isinstance(frag, dict):
+                        continue
+                    idx = frag.get("index", len(tool_calls))
+                    while len(tool_calls) <= idx:
+                        tool_calls.append({"function": {"name": "", "arguments": ""}})
+                    cur = tool_calls[idx]["function"]
+                    f = frag.get("function") or {}
+                    if f.get("name"):
+                        cur["name"] = f["name"]
+                    a_ = f.get("arguments")
+                    if isinstance(a_, dict):
+                        cur["arguments"] = a_
+                    elif a_:
+                        cur["arguments"] = (cur["arguments"] if isinstance(cur["arguments"], str) else "") + a_
             piece = delta.get("content") or ""
             if piece:
                 wrote_content = True

@@ -53,6 +53,7 @@ from . import skill_health
 
 
 logger = logging.getLogger(__name__)
+READ_FILE_CAP = 6  # per unattended run
 
 
 # ---------------------------------------------------------------------------
@@ -520,7 +521,57 @@ class AgentLoop:
         # Backstop. Her voice, but the truth is not left to the model.
         return self._pick_backstop("inflight" if kind == "inflight" else "done", messages)
 
-    async def run_turn(
+    _SELF_CONTINUES = 4  # max [[NEXT_TURN]] hops per request
+    _AUTO_RETRIES = 2  # extra attempts after an unfinished turn (bounded: no loops)
+
+    async def run_turn(self, session, user_text, *, ctx=None, on_token=None, nudge=None):
+        """2026-11-06 (Owner): she must keep going until the work is done, not ask
+        him to say 'again'. Re-run an unfinished turn (blank reply / tool-round
+        cap) with a continue note, at most _AUTO_RETRIES extra times."""
+        result = await self._run_turn_once(session, user_text, ctx=ctx,
+                                           on_token=on_token, nudge=nudge)
+        # Self-continue: she ends a reply with [[NEXT_TURN: note]] when the work
+        # needs another turn. That reply goes to HER next turn, not to Owner.
+        for step in range(self._SELF_CONTINUES):
+            note = _next_turn_note(result.assistant_text)
+            if note is None:
+                break
+            logger.info("self-continue %d/%d (chat=%s): %s", step + 1,
+                        self._SELF_CONTINUES, getattr(session, "chat_id", "?"), note[:160])
+            result = await self._run_turn_once(session, (
+                "[self-continue — NOT from Owner] Your note to yourself from the last "
+                f"turn: {note}\nYour previous draft (he has NOT seen it): "
+                f"{_drop_next_turn(result.assistant_text)[:1500]}\n"
+                f"Keep working on his request: {user_text[:1500]}\n"
+                "When the work is finished, reply to Owner normally with NO [[NEXT_TURN]] tag."),
+                ctx=ctx, on_token=on_token)
+        if _next_turn_note(result.assistant_text) is not None:
+            result.assistant_text = (_drop_next_turn(result.assistant_text)
+                                     or "Still working on it, I hit my self-continue limit.")
+        for attempt in range(self._AUTO_RETRIES):
+            why = _unfinished_reason(result.assistant_text)
+            if not why:
+                return result
+            logger.warning("turn unfinished (%s) - auto-continue %d/%d (chat=%s)",
+                           why, attempt + 1, self._AUTO_RETRIES,
+                           getattr(session, "chat_id", "?"))
+            result = await self._run_turn_once(session, (
+                "[auto-continue] Your previous attempt at Owner's request stopped "
+                f"unfinished ({why}). Do not ask him anything and do not apologise. "
+                "Look at what you already did above, then continue and FINISH the "
+                f"work with tools. His request was: {user_text[:1500]}"),
+                ctx=ctx, on_token=on_token)
+        if _next_turn_note(result.assistant_text) is not None:
+            result.assistant_text = (_drop_next_turn(result.assistant_text)
+                                     or "Still working on it.")
+        if _unfinished_reason(result.assistant_text):
+            result.assistant_text = (
+                f"I tried {self._AUTO_RETRIES + 1} times and still couldn't finish: "
+                f"{_unfinished_reason(result.assistant_text)}. Details: "
+                + result.assistant_text.replace("[unfinished]", "").strip()[:300])
+        return result
+
+    async def _run_turn_once(
         self,
         session: Session,
         user_text: str,
@@ -643,6 +694,7 @@ class AgentLoop:
             turn.assistant_ts = time.time()
 
             # Parse for tool calls
+            assistant_text = _bare_call_to_block(assistant_text, self.registry)
             pr = parse(assistant_text)
             if not pr.calls:
                 # No tool calls — this is the final answer
@@ -773,6 +825,8 @@ class AgentLoop:
                         "status": "malformed", "errors": [str(call.error)],
                     })
                     continue
+                if self.registry.get(call.name) is None and call.name in _TOOL_ALIASES:
+                    call.name = _TOOL_ALIASES[call.name]  # 2026-11-06: hallucinated names
                 spec = self.registry.get(call.name)
                 if spec is None:
                     errors.append(f"unknown tool: {call.name}")
@@ -1017,6 +1071,7 @@ class AgentLoop:
         # user.  This happens when the loop ends on max_tool_rounds with
         # the model's final message still carrying a <tool_call> block.
         final_text = _strip_intimate_tic(final_text)
+        final_text = _strip_emoji_and_baba(final_text)
         stripped = _strip_control_tokens(
             _strip_drip_tic(
             _squash_repeats(
@@ -1039,7 +1094,26 @@ class AgentLoop:
                 (tc.get("name") if isinstance(tc, dict) else None) == "run_agent"
                 for tc in all_tool_calls
             )
-            if delegated:
+            wrapped = ""
+            if not delegated and all_tool_calls:
+                # Out of rounds with results in hand: one last turn with no tools,
+                # so he gets what she found instead of an error (2026-11-05).
+                try:
+                    resp = await self.llm(LLMRequest(
+                        model=self._model_for(session),
+                        messages=messages_to_dicts(list(messages) + [UserMessage(content=(
+                            "You are out of tool rounds. Do NOT call any tool. Answer his "
+                            "question now using only what the tool results above show. Say "
+                            "plainly what you found, and in one line what you could not get. "
+                            "Reply with the answer only."))]),
+                        options={"temperature": 0.2, "num_ctx": self.num_ctx},
+                    ))
+                    wrapped = _strip_tool_call_blocks((getattr(resp, "content", None) or "")).strip()
+                except Exception as _e:  # noqa: BLE001
+                    logger.warning("final no-tools answer failed: %s", _e)
+            if wrapped:
+                stripped = wrapped
+            elif delegated:
                 stripped = ("on it — the result will land here in a moment ⏳")
             elif errors:
                 # Honest: round cap hit with errors on the board.  Tell
@@ -1062,7 +1136,16 @@ class AgentLoop:
                     f"rounds without producing a final answer. Try again "
                     f"or break it into smaller steps."
                 )
-        final_text = stripped
+        if not (stripped or "").strip():
+            # 2026-11-06: model returned a blank reply. Never send silence.
+            _done = [tc.get("name") for tc in all_tool_calls
+                     if isinstance(tc, dict) and tc.get("status") not in ("malformed", "unknown_tool")]
+            stripped = (f"I ran {', '.join(_done[:4])} but got no answer back from the model. "
+                        "[unfinished]" if _done else
+                        "I got an empty reply from the model and did nothing. [unfinished]")
+            logger.warning("empty final reply replaced (chat=%s, tools=%s)",
+                           getattr(session, "chat_id", "?"), _done)
+        final_text = _strip_emoji_and_baba(stripped)
         final_text = await self.middleware.after_turn(mw_ctx, final_text)
 
         return TurnResult(
@@ -1298,6 +1381,11 @@ class AgentLoop:
             want = _P(str((call.arguments or {}).get("path", ""))).expanduser().resolve()
             if not any(want == r or r in want.parents for r in roots):
                 return "[blocked] read_file only opens this run's saved tool results."
+            n = ctx.extras["read_file_count"] = ctx.extras.get("read_file_count", 0) + 1
+            if n > READ_FILE_CAP:
+                # daily-check burned all 24 rounds re-reading saved results (2026-11-05)
+                return ("[blocked] You have read enough saved results. Stop reading: call "
+                        "save_report now with what the results show, or one line saying a source would not load.")
         try:
             r = await skill.call(call.arguments, ctx)
         except Exception as e:
@@ -1567,9 +1655,9 @@ def _strip_huh_tic(text: str) -> str:
     out = _re.sub(r"[.,!?]+(?=[.,!?])", "", out)   # "huh.." -> "."
     out = _re.sub(r"\.{2,}", ".", out)
     out = _re.sub(r"^\s*\.+", "", out)   # drop stray leading dots
-    out = _re.sub(r"\s+([,.;:!?])", r"\1", out)
+    out = _re.sub(r"\s+([,.;:!?])(?=\s|$)", r"\1", out)  # not ".py" / ".5"
     # collapse a space before punctuation into a single dot if we left " ."
-    out = _re.sub(r"\s\.", ".", out).strip()
+    out = _re.sub(r"\s\.(?=\s|$)", ".", out).strip()
     return out
 
 
@@ -1715,3 +1803,90 @@ def _with_age(text: str, ts: float) -> str:
         return text
     stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
     return f"[{stamp} \u2014 {_humanise_age(age)}] {text}"
+
+
+_BARE_CALL_RE = _re.compile(r"^\s*`?([a-z][a-z0-9_]{2,40})((?:\s+[a-z_]+=\S+)*)`?\s*$")
+
+
+def _bare_call_to_block(text, registry):
+    """Model sometimes prints `tool_name key=value` as plain text instead of a
+    <tool_call>. If it is exactly that for a registered tool, make it real."""
+    try:
+        if not text or "<tool_call>" in text:
+            return text
+        m = _BARE_CALL_RE.match(text)
+        if not m or registry.get(m.group(1)) is None:
+            return text
+        args = {}
+        for kv in m.group(2).split():
+            k, v = kv.split("=", 1)
+            args[k] = v.strip("\"'")
+        return "<tool_call>\n" + json.dumps({"name": m.group(1), "arguments": args}) + "\n</tool_call>"
+    except Exception:
+        return text
+
+
+_EMOJI_ALL_RE = _re.compile(
+    "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]+")
+_BABA_RE = _re.compile(r"[,]?\s*\bbaba\b[,.!]?", _re.IGNORECASE)
+
+
+def _strip_emoji_and_baba(text):
+    """Owner banned emoji and 'baba' (2026-11-06). Prompts did not hold; strip in code."""
+    if not text:
+        return text
+    out = _EMOJI_ALL_RE.sub("", text)
+    out = _BABA_RE.sub("", out)
+    out = _re.sub(r"[ \t]{2,}", " ", out)
+    out = _re.sub(r" +([,.!?])(?=\s|$)", r"\1", out)
+    return out.strip() or text
+
+
+def _unfinished_reason(text):
+    t = (text or "")
+    if "[unfinished]" in t:
+        return "blank reply from the model"
+    if t.startswith("[error] I hit the tool-round cap"):
+        return "ran out of tool rounds with errors"
+    if t.startswith("[error] I used my full"):
+        return "ran out of tool rounds"
+    _tail = t.strip()[-160:]
+    if _ASK_RETRY_RE.search(_tail):
+        return "asked permission to retry instead of retrying"
+    if _PROMISE_END_RE.search(_tail) and not _WAITING_ON_HIM_RE.search(_tail):
+        return "stopped on a promise without doing it"
+    return ""
+
+
+# 2026-11-06: replies that END on a promise ("let me count X now", "ek sec",
+# "checking...") are unfinished work, not answers.
+_PROMISE_END_RE = _re.compile(
+    r"(\b(let me|lemme)\b[^.!?\n]{0,80}|\b(i'?ll|i will)\s+(now\s+)?(check|count|look|run|fix|retry|try|find|read|post|send|fetch|get)\b[^.!?\n]{0,60}|"
+    r"\b(ek (sec|minute|min)|dekhti hoon|karti hoon|check(ing)? karti|abhi karti|"
+    r"(bhej|kar|dekh|laa|download kar|pick kar)(ke|ti|ta)? (bhej|de|deti|dungi)?\s*(ti|deti|dungi) hoon|bhejti hoon|bhej deti|kar deti hoon|"
+    r"wait kar|ruk ja|bas wait)\b[^\n]{0,60}|"
+    r"\bchecking\b[^\n]{0,40}|\bon it\b[^\n]{0,20})\s*[.!\u2026]*\s*$", _re.IGNORECASE)
+# 2026-11-06: "nah that failed, want me to try again one at a time?" -- a
+# fixable failure handed back to Owner. Retrying is her job, not his.
+_ASK_RETRY_RE = _re.compile(
+    r"(want me to|should i|shall i|do you want me to|can i)\s+(try|retry|run|do)\b[^?]{0,60}"
+    r"(again|one at a time|separately|differently|another way)[^?]{0,40}\?\s*$|"
+    r"\b(dobara|phir se)\b[^?]{0,40}\?\s*$|"
+    r"\b(ab kya karna hai|tu confirm kar|confirm kar\b[^?]{0,30}|bhejna hai ya nahi|bhejun ya nahi|chahiye ya nahi)[^?]{0,30}\?\s*$", _re.IGNORECASE)
+_WAITING_ON_HIM_RE = _re.compile(r"\b(when you|if you|once you|jab (tum|aap|tu)|agar (tum|aap|tu)|jab tak|tab main|tab karti)\b", _re.IGNORECASE)
+
+
+_NEXT_TURN_RE = _re.compile(r"\[\[\s*NEXT_TURN\s*:?\s*(.*?)\]\]", _re.DOTALL | _re.IGNORECASE)
+
+
+def _next_turn_note(text):
+    m = _NEXT_TURN_RE.search(text or "")
+    return (m.group(1).strip() or "continue") if m else None
+
+
+def _drop_next_turn(text):
+    return _NEXT_TURN_RE.sub("", text or "").strip()
+
+
+_TOOL_ALIASES = {"run_terminal_command": "run_command", "terminal": "run_command",
+                 "bash": "run_command", "shell": "run_command", "execute_command": "run_command"}

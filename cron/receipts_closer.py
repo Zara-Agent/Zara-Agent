@@ -125,6 +125,30 @@ async def _redispatch(row) -> Optional[Any]:
 # The tick
 # --------------------------------------------------------------------------- #
 
+_INFLIGHT: set = set()
+_BG_TASKS: set = set()  # strong refs: asyncio only weak-refs tasks
+
+
+async def _redispatch_bg(row) -> None:
+    from core import receipts as R
+    try:
+        result = await asyncio.wait_for(
+            _redispatch(row), float(os.environ.get("ZARA_SUBAGENT_TIMEOUT_S", "1800")))
+        if result is not None:
+            R.record_completion(row["id"], result)
+            ping_owner(f"[{row['subagent']} re-run after an earlier failure] "
+                       f"task: {str(row['task_text'])[:150]}\n\n"
+                       f"{(getattr(result, 'output', '') or '')[:1500]}")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("receipts_closer: background re-dispatch %s failed: %r", row.get("id"), e)
+    finally:
+        try:
+            R.touch(row["id"])
+        except Exception:
+            pass
+        _INFLIGHT.discard(row["id"])
+
+
 async def tick() -> str:
     if not _env_on("ZARA_RECEIPT_CLOSER", True):
         return "closer: disabled (ZARA_RECEIPT_CLOSER=0)"
@@ -151,19 +175,16 @@ async def tick() -> str:
             continue
         # not done yet, under the cap → bump + (optionally) re-dispatch
         if redispatch_on and row["subagent"]:
+            # 2026-11-06: run in the background. Awaiting a full sub-agent run
+            # here hit the job's 120s cap (and would block every other cron job).
+            if row["id"] in _INFLIGHT:
+                continue
             R.bump_attempt(row["id"])
-            result = await _redispatch(row)
-            if result is not None:
-                R.record_completion(row["id"], result)
-                # record_completion already set status; count the outcome
-                fresh = R.is_done(row)  # cheap re-eval is fine for telemetry
-                if fresh == "verified":
-                    verified += 1
-                else:
-                    dispatched += 1
-            else:
-                dispatched += 1
-            R.touch(row["id"])
+            _INFLIGHT.add(row["id"])
+            _t = asyncio.get_running_loop().create_task(_redispatch_bg(dict(row)))
+            _BG_TASKS.add(_t)
+            _t.add_done_callback(_BG_TASKS.discard)
+            dispatched += 1
         else:
             R.bump_attempt(row["id"])
             dispatched += 1

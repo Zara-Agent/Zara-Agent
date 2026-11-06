@@ -52,6 +52,12 @@ def _has(rec: dict, *fields: str) -> bool:
 # the opening line of the reproduction brief, so it must read as a claim
 # about behaviour, not as a restatement of the predicate.
 
+# 2026-11-06: agents whose correct answer is often one line ("16 .py files in
+# gateway: ...", an integration checklist, an inbox count). Paging on their
+# length was a false alarm (Owner got two empty_briefing:filesystem pages).
+_SHORT_ANSWER_AGENTS = {"filesystem", "integrationmaster", "gmail"}
+
+
 def _empty_briefing(r: dict) -> bool:
     """A sub-agent reported success and produced almost nothing.
 
@@ -72,6 +78,7 @@ def _empty_briefing(r: dict) -> bool:
     CORRECT reply length for "fixed it". Owner ignored the pages, correctly.
     """
     return (r.get("kind") == "subagent_done"
+            and r.get("agent") not in _SHORT_ANSWER_AGENTS
             and _has(r, "status", "chars")
             and r["status"] == "success"
             and r["chars"] < 300

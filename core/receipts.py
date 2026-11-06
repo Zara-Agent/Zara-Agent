@@ -25,6 +25,7 @@ See ~/docs/superpowers/specs/2026-08-27-zara-receipt-gates-spec.md §3,§7.
 from __future__ import annotations
 
 import json
+import re
 import logging
 import os
 import sqlite3
@@ -102,7 +103,8 @@ def init() -> None:
 # Evidence spec factory — the contract, pre-committed before the outcome
 # --------------------------------------------------------------------------- #
 
-def evidence_spec_for(subagent: Optional[str], *, branch: Optional[str] = None) -> Dict[str, Any]:
+def evidence_spec_for(subagent: Optional[str], *, branch: Optional[str] = None,
+                      task: Optional[str] = None) -> Dict[str, Any]:
     """Return the evidence spec for a canonical sub-agent type.
 
     The TYPE is the contract — fixed here, before the run. The agent can
@@ -110,6 +112,10 @@ def evidence_spec_for(subagent: Optional[str], *, branch: Optional[str] = None) 
     to "I said done so it's done."
     """
     s = (subagent or "").lower().strip()
+    if s in ("coder", "rhea", "coding", "code") and is_read_only_task(task):
+        # 2026-11-06: read/check/explain jobs never commit or write files, so
+        # git_commit could never verify them and they all went 'stuck'.
+        return {"type": "read_answer", "min_chars": 2}
     if s in ("coder", "rhea", "coding", "code"):
         return {"type": "git_commit", "branch": branch,
                 "fallback": {"type": "files_in_run"},
@@ -321,6 +327,7 @@ def is_done(claim: Any) -> str:
     t = ev.get("type")
     dispatch = {
         "git_commit": _is_done_git,
+        "read_answer": _is_done_read_answer,
         "delivered": _is_done_delivered,
         "log_row": _is_done_log_row,
         "all_tools_ok": _is_done_all_tools_ok,
@@ -425,6 +432,48 @@ def _is_done_log_row(claim: Any, ev: Dict[str, Any], sr: Dict[str, Any]) -> str:
         if str(r.get("status", "")).startswith(prefix) and _row_ts_after(r.get("timestamp", ""), claim_ts):
             return "verified"
     return "failed" if _has_error(sr) else "open"
+
+
+_WRITE_INTENT = re.compile(
+    r"\b(fix|write|implement|build|refactor|create|add|edit|modify|change|update|patch|"
+    r"commit|push|delete|remove|rename|install|deploy|migrate|generate|make)\b", re.I)
+_READ_ONLY_HINT = re.compile(
+    r"read[- ]only|do not (change|modify|edit|write)|don'?t (change|modify|edit|write)|"
+    r"without (changing|modifying)", re.I)
+_READ_INTENT = re.compile(
+    r"\b(read|check|look|inspect|analy[sz]e|explain|tell me|summari[sz]e|find|list|count|"
+    r"show|what|why|which|how many|review|audit)\b", re.I)
+
+
+def is_read_only_task(task: Optional[str]) -> bool:
+    """A coder job that only reads/answers. Explicit 'read-only' wins; else
+    it needs read intent and no write verb."""
+    t = task or ""
+    if _READ_ONLY_HINT.search(t):
+        return True
+    return bool(_READ_INTENT.search(t)) and not _WRITE_INTENT.search(t)
+
+
+_ASKS_PERMISSION = re.compile(
+    r"\b(may i|can i|should i|shall i|do you want me|want me to|let me know if|"
+    r"permission|approve)\b[^\n]*\?", re.I)
+
+
+def _is_done_read_answer(claim: Any, ev: Dict[str, Any], sr: Dict[str, Any]) -> str:
+    """read-only coder job: it really looked (>=1 tool call), succeeded, and
+    gave a real answer. Same honest bar as all_tools_ok plus a length floor."""
+    if _has_error(sr):
+        return "failed"
+    out = (sr.get("output") or "").strip()
+    # The coder reports a clean read-only run as 'partial' (nothing to commit).
+    # tool_calls None = not reported (not evidence of no work); explicit 0 = no work.
+    tc = sr.get("tool_calls")
+    if _ASKS_PERMISSION.search(out[-400:]):
+        return "open"  # asked instead of answering: not done
+    if (sr.get("status") in ("success", "partial") and tc != 0
+            and len(out) >= int(ev.get("min_chars", 2))):
+        return "verified"
+    return "open"
 
 
 def _is_done_all_tools_ok(claim: Any, ev: Dict[str, Any], sr: Dict[str, Any]) -> str:

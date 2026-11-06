@@ -471,6 +471,19 @@ _FALLBACK_MODELS: Dict[str, List[str]] = {
 }
 
 
+# 2026-11-06: the ollama.com account is out of weekly quota (402/429) and NIM
+# retired nemotron-3-super (404), so every ladder above opened on dead models.
+# Put the verified-live NIM model first for EVERY agent (incl. ones with no
+# ladder), keep the rest as later chances, drop retired ids.
+_LIVE_FIRST = ["nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-super-vl-120b-a12b",
+               "mistralai/mistral-large-4-1t-a52b"]
+_RETIRED_MODELS = {"nvidia/nemotron-3-super-120b-a12b", "nvidia/nemotron-nano-12b-v2-vl", "minimax-m2:cloud",
+                   "qwen3-coder:480b-cloud"}
+for _k in list(_FALLBACK_MODELS):
+    _FALLBACK_MODELS[_k] = _LIVE_FIRST + [m for m in _FALLBACK_MODELS[_k]
+                                          if m not in _LIVE_FIRST and m not in _RETIRED_MODELS]
+
+
 def _looks_empty(result) -> bool:
     """True if a sub-agent result is effectively empty/failed and worth a
     retry on a different model."""
@@ -771,7 +784,9 @@ class SubAgentRunner:
         # first, then known-good fallbacks, until one produces a real result.
         # agent.model is swapped per-attempt and restored in finally.
         primary = getattr(agent, "model", None)
-        fallbacks = [m for m in _FALLBACK_MODELS.get(name, []) if m and m != primary]
+        fallbacks = [m for m in _FALLBACK_MODELS.get(name, _LIVE_FIRST) if m and m != primary]
+        if primary in _RETIRED_MODELS:
+            primary = None
         # 2026-10-03: the agent's CONFIGURED model is prepended to its own
         # ladder. 'coder' and 'reasoner' have primary = nemotron-3-ultra-550b
         # (core/config.py) but their ladders only listed glm/gpt-oss/kimi, so
@@ -795,7 +810,21 @@ class SubAgentRunner:
                     logger.info(
                         f"Running sub-agent '{name}' model={mdl} "
                         f"attempt {i+1}/{len(attempts)} task: '{task[:60]}...'")
-                    result = await agent.run_task(agent_task, context, chat_id)
+                    _task_i = agent_task
+                    if i > 0 and last is not None:
+                        # 2026-11-06: each fallback model used to start the task from
+                        # scratch, so actions the failed attempt already took (queueing
+                        # jobs, writing files) were repeated - Rhea queued 4 series 16x.
+                        _task_i = (agent_task + "\n\n---\n[RETRY " + str(i + 1) + "] An earlier attempt at "
+                                   "THIS SAME task already ran and may have taken real actions "
+                                   "before it stopped. Its last output was:\n"
+                                   + (getattr(last, "output", "") or "(none)")[:1500]
+                                   + "\nBEFORE doing anything, check the current state (files, queues, "
+                                   "job lists, git) and do ONLY what is still missing. Never repeat an "
+                                   "action that already happened (e.g. do not re-queue, re-post, re-send, "
+                                   "re-create). Your report must cover the whole task, including what "
+                                   "the earlier attempt already did.")
+                    result = await agent.run_task(_task_i, context, chat_id)
                 except Exception as e:
                     logger.error(
                         f"Sub-agent '{name}' crashed (model={mdl}): {e}", exc_info=True)

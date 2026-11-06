@@ -108,7 +108,9 @@ def validate(command: str) -> tuple[list[str] | None, str | None]:
             return None, (
                 f"disallowed operator {bad!r}. Run ONE simple command — no "
                 f"pipes, redirects, chaining or substitution. (e.g. "
-                f"'pytest tests/test_x.py', not 'a | b').")
+                f"'pytest tests/test_x.py', not 'a | b'). To count things, run "
+                f"the plain command (e.g. find core -name '*.py') and count the "
+                f"output lines yourself; *.py globs in paths are expanded for you.")
     try:
         argv = shlex.split(command)
     except ValueError as e:
@@ -193,10 +195,28 @@ def validate(command: str) -> tuple[list[str] | None, str | None]:
 
 def run(command: str, timeout: int = TIMEOUT_S) -> dict:
     """Validate and execute a single command in the project sandbox."""
+    # 2026-11-06: the model reaches for `X | wc -l` constantly and every one
+    # failed, so tasks stalled. Allow a short pipe chain of allowlisted
+    # commands where every stage after the first is a read-only filter.
+    # No shell: each stage is validated on its own and wired with Popen.
+    if "|" in command and "||" not in command:
+        stages = [c.strip() for c in command.split("|")]
+        if 2 <= len(stages) <= 4 and all(stages):
+            return _run_pipeline(stages, timeout)
     argv, err = validate(command)
     if err:
         logger.info(f"safe_exec rejected: {command!r} ({err})")
         return {"status": "error", "message": err}
+    argv, _r = _harden(argv)
+    if _r:
+        return _r
+    _r = _secret_refusal(argv)
+    if _r:
+        return _r
+    argv = _expand_globs(argv)
+    _r = _secret_refusal(argv)
+    if _r:
+        return _r
     logger.info(f"safe_exec running: {argv!r} (cwd={PROJECT_DIR})")
     try:
         proc = subprocess.run(
@@ -225,3 +245,119 @@ def run(command: str, timeout: int = TIMEOUT_S) -> dict:
         "stderr": serr,
         "truncated": truncated,
     }
+
+
+def _expand_globs(argv):
+    """2026-11-06: shell=False never expanded 'ls core/*.py', so it failed with
+    'No such file'. Expand path globs (arg has / and a wildcard), but leave
+    pattern args of find/grep (after -name, -path, --include...) alone."""
+    import glob as _g
+    out = [argv[0]]
+    for i, a in enumerate(argv[1:], 1):
+        prev = argv[i - 1]
+        if ("/" in a and any(c in a for c in "*?[")
+                and not prev.startswith("-")):
+            hits = sorted(_g.glob(a if os.path.isabs(a) else str(PROJECT_DIR / a)))
+            if hits:
+                out += [h if os.path.isabs(a) else os.path.relpath(h, PROJECT_DIR) for h in hits]
+                continue
+        out.append(a)
+    return out
+
+
+_PIPE_FILTERS = {"wc", "head", "tail", "grep", "sort", "uniq", "cat"}
+
+
+def _run_pipeline(stages, timeout):
+    argvs = []
+    for i, st in enumerate(stages):
+        argv, err = validate(st)
+        if err:
+            return {"status": "error", "message": f"pipe stage {i+1} ({st!r}): {err}"}
+        if i > 0 and os.path.basename(argv[0]) not in _PIPE_FILTERS:
+            return {"status": "error", "message": (
+                f"pipe stage {i+1} must be a read-only filter "
+                f"({', '.join(sorted(_PIPE_FILTERS))}), got {argv[0]!r}")}
+        argv, _r = _harden(argv)
+        _r = _r or _secret_refusal(argv) or _secret_refusal(_expand_globs(argv))
+        if _r:
+            return _r
+        argvs.append(_expand_globs(argv))
+    logger.info(f"safe_exec pipeline: {argvs!r} (cwd={PROJECT_DIR})")
+    procs = []
+    try:
+        prev = None
+        for argv in argvs:
+            p = subprocess.Popen(argv, cwd=str(PROJECT_DIR), shell=False, env=_safe_env(),
+                                 stdin=prev.stdout if prev else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if prev:
+                prev.stdout.close()
+            procs.append(p); prev = p
+        out, err = procs[-1].communicate(timeout=timeout)
+        for p in procs[:-1]:
+            p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        for p in procs:
+            p.kill()
+        return {"status": "error", "message": f"timed out after {timeout}s"}
+    except FileNotFoundError as e:
+        return {"status": "error", "message": f"command not found: {e}"}
+    trunc = len(out) > MAX_OUTPUT if "MAX_OUTPUT" in globals() else False
+    return {"status": "ok", "exit_code": procs[-1].returncode,
+            "stdout": out[:20000], "stderr": (err or "")[:4000], "truncated": trunc}
+
+
+# Security (2026-11-06 review): glob expansion made `cat ~/.ssh/*` work, and
+# nothing stopped `cat .agent_env`. Refuse any argument that names a secret.
+_SECRET_PARTS = ("/.ssh/", "/.gnupg/", "chrome-profile", "/.config/gh/", "/.aws/", "/.cloudflared/")
+_SECRET_NAMES = (".agent_env", ".env", ".bashrc", ".profile", ".netrc", "nim.env",
+                 ".ollama_keys", "ollama_keys", ".git-credentials", "credentials.json", "token.json")
+_SECRET_SUFFIXES = (".pem", ".key", ".session", ".session-journal", ".p12", ".pfx")
+
+
+def _is_secret_arg(a: str) -> bool:
+    if not a or a.startswith("-") and "=" not in a:
+        return False
+    if a in _GREP_SAFE:  # our own exclusions name secrets in order to skip them
+        return False
+    v = a.split("=", 1)[1] if a.startswith("-") else a
+    try:
+        real = os.path.realpath(os.path.expanduser(v if os.path.isabs(os.path.expanduser(v))
+                                                   else str(PROJECT_DIR / v)))
+    except Exception:  # noqa: BLE001
+        real = v
+    for cand in (v, real):
+        low = cand.lower()
+        base = os.path.basename(low.rstrip("/*"))
+        if any(x in low + "/" for x in _SECRET_PARTS) or base.startswith("id_") \
+                or base in _SECRET_NAMES or low.endswith(_SECRET_SUFFIXES) \
+                or base.startswith(".env"):
+            return True
+    return False
+
+
+_FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"}
+_GREP_SAFE = (["--exclude=" + n for n in (".agent_env", ".env", ".env.*", ".bashrc", ".profile",
+               ".netrc", "nim.env", ".ollama_keys", "ollama_keys", ".git-credentials",
+               "*.pem", "*.key", "*.session", "*.session-journal", "id_*")]
+              + ["--exclude-dir=" + d for d in (".ssh", ".gnupg", "chrome-profile", ".aws", ".cloudflared")])
+
+
+def _harden(argv):
+    """find may not run/delete things; recursive grep never reads secret files."""
+    base = os.path.basename(argv[0])
+    if base == "find" and any(a in _FIND_ACTIONS for a in argv[1:]):
+        return None, {"status": "error", "message": "refused: find -exec/-delete/-ok are not allowed"}
+    if base == "grep" and any(a in ("-r", "-R", "--recursive", "--dereference-recursive")
+                              or (a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a))
+                              for a in argv[1:]):
+        argv = [argv[0]] + _GREP_SAFE + argv[1:]
+    return argv, None
+
+
+def _secret_refusal(argv):
+    for a in argv[1:]:
+        if _is_secret_arg(a):
+            return {"status": "error", "message": f"refused: {a!r} is a secret/credential path"}
+    return None

@@ -217,10 +217,59 @@ async def linkedin_status_fn(args, *, ctx=None):
     return await asyncio.to_thread(_linkedin_status)
 
 
+def _render_eta() -> str:
+    """Expected time for a render started now: median of the last ready jobs'
+    created->ready minutes (outliers dropped) x (renders already in flight + 1)."""
+    try:
+        import statistics
+        c = sqlite3.connect(f"file:{SF / 'data' / 'jobs.db'}?mode=ro", uri=True)
+        mins = [(u - cr) / 60 for cr, u in c.execute(
+            "select created_at, updated_at from jobs where status='ready' "
+            "order by created_at desc limit 12")]
+        mins = [m for m in mins if 2 <= m <= 60]
+        busy = c.execute(
+            "select count(*) from jobs where status not in "
+            "('ready','rejected','failed','posted','duplicate','blocked','skipped') "
+            "and updated_at > ?", (time.time() - 7200,)).fetchone()[0]
+        if not mins:
+            return ""
+        per = statistics.median(mins)
+        total = per * (busy + 1)
+        return (f" Expected time: about {int(round(total))} min"
+                + (f" ({busy} render(s) ahead of it, ~{int(round(per))} min each)" if busy else
+                   " (nothing else rendering)") + ".")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 async def shorts_render_fn(args, *, ctx=None):
+    """No args: render the next automatic topic. series[+chapter]: queue that
+    manga (MangaDex) first so THIS render is the one Owner asked for."""
+    import re as _re
+    args = args or {}
+    series = str(args.get("series") or "").strip()
+    note = ""
+    if series:
+        if not _re.fullmatch(r"[^|\n:]{2,80}", series):
+            return "[error] series name looks invalid"
+        ch = str(args.get("chapter") or "").strip()
+        if ch and not _re.fullmatch(r"\d+(\.\d+)?", ch):
+            return "[error] chapter must be a number"
+        topic = f"manga: {series}" + (f"|ch{ch}" if ch else "")
+        import json as _json, urllib.request as _ur
+        try:
+            rq = _ur.Request(f"{RENDER_API}/api/backlog", method="POST",
+                             data=_json.dumps({"topic": topic, "source": "manual"}).encode(),
+                             headers={"Content-Type": "application/json"})
+            _ur.urlopen(rq, timeout=30).read()
+        except Exception as e:  # noqa: BLE001
+            return f"[error] could not queue {topic!r}: {type(e).__name__}: {e}"
+        note = f" (queued {topic!r} first)"
+    eta = _render_eta()
     code, body = await asyncio.to_thread(_http, "POST", f"{RENDER_API}/api/run", 900)
     if code == 200:
-        return "started a render; it takes several minutes. Use shorts_status to check."
+        return ("started a render" + note + "." + (eta or " It takes several minutes.")
+                + " Tell Owner the expected time. Use shorts_status to check.")
     return f"[error] renderer returned {code}: {body}"
 
 
@@ -243,3 +292,38 @@ async def linkedin_publish_fn(args, *, ctx=None):
     draft = str((args or {}).get("draft") or "latest").strip() or "latest"
     action = "--skip" if str((args or {}).get("action") or "post").lower() == "skip" else "--post"
     return await asyncio.to_thread(_run_linkedin_act, [action, draft])
+
+
+# -- Roblox-style story videos (roblox-factory, rendered on the Pi only) --
+ROBLOX = Path("/home/user/storage/roblox-factory/factory.py")
+
+
+def _run_roblox(argv: list, detach: bool = False) -> str:
+    """factory.py propose / make / status. make renders for ~20 minutes, so it is
+    detached; the factory pages Telegram itself when it starts and finishes."""
+    cmd = ["/usr/bin/python3", str(ROBLOX), *argv]
+    try:
+        if detach:
+            log = open(ROBLOX.parent / "make.log", "a")
+            subprocess.Popen(cmd, cwd=str(ROBLOX.parent), stdout=log, stderr=log, start_new_session=True)
+            return "started; the video arrives on Telegram in about 20 minutes. Nothing is posted anywhere."
+        p = subprocess.run(cmd, cwd=str(ROBLOX.parent), capture_output=True, text=True, timeout=300)
+        return (p.stdout or p.stderr).strip()[-3000:] or "[no output]"
+    except Exception as e:
+        return f"[error] {type(e).__name__}: {e}"
+
+
+async def roblox_propose_fn(args, *, ctx=None):
+    return await asyncio.to_thread(_run_roblox, ["propose"])
+
+
+async def roblox_make_fn(args, *, ctx=None):
+    a = args or {}
+    pid, n = str(a.get("proposal") or "").strip(), str(a.get("idea") or "").strip()
+    if not pid or not n.isdigit():
+        return "[error] need proposal id and idea number from roblox_status"
+    return await asyncio.to_thread(_run_roblox, ["make", pid, n], True)
+
+
+async def roblox_status_fn(args, *, ctx=None):
+    return await asyncio.to_thread(_run_roblox, ["status"])

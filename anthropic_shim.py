@@ -39,6 +39,7 @@ import os
 import time
 import uuid
 
+import asyncio
 import aiohttp
 from aiohttp import web
 
@@ -49,8 +50,13 @@ NIM_BASE = os.environ.get("NIM_BASE_URL",
 NIM_CHAT = NIM_BASE + "/chat/completions"
 NIM_KEY = os.environ.get("NVIDIA_API_KEY", "").strip()
 
+# 2026-11-06: nemotron-3-super was retired on NIM (404) and Rhea died with it.
 BACKEND_MODEL = os.environ.get("ANTHROPIC_SHIM_MODEL",
-                               "nvidia/nemotron-3-super-120b-a12b")
+                               "nvidia/nemotron-3-ultra-550b-a55b")
+# Tried in order when the model above errors (404/410/429/5xx).
+FALLBACK_MODELS = [m.strip() for m in os.environ.get(
+    "ANTHROPIC_SHIM_FALLBACKS",
+    "nvidia/nemotron-3-ultra-550b-a55b,nvidia/nemotron-3.5-super-vl-120b-a12b,mistralai/mistral-large-4-1t-a52b,nvidia/nemotron-3.5-lightning-30b-a3b").split(",") if m.strip()]
 PORT = int(os.environ.get("ANTHROPIC_SHIM_PORT", "11436"))
 HOST = os.environ.get("ANTHROPIC_SHIM_HOST", "127.0.0.1")
 TIMEOUT = int(os.environ.get("ANTHROPIC_SHIM_TIMEOUT", "300"))
@@ -216,6 +222,20 @@ def to_anthropic(data: dict, req_model: str) -> dict:
 # ---------------------------------------------------------------------------
 
 async def _call_nim(payload: dict) -> dict:
+    """Primary model, then FALLBACK_MODELS on a backend error."""
+    models = [payload.get("model") or BACKEND_MODEL]
+    models += [m for m in FALLBACK_MODELS if m not in models]
+    last = None
+    for m in models:
+        try:
+            return await _call_nim_once({**payload, "model": m})
+        except (web.HTTPBadGateway, asyncio.TimeoutError, aiohttp.ClientError) as e:
+            last = e
+            LOG.warning("nim model %s failed (%s), trying next", m, type(e).__name__)
+    raise last
+
+
+async def _call_nim_once(payload: dict) -> dict:
     if not NIM_KEY:
         raise web.HTTPBadGateway(text=json.dumps(
             {"type": "error", "error": {"type": "api_error",

@@ -226,6 +226,23 @@ def _scrape_glassdoor(role: str, location: str = "India", num: int = 5) -> List[
 def search_all_portals(role: str, location: str = "India", num_each: int = 8) -> List[Dict]:
     """Aggregate results from all job portals."""
     all_jobs = []
+    # 2026-11-06: the DuckDuckGo-HTML scrapers below return 0 (DDG blocks
+    # them), so every search said "no jobs found". Lead with the key-less job
+    # board APIs (Remotive/RemoteOK/Jobicy/Arbeitnow) that Zara's job_search uses.
+    try:
+        from utils.jobs import search_jobs as _board_search
+        for j in _board_search(role, "" if location.lower() in ("india", "") else location,
+                               limit=num_each * 2):
+            company = j.get("company") or ""
+            all_jobs.append({
+                "title": f"{j.get('title','')}" + (f" — {company}" if company else ""),
+                "source": j.get("source") or "job board",
+                "snippet": " ".join((j.get("description") or "").split())[:240],
+                "url": j.get("url") or "",
+                "location": j.get("location") or "",
+            })
+    except Exception as e:
+        logger.warning(f"job board search error: {e}")
     for fn in [_scrape_linkedin, _scrape_indeed, _scrape_naukri, _scrape_glassdoor]:
         try:
             all_jobs.extend(fn(role, location, num_each))

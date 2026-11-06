@@ -119,12 +119,29 @@ def web_fetch(url: str, query: str = "", summarize: bool = True) -> str:
 
     # Layer 2 — fetch
     try:
-        resp = requests.get(
-            url,
-            timeout=15,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; OwnerAgent/1.0)"},
-            stream=True,
-        )
+        # Security (2026-11-06): redirects are followed by hand so a public
+        # page cannot bounce the fetch into localhost / private / metadata.
+        from urllib.parse import urljoin as _urljoin
+        from utils.url_guard import unsafe_url_reason as _bad_url
+        _cur = url
+        for _hop in range(6):
+            resp = requests.get(
+                _cur,
+                timeout=15,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; OwnerAgent/1.0)"},
+                stream=True,
+                allow_redirects=False,
+            )
+            if not resp.is_redirect:
+                break
+            _nxt = _urljoin(_cur, resp.headers.get("location", ""))
+            resp.close()
+            _why = _bad_url(_nxt)
+            if _why:
+                return f"❌ Fetch refused: redirect to {_nxt} ({_why})"
+            _cur = _nxt
+        else:
+            return "❌ Fetch failed: too many redirects"
         content_type = resp.headers.get("content-type", "")
         raw = b""
         for chunk in resp.iter_content(8192):

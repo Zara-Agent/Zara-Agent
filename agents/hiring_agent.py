@@ -242,6 +242,22 @@ class HiringAgent(BaseSubAgent):
                 reg.add(skill)
             else:
                 missing.append(nm)
+        # 2026-11-06: web_search/web_fetch are not gateway skills any more, so
+        # the recruiter had no way to read GitHub. Provide them locally.
+        from gateway.skill import Skill as _Skill
+        from utils.web_utils import web_search as _ws, web_fetch as _wf
+        from utils.url_guard import unsafe_url_reason as _bad_url
+        if "web_search" in missing:
+            reg.add(_Skill("web_search", "Search the web. Returns titles, URLs and snippets.",
+                           {"properties": {"query": {"type": "string"}}, "required": ["query"]},
+                           lambda args, ctx=None: _ws(args["query"], 6)))
+            missing.remove("web_search")
+        if "web_fetch" in missing:
+            reg.add(_Skill("web_fetch", "Fetch a URL (web page or JSON API such as api.github.com) and return its text.",
+                           {"properties": {"url": {"type": "string"}}, "required": ["url"]},
+                           lambda args, ctx=None: (lambda _w: f"[error] refused: {_w}" if _w else
+                                                     _wf(args["url"], summarize=False)[:20000])(_bad_url(args["url"]))))
+            missing.remove("web_fetch")
         if missing:
             logger.warning(f"recruiter: missing tools {missing}")
 

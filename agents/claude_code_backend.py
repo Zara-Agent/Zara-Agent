@@ -87,6 +87,21 @@ MAX_CONTEXT = os.environ.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "60000")
 _RUN_LOCK = asyncio.Lock()
 WORKTREE_ROOT = os.environ.get("ZARA_CODER_WORKTREES", "/tmp/rhea-worktrees")
 
+# 2026-11-06 (Owner): Rhea runs ON the Pi. She may call the Pi's own local
+# services (factory :7123, etc.) over localhost -- still no outside network.
+# Security (2026-11-06 review): prefix rules must pin host:PORT/ so that
+# "http://localhost@evil.com" or "http://localhost.evil.com" cannot match.
+_LOCAL_PORTS = (7123, 8090, 8765, 8078, 8092, 8093)
+_LOCAL_HTTP = [f"Bash(curl {f}{q}http://{h}:{port}/*)"
+               for h in ("127.0.0.1", "localhost") for port in _LOCAL_PORTS
+               for q in ("", "'", '"')
+               for f in ("", "-s ", "-sS ")] + ["Bash(python3 scripts/factory_local.py*)"]
+# GET only: anything that sends a body, changes the method or writes a file is
+# denied (deny beats allow), so injected text cannot POST to local services.
+_CURL_DENY = ",".join(f"Bash(curl{w}{flag}*)" for w in (" ", " * ")
+                      for flag in ("-d", "--data", "-X", "--request", "-F", "--form", "-T",
+                                   "--upload-file", "-o", "--output", "-O", "-K", "--config"))
+
 # Read/edit/test only. No network, no installs, no deletes -- the coder gets
 # what it needs to fix and verify code and nothing that can reach outward.
 _WRITE_PROFILE = ",".join([
@@ -94,7 +109,7 @@ _WRITE_PROFILE = ",".join([
     "Bash(python3*)", "Bash(pytest*)", "Bash(ls*)", "Bash(cat*)",
     "Bash(head*)", "Bash(tail*)", "Bash(grep*)", "Bash(find*)",
     "Bash(git diff*)", "Bash(git status*)",
-])
+] + _LOCAL_HTTP)
 
 # Look but do not touch. For agents whose job is analysis: they get real file
 # access so they stop guessing at contents, and no way to change anything.
@@ -103,6 +118,16 @@ _READ_PROFILE = ",".join([
     "Bash(ls*)", "Bash(cat*)", "Bash(head*)", "Bash(tail*)",
     "Bash(grep*)", "Bash(find*)", "Bash(git log*)", "Bash(git diff*)",
 ])
+
+_WHERE_YOU_ARE = (
+    "ENVIRONMENT: you are running ON Owner's Raspberry Pi 5 (hostname rpi5, user youruser) "
+    "right now. You do NOT need ssh and must never try it: every path like /home/user/... "
+    "or /opt/zara-data/... is local, and the Pi's services are on localhost "
+    "(e.g. shorts-factory http://127.0.0.1:7123). Run commands yourself with your Bash tool; "
+    "allowed: python3, pytest, ls/cat/head/tail/grep/find, git diff/status, and GET-only "
+    "curl to http://127.0.0.1:<port>/. To queue or start factory work use "
+    "`python3 scripts/factory_local.py jobs|backlog|queue \"manga: <Series>|ch<N>\"|run`. Do not hand commands back to Owner to run -- "
+    "if a command is denied, say exactly which one and why.\n\n")
 
 PROFILES = {"write": _WRITE_PROFILE, "read": _READ_PROFILE}
 
@@ -423,7 +448,7 @@ async def _run_locked(task: str, profile: str, agent: str = "coder",
         # pre-approval, and acceptEdits then approves the edit anyway. Sia
         # wrote a file on the "read" profile because of exactly that. Deny
         # writes explicitly and drop the blanket edit approval.
-        _task = task + _SCOPE_HINT
+        _task = _WHERE_YOU_ARE + task + _SCOPE_HINT
         if _is_ui_task(task):
             _task += _DESIGN_HINT
             logger.info("claude_code: UI task — design bar appended")
@@ -434,7 +459,7 @@ async def _run_locked(task: str, profile: str, agent: str = "coder",
             _args += ["--permission-mode", "default",
                       "--disallowedTools", "Write,Edit,NotebookEdit"]
         else:
-            _args += ["--permission-mode", "acceptEdits"]
+            _args += ["--permission-mode", "acceptEdits", "--disallowedTools", _CURL_DENY]
         p = await asyncio.create_subprocess_exec(
             *_args, cwd=path, env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)

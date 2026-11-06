@@ -445,3 +445,19 @@ def load_ecc_rules() -> str:
                 except Exception:
                     pass
     return rules_text
+
+
+# 2026-11-06 (Owner): self-continue variable, read by gateway/agent_loop.run_turn.
+_NEXT_TURN_RULE = (
+    "\n\nSELF-CONTINUE: if the work Owner asked for is NOT finished yet and you need "
+    "another turn (more steps, waiting on a result, checking your own output), end your "
+    "reply with [[NEXT_TURN: short note to yourself about what to do next]]. That reply is "
+    "NOT sent to Owner; it comes back to you as your next turn. Only send a normal reply "
+    "(without the tag) when the work is actually done or truly blocked on him. Never use it "
+    "for chit-chat."
+)
+_build_system_prompt_base = build_system_prompt
+
+
+def build_system_prompt(*args, **kwargs):
+    return _build_system_prompt_base(*args, **kwargs) + _NEXT_TURN_RULE
