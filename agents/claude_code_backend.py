@@ -372,6 +372,14 @@ async def run_task(task: str, *, profile: str = "write",
     """
     if not available():
         raise ClaudeCodeUnavailable(f"claude CLI not found at {CLAUDE_BIN}")
+    # Queue behind the running task instead of bouncing it: Rhea/Sia/Zoya share
+    # one lock, so a second request used to come back "[busy]", count as a failed
+    # attempt and spam Owner with closer alerts.
+    _waited = 0.0
+    _cap = float(os.environ.get("ZARA_CODER_QUEUE_S", "900"))
+    while _RUN_LOCK.locked() and _waited < _cap:
+        await asyncio.sleep(3)
+        _waited += 3
     if _RUN_LOCK.locked():
         return {"output": "[busy] another coding task is already running — "
                           "try again when it finishes",

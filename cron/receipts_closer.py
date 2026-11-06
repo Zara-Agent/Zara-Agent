@@ -136,6 +136,8 @@ async def _redispatch_bg(row) -> None:
             _redispatch(row), float(os.environ.get("ZARA_SUBAGENT_TIMEOUT_S", "1800")))
         if result is not None:
             R.record_completion(row["id"], result)
+            if "[busy]" in (getattr(result, "output", "") or "")[:80]:
+                return  # lock contention is not a result; don't page Owner with it
             ping_owner(f"[{row['subagent']} re-run after an earlier failure] "
                        f"task: {str(row['task_text'])[:150]}\n\n"
                        f"{(getattr(result, 'output', '') or '')[:1500]}")

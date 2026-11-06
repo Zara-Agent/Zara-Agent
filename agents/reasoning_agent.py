@@ -82,6 +82,19 @@ class ReasoningAgent(BaseSubAgent):
     async def run_task(
         self, task: str, context: Optional[Dict] = None, chat_id: Optional[int] = None
     ) -> SubAgentResult:
+        from agents import handoff as _ho
+        _t = task + _ho.SIA_HINT if _ho.wants_change(task) else task
+        res = await self._run_task_inner(_t, context, chat_id)
+        try:
+            return await _ho.maybe_handoff(task, res, context, chat_id)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("sia->rhea handoff failed (%s: %s); returning Sia's answer",
+                           type(_e).__name__, _e)
+            return res
+
+    async def _run_task_inner(
+        self, task: str, context: Optional[Dict] = None, chat_id: Optional[int] = None
+    ) -> SubAgentResult:
         # Claude Code backend (ZARA_REASONER_BACKEND=claude_code): separate process,
         # own git worktree, read-only — no Edit/Write.
         # Falls through to the loop below on any failure.

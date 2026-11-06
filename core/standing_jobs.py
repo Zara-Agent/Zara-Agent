@@ -217,7 +217,22 @@ def _summarise_channel(text: str, extras: Optional[dict]) -> str:
     return summary
 
 
+_CHANNEL_CACHE = Path.home() / ".agent_data" / "channel_report_cache.txt"
+_CHANNEL_CACHE_TTL = float(os.environ.get("ZARA_CHANNEL_CACHE_S", "10800"))  # 3 h
+
+
 async def shorts_channel_report(extras: Optional[dict] = None) -> str:
+    # shortlens scrapes ~245 pages one by one (~12 min). Reuse a recent result so
+    # "yt stats?" answers at once; ask again after the TTL for fresh numbers.
+    try:
+        age = time.time() - _CHANNEL_CACHE.stat().st_mtime
+        if age < _CHANNEL_CACHE_TTL:
+            _txt = _CHANNEL_CACHE.read_text(encoding="utf-8")
+            if _txt.strip():
+                return (f"EXACT FIGURES (as of {int(age // 60)} min ago):\n"
+                        f"{_summarise_channel(_txt, extras)}")
+    except OSError:
+        pass
     proc = await asyncio.create_subprocess_exec(
         "python3", "shortlens.py", cwd=str(Path.home() / "storage" / "zara-bridge"),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -231,6 +246,10 @@ async def shorts_channel_report(extras: Optional[dict] = None) -> str:
         return "[error] the channel report came back empty"
     # Kept short: a long tool result reaches the model as a file it can't open
     # here, and it then guesses the numbers.
+    try:
+        _CHANNEL_CACHE.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
     return f"EXACT FIGURES:\n{_summarise_channel(text, extras)}"
 
 
