@@ -952,6 +952,10 @@ async def run():
             r"^\s*The user is replying to this earlier message:.*?Their new message is:.*?(?=\Z|\n\n)",
             "", text, count=1, flags=_re.IGNORECASE | _re.DOTALL,
         )
+        text = _re.sub(
+            r"^\s*Owner is replying to .*?HIS NEW MESSAGE:.*?(?=\Z|\n\n)",
+            "", text, count=1, flags=_re.IGNORECASE | _re.DOTALL,
+        )
         # Collapse runs of 3+ blank lines that may have been left
         # behind after stripping, then lstrip.
         text = _re.sub(r"\n{3,}", "\n\n", text).strip()
@@ -1260,17 +1264,23 @@ async def run():
         # (qwen3-4b-fast) can't miss it. The previous format used
         # repr() which 4B models often treat as a no-op string and
         # ignore. Plain quoted prose works better.
-        quoted = (replied_text[:400] + '...') if len(replied_text) > 400 else replied_text
+        # 2026-11-06: the quote used to be cut at 400 chars and followed by a
+        # "re-derive it with a tool" order, so replying to one of her longer
+        # messages (or a file/report) left her unable to read what he meant.
+        # Keep the head AND tail of long quotes and say plainly whose message it is.
+        _lim = 1800
+        quoted = replied_text if len(replied_text) <= _lim else (
+            replied_text[:_lim * 2 // 3] + "\n[...middle cut...]\n" + replied_text[-_lim // 3:])
+        _who = ("YOUR OWN earlier message" if getattr(replied, "out", False)
+                else "a message Owner sent earlier")
         return (
-            f"The user is replying to this earlier message:\n\n"
-            f"  > {quoted}\n\n"
-            f"Their new message is:\n\n"
-            f"  > {text}\n\n"
-            f"The earlier message shows only WHAT THE USER IS REFERRING TO. "
-            f"It is conversation history, NOT verified fact: if it contains "
-            f"file listings, command output, numbers, or any other claim about "
-            f"the real world, you must re-derive it with a tool instead of "
-            f"repeating it.",
+            f"Owner is replying to {_who}. Read it: it is what 'this', 'that' and "
+            f"'it' in his new message refer to.\n\n"
+            f"QUOTED MESSAGE:\n  > " + quoted.replace("\n", "\n  > ") + "\n\n"
+            f"HIS NEW MESSAGE:\n  > {text}\n\n"
+            f"Use the quoted message to understand him. Only if it states checkable "
+            f"facts (file listings, command output, numbers) re-verify THOSE with a "
+            f"tool before repeating them.",
             replied_text,
         )
 

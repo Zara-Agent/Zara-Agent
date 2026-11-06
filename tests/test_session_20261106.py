@@ -238,3 +238,9 @@ def test_render_rejects_bad_series_and_chapter():
     assert r.startswith("[error]")
     r = asyncio.run(PT.shorts_render_fn({"series": "Real Series", "chapter": "abc"}))
     assert r.startswith("[error]")
+
+
+# --- continuity rule is part of every system prompt ---------------------------------
+def test_system_prompt_tells_her_not_to_reask_answered_questions():
+    from core.system_prompt import build_system_prompt
+    assert "CONTINUITY" in build_system_prompt()

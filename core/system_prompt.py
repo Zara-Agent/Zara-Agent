@@ -111,6 +111,14 @@ _GERMAN_TUTOR_SECTION = (
 )
 
 
+_CONTINUITY_RULE = (
+    "\n\nCONTINUITY: turns shown with a time stamp are REAL earlier conversation (a "
+    "restart or a gap only makes them look old). Use them. Never re-ask something Owner "
+    "already told you there (how his day was, what he is working on, what he asked for) - "
+    "refer back to it instead. If you truly cannot see it, say so once; do not ask again."
+)
+
+
 def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
     # `surface` selects which capability set Zara is told she has: "telegram"
     # (telethon user-account tools + tg:// mentions) or "discord" (channel
@@ -460,4 +468,4 @@ _build_system_prompt_base = build_system_prompt
 
 
 def build_system_prompt(*args, **kwargs):
-    return _build_system_prompt_base(*args, **kwargs) + _NEXT_TURN_RULE
+    return _build_system_prompt_base(*args, **kwargs) + _NEXT_TURN_RULE + _CONTINUITY_RULE
