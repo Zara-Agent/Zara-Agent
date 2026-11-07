@@ -1313,3 +1313,43 @@ async def manga_lookup_fn(args, *, ctx=None):
         for r in mu[:3]:
             out.append(_mu_line(r))
     return "\n".join(out)
+
+
+
+# 2026-11-07: Owner said "a chat message". Zara had no way to know which videos the factory made, web-
+# searched the whole sentence and gave up. This lists them so "a chat message" maps
+# to a real series + chapter for manga_download.
+_FACTORY_DB = "/home/user/storage/shorts-factory/data/jobs.db"
+_FACTORY_JOBS = "/home/user/storage/shorts-factory/data/jobs"
+
+
+def factory_manga_videos_fn(args, *, ctx=None):
+    import json as _json, os as _os, re as _re, sqlite3 as _sq, time as _t
+    q = str((args or {}).get("query") or "").lower()
+    words = [w for w in _re.findall(r"[a-z0-9]+", q) if len(w) > 2]
+    try:
+        con = _sq.connect(f"file:{_FACTORY_DB}?mode=ro", uri=True)
+        rows = con.execute("select id, status, updated_at from jobs where status in ('ready','posted') "
+                           "order by updated_at desc limit 80").fetchall()
+    except Exception as e:  # noqa: BLE001
+        return f"[error] factory jobs not readable: {type(e).__name__}"
+    out = []
+    for jid, status, ts in rows:
+        try:
+            src = _json.load(open(_os.path.join(_FACTORY_JOBS, jid, "source.json")))
+            meta = _json.load(open(_os.path.join(_FACTORY_JOBS, jid, "meta.json")))
+        except Exception:
+            continue
+        series = src.get("series")
+        if not series:
+            continue
+        hay = f"{series} {meta.get('title', '')} {meta.get('description', '')}".lower()
+        score = sum(w in hay for w in words)
+        out.append((score, ts, f"{series} | ch {src.get('chapter')} | {status} | "
+                               f"{_t.strftime('%d %b %H:%M', _t.localtime(ts))} | {meta.get('title', '')[:90]}"))
+    if not out:
+        return "The factory has no finished manga videos."
+    out.sort(key=lambda x: (-x[0], -x[1]))
+    head = ("Manga videos the factory made, best match first (series | chapter | status | when | title). "
+            "To send the manga itself, call manga_download with the series name and chapter.")
+    return head + "\n" + "\n".join(line for _, _, line in out[:15])
