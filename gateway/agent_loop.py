@@ -548,6 +548,21 @@ class AgentLoop:
         if _next_turn_note(result.assistant_text) is not None:
             result.assistant_text = (_drop_next_turn(result.assistant_text)
                                      or "Still working on it, I hit my self-continue limit.")
+        # 2026-11-07: "a chat message" answered with ZERO tools, four times running --
+        # her own earlier "that's not a title" replies kept steering her. When he
+        # is asking for a manga and she used no tool, re-run once with the exact
+        # steps instead of letting the argument stand.
+        if _wants_manga_file(session, user_text) and not (result.tool_calls or []):
+            logger.warning("manga request answered with no tool - forcing the lookup (chat=%s)",
+                           getattr(session, "chat_id", "?"))
+            result = await self._run_turn_once(session, (
+                "[tool-required] Owner wants a manga SENT as a file. Do not discuss whether "
+                "his words are a title. Step 1: call factory_manga_videos with his words "
+                "(it lists the manga videos his factory made, e.g. 'girl shy' -> The Girl "
+                "Who's Bad at Expressing Herself). Step 2: call manga_download with the "
+                "exact series and chapter it returns (latest chapter if he gave none). "
+                f"His messages: {_recent_user_text(session, user_text)[:800]}"),
+                ctx=ctx, on_token=on_token)
         for attempt in range(self._AUTO_RETRIES):
             why = _unfinished_reason(result.assistant_text)
             if not why:
@@ -1847,6 +1862,29 @@ def _strip_emoji_and_baba(text, keep_emoji=False):
     out = _re.sub(r"[ \t]{2,}", " ", out)
     out = _re.sub(r" +([,.!?])(?=\s|$)", r"\1", out)
     return out.strip() or text
+
+
+_MANGA_WORD_RE = _re.compile(r"\b(manga|manhwa|manhua|chapter|ch ?\d+)\b", _re.I)
+_SEND_WORD_RE = _re.compile(r"\b(bhej\w*|send|download|de do|dede|chahiye|padhna|try again|dobara|phir se|that one)\b", _re.I)
+
+
+def _recent_user_text(session, user_text, n=3):
+    parts = []
+    try:
+        for t in session.recent_turns(8)[::-1]:
+            if t.user_text and not t.user_text.startswith("["):
+                parts.append(t.user_text)
+            if len(parts) >= n:
+                break
+    except Exception:
+        pass
+    return " | ".join([user_text or ""] + parts[::-1])
+
+
+def _wants_manga_file(session, user_text):
+    """He is asking for a manga to be sent (this message or the last few)."""
+    recent = _recent_user_text(session, user_text)
+    return bool(_MANGA_WORD_RE.search(recent) and _SEND_WORD_RE.search(recent))
 
 
 def _unfinished_reason(text):

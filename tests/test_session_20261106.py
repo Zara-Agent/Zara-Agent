@@ -413,3 +413,27 @@ def test_short_partial_still_says_snag():
     c = _FakeClient()
     asyncio.run(SAB.deliver_agent_result(c, 1, "coder", "[error] could not apply", "partial"))
     assert any("snag" in m for m in c.msgs) and not c.files
+
+
+# --- manga request answered without a tool gets forced through the lookup -------------
+class _T:
+    def __init__(self, u):
+        self.user_text = u
+
+
+class _S:
+    def __init__(self, users):
+        self._t = [_T(u) for u in users]
+
+    def recent_turns(self, n):
+        return self._t[-n:]
+
+
+def test_wants_manga_file_sees_earlier_request_on_try_again():
+    s = _S(["jo nayi video bani na the girl who's shy, uski manga bhej", "send that manga"])
+    assert AL._wants_manga_file(s, "try again")
+
+
+def test_plain_chat_about_manga_does_not_force_tools():
+    assert not AL._wants_manga_file(_S(["hi"]), "manga kaisa laga tujhe?")
+    assert not AL._wants_manga_file(_S([]), "kya haal")
