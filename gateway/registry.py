@@ -270,6 +270,8 @@ class SkillRegistry:
         "reach_search", "reach_read", "share_file", "list_skills",
         # casual content
         "anime_recommend", "anime_popular", "manga_search", "manga_chapters",
+        # 2026-11-07: "a chat message" is a chat-mode ask; without these she had no way to send one
+        "manga_download", "factory_manga_videos",
         "book_lookup", "shop_search",
     })
 
