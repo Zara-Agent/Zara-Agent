@@ -416,6 +416,12 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
         return
     chat_id = int(chat_id)
     body = (output or "").strip()
+    # 2026-11-07: "partial" means a few tool calls failed (a blocked page), not
+    # that the work failed. Nova's real brief with 2 unreadable sources arrived
+    # as "hit a snag" with no .md. A substantial report is delivered as a report.
+    if status == "partial" and len(body) > 600 and \
+            not body.lstrip().lower().startswith(("[error", "error")):
+        status = "success"
     try:  # mirror every user-facing delivery to Discord #agent-reports
         from core.discord_ping import post as _discord_post
         _icon = "\u2705" if status == "success" else f"\u26a0\ufe0f {status}"

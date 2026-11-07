@@ -398,3 +398,18 @@ def test_ollama_non_quota_error_does_not_rotate(monkeypatch):
     monkeypatch.setattr(N, "_KEY_EPS", [_Ep("key1")])
     with pytest.raises(N.UpstreamFailure):
         asyncio.run(N._call_ollama({"messages": []}, "m", 30))
+
+
+def test_partial_report_is_delivered_as_a_report(monkeypatch, tmp_path):
+    monkeypatch.setattr(SAB, "_LAST_BRIEF", tmp_path / "last.txt")
+    c = _FakeClient()
+    body = ("ML/AI Research Briefing. " + "A finding with a source link. " * 40
+            + " One line on what I could not get: OpenAI page blocked.")
+    asyncio.run(SAB.deliver_agent_result(c, 1, "ml_intern", body, "partial"))
+    assert c.files and not any("snag" in m for m in c.msgs)
+
+
+def test_short_partial_still_says_snag():
+    c = _FakeClient()
+    asyncio.run(SAB.deliver_agent_result(c, 1, "coder", "[error] could not apply", "partial"))
+    assert any("snag" in m for m in c.msgs) and not c.files
