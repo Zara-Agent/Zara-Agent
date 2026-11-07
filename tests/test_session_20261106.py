@@ -437,3 +437,14 @@ def test_wants_manga_file_sees_earlier_request_on_try_again():
 def test_plain_chat_about_manga_does_not_force_tools():
     assert not AL._wants_manga_file(_S(["hi"]), "manga kaisa laga tujhe?")
     assert not AL._wants_manga_file(_S([]), "kya haal")
+
+
+def test_now_try_after_she_argued_about_a_manga_title_forces_tools():
+    class T:
+        def __init__(s, u, a=""):
+            s.user_text, s.assistant_text = u, a
+    class S:
+        def recent_turns(s, n):
+            return [T("abbe dekh sahi se", "girl who is shy is not a manga title"),
+                    T("try again", "still not a series name on MangaDex")][-n:]
+    assert AL._wants_manga_file(S(), "now try")

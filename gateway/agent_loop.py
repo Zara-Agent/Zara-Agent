@@ -1865,7 +1865,7 @@ def _strip_emoji_and_baba(text, keep_emoji=False):
 
 
 _MANGA_WORD_RE = _re.compile(r"\b(manga|manhwa|manhua|chapter|ch ?\d+)\b", _re.I)
-_SEND_WORD_RE = _re.compile(r"\b(bhej\w*|send|download|de do|dede|chahiye|padhna|try again|dobara|phir se|that one)\b", _re.I)
+_SEND_WORD_RE = _re.compile(r"\b(bhej\w*|send|download|de do|dede|chahiye|padhna|try|dobara|phir se|that one|wahi)\b", _re.I)
 
 
 def _recent_user_text(session, user_text, n=3):
@@ -1882,9 +1882,17 @@ def _recent_user_text(session, user_text, n=3):
 
 
 def _wants_manga_file(session, user_text):
-    """He is asking for a manga to be sent (this message or the last few)."""
-    recent = _recent_user_text(session, user_text)
-    return bool(_MANGA_WORD_RE.search(recent) and _SEND_WORD_RE.search(recent))
+    """He is asking for a manga to be sent: a send/retry word in this message or
+    the last few, with manga the topic of the recent exchange (his last 6 messages
+    or her last 2 replies -- now try after she argued about a manga title)."""
+    recent = _recent_user_text(session, user_text, n=6)
+    theirs = ""
+    try:
+        theirs = " ".join((t.assistant_text or "") for t in session.recent_turns(2))
+    except Exception:
+        pass
+    return bool(_SEND_WORD_RE.search(_recent_user_text(session, user_text, n=2))
+                and (_MANGA_WORD_RE.search(recent) or _MANGA_WORD_RE.search(theirs)))
 
 
 def _unfinished_reason(text):
