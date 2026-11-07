@@ -563,6 +563,12 @@ class AgentLoop:
                 "exact series and chapter it returns (latest chapter if he gave none). "
                 f"His messages: {_recent_user_text(session, user_text)[:800]}"),
                 ctx=ctx, on_token=on_token)
+            # 2026-11-07: even the forced retry used no tool. Do it in code.
+            if not any("manga_download" in str(c.get("name", c)) for c in (result.tool_calls or [])):
+                sent = await _send_manga_directly(session, user_text, ctx)
+                if sent:
+                    result.assistant_text = sent
+                    return result
         for attempt in range(self._AUTO_RETRIES):
             why = _unfinished_reason(result.assistant_text)
             if not why:
@@ -1879,6 +1885,36 @@ def _recent_user_text(session, user_text, n=3):
     except Exception:
         pass
     return " | ".join([user_text or ""] + parts[::-1])
+
+
+async def _send_manga_directly(session, user_text, ctx):
+    """Map his words to a factory manga video and send that chapter, no model."""
+    import re as _r
+    try:
+        from tools.manga_tools import factory_manga_videos_fn, manga_download_fn
+        recent = _recent_user_text(session, user_text, 6)
+        listing = factory_manga_videos_fn({"query": recent})
+        words = [w for w in _r.findall(r"[a-z0-9]+", recent.lower()) if len(w) > 2
+                 and w not in {"manga", "bhej", "send", "the", "jo", "wala", "wali", "uski",
+                               "nayi", "video", "bani", "try", "now", "again", "chapter"}]
+        best = None
+        for line in listing.splitlines()[1:]:
+            parts = [x.strip() for x in line.split("|")]
+            if len(parts) < 2:
+                continue
+            score = sum(w in line.lower() for w in words)
+            if score and (best is None or score > best[0]):
+                best = (score, parts[0], parts[1].replace("ch", "").strip())
+        if not best:
+            return None
+        m = _r.search(r"\b(?:ch(?:apter)?\s*)(\d+)", recent, _r.I)
+        chapter = m.group(1) if m else best[2]
+        logger.warning("manga fallback: sending %s ch %s directly", best[1], chapter)
+        out = await manga_download_fn({"title": best[1], "chapter": chapter}, ctx=ctx)
+        return str(out or f"{best[1]} ch {chapter} bhej diya.")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("manga fallback failed: %s", e)
+        return None
 
 
 def _wants_manga_file(session, user_text):
