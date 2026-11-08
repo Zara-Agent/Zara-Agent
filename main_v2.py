@@ -860,7 +860,31 @@ async def run():
 
         from proactive import RoutineSchedulerLoop
         asyncio.create_task(RoutineSchedulerLoop(memory).run())
-        logger.info("cron: ZARA_CRON_PRIMARY=0 — legacy proactive loops active")
+
+        # Portfolio digest (weekly Monday 09:00) — not in the cron registry
+        # when ZARA_CRON_PRIMARY=0, so run a small weekly checker here so
+        # Owner still gets his graph + report digest on the legacy path.
+        import datetime as _dt
+
+        async def _pf_digest_legacy():
+            import cron.jobs as _cron_jobs
+            _cron_jobs.bootstrap(memory)
+            _cron_jobs._gateway = gw
+            while True:
+                now = _dt.datetime.now()
+                # Monday = 0 in Python weekday(); only the 09:00 window.
+                if now.weekday() == 0 and now.hour == 9 and now.minute < 5:
+                    try:
+                        await _cron_jobs.tick_portfolio_digest()
+                    except Exception:
+                        logger.exception("portfolio digest legacy failed")
+                    # Avoid re-firing all hour; next check after the window.
+                    await asyncio.sleep(3600)
+                else:
+                    await asyncio.sleep(300)  # check every 5 min
+        asyncio.create_task(_pf_digest_legacy())
+
+        logger.info("cron: ZARA_CRON_PRIMARY=0 — legacy proactive loops active (+ portfolio digest)")
 
     channel_monitor = ChannelMonitor()
 
@@ -1103,6 +1127,17 @@ async def run():
             return text, None
         if not replied:
             return text, None
+        # 2026-11-08: Rhea posted two drafts he never picked. A LinkedIn post now
+        # needs Owner's own "send/post" reply to that exact draft message.
+        try:
+            import re as _re2, json as _j2, time as _t2
+            _m = _re2.search(r"LinkedIn draft ([0-9a-f]{8})", getattr(replied, "raw_text", "") or "")
+            if _m and _re2.search(r"\b(send|post|publish|bhej\w*|daal\w*|kar de)\b", text, _re2.I):
+                open("/home/user/storage/linkedin-factory/data/zara_approved.json", "w").write(
+                    _j2.dumps({"draft": _m.group(1), "at": _t2.time()}))
+                logger.info("linkedin: Owner approved draft %s by reply", _m.group(1))
+        except Exception as _e:
+            logger.warning("linkedin approval record failed: %s", _e)
         # If they replied to a VIDEO, analyze it (frames → vision) and feed
         # that in, so "what's happening in this?" on a reel works.
         try:

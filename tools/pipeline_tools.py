@@ -291,6 +291,21 @@ async def linkedin_drafts_fn(args, *, ctx=None):
 async def linkedin_publish_fn(args, *, ctx=None):
     draft = str((args or {}).get("draft") or "latest").strip() or "latest"
     action = "--skip" if str((args or {}).get("action") or "post").lower() == "skip" else "--post"
+    if action == "--post":
+        # 2026-11-08: only the draft Owner replied "send" to, within 15 min, once.
+        import json as _j, time as _t
+        ap = Path("/home/user/storage/linkedin-factory/data/zara_approved.json")
+        try:
+            rec = _j.loads(ap.read_text())
+        except Exception:
+            rec = {}
+        if not rec or _t.time() - float(rec.get("at", 0)) > 900:
+            return ("[refused] No LinkedIn approval from Owner. He must reply 'send' to the "
+                    "'LinkedIn draft <id>' message itself. Nothing was posted.")
+        if not str(rec.get("draft", "")).startswith(draft[:8]) or len(draft) < 8:
+            return (f"[refused] Owner approved draft {rec.get('draft')}, not {draft!r}. "
+                    "Nothing was posted.")
+        ap.unlink(missing_ok=True)
     return await asyncio.to_thread(_run_linkedin_act, [action, draft])
 
 
