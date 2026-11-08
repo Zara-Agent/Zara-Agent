@@ -288,6 +288,7 @@ class AgentLoop:
         r"\b(it'?s|its|that'?s|file is) (coming|uploading|sending|"
         r"on its way|on the way)\b|"
         r"\bon (its|the) way\b|"
+        r"\balmost (done|ready|there)\b|\bany moment now\b|\b(aa|aa?ra|bhej) rah[aie] h(ai|u|un)\b|"
         r"\bwill land (here|in)\b|\bland(s|ing)? here in\b|"
         r"\bany (moment|minute|second) now\b|"
         r"bhej rah[ia]|bhej rh[ia]|bhejti hu|"
@@ -378,22 +379,9 @@ class AgentLoop:
         try:
             gw = getattr(ctx, "gateway", None) if ctx is not None else None
             inflight = getattr(gw, "_agent_inflight", None) or {}
-            # Handle case where chat_id might not be convertible to int
-            # or where inflight uses different key types
-            try:
-                cid = int(chat_id)
-                # First, try treating it as a dict-like object (chat_id -> agent)
-                return cid in inflight
-            except (TypeError, ValueError):
-                pass
-
-            # Then, try treating it as an iterable of (agent, chat_id) tuples
-            try:
-                return any(c == chat_id for (_agent, c) in inflight)
-            except (TypeError, ValueError):
-                pass
-
-            return False
+            cid = int(chat_id)
+            # Gateway keys are (agent_name, chat_id) tuples.
+            return any((k[1] if isinstance(k, tuple) else k) == cid for k in inflight)
         except Exception:  # noqa: BLE001
             return False
 
@@ -1872,6 +1860,10 @@ def _strip_emoji_and_baba(text, keep_emoji=False):
 
 _MANGA_WORD_RE = _re.compile(r"\b(manga|manhwa|manhua|chapter|ch ?\d+)\b", _re.I)
 _SEND_WORD_RE = _re.compile(r"\b(bhej\w*|send|download|de do|dede|chahiye|padhna|try|dobara|phir se|that one|wahi)\b", _re.I)
+# 2026-11-07: Zara's successful manga delivery looks like
+#   sent "The Girl Who Is Shy" Ch5 as PDF (15 pages, 2.3MB) ✅
+# matching this in her recent reply means she already sent it — don't re-trigger.
+_MANGA_DELIVERED_RE = _re.compile(r"\bsent\s+(.+?)\s+ch\s?(\d+)\s+as\s+(PDF|CBZ)", _re.IGNORECASE)
 
 
 def _recent_user_text(session, user_text, n=3):
@@ -1918,17 +1910,12 @@ async def _send_manga_directly(session, user_text, ctx):
 
 
 def _wants_manga_file(session, user_text):
-    """He is asking for a manga to be sent: a send/retry word in this message or
-    the last few, with manga the topic of the recent exchange (his last 6 messages
-    or her last 2 replies -- now try after she argued about a manga title)."""
-    recent = _recent_user_text(session, user_text, n=6)
-    theirs = ""
-    try:
-        theirs = " ".join((t.assistant_text or "") for t in session.recent_turns(2))
-    except Exception:
-        pass
-    return bool(_SEND_WORD_RE.search(_recent_user_text(session, user_text, n=2))
-                and (_MANGA_WORD_RE.search(recent) or _MANGA_WORD_RE.search(theirs)))
+    """2026-11-08: only THIS message counts. Looking back 6 messages made every
+    later "a chat message"/"try" send a random manga."""
+    t = str(user_text or "")
+    if t.startswith("["):
+        return False
+    return bool(_MANGA_WORD_RE.search(t) and _SEND_WORD_RE.search(t))
 
 
 def _unfinished_reason(text):

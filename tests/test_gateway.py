@@ -672,7 +672,7 @@ def test_eval_skill_in_registry():
             assert sk is not None
             assert "name" in sk.parameters.get("required", [])
             assert "call_args" in sk.parameters.get("required", [])
-            assert sk.always_on is True
+            assert sk.always_on is False  # self-modify tool, opt-in since 93cca41
         finally:
             await g.shutdown()
     asyncio.run(go())

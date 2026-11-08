@@ -431,7 +431,10 @@ class _S:
 
 def test_wants_manga_file_sees_earlier_request_on_try_again():
     s = _S(["jo nayi video bani na the girl who's shy, uski manga bhej", "send that manga"])
-    assert AL._wants_manga_file(s, "try again")
+    # 2026-11-08: earlier messages no longer count; they made every later
+    # "bhej" send a random manga.
+    assert not AL._wants_manga_file(s, "try again")
+    assert AL._wants_manga_file(s, "girl wali manga bhej")
 
 
 def test_plain_chat_about_manga_does_not_force_tools():
@@ -447,4 +450,5 @@ def test_now_try_after_she_argued_about_a_manga_title_forces_tools():
         def recent_turns(s, n):
             return [T("abbe dekh sahi se", "girl who is shy is not a manga title"),
                     T("try again", "still not a series name on MangaDex")][-n:]
-    assert AL._wants_manga_file(S(), "now try")
+    assert not AL._wants_manga_file(S(), "now try")
+    assert not AL._wants_manga_file(S(), "haan bhej de")
