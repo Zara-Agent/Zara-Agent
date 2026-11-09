@@ -3368,14 +3368,14 @@ def _try_fast_toggle(session, text):
 # "zara wapas" goes back. Only while persona chat is on; persona off resets to Zara.
 _PERSONA_NAMES = ("zara", "zoya", "myra", "sia", "nova", "rhea", "all")
 _PERSONA_RX = re.compile(
-    r"^(?:/|switch to |talk to |)(zara|zoya|myra|sia|nova|rhea|group|sab|sabko|everyone)"
+    r"^(?:/|!|switch to |talk to |)(zara|zoya|myra|sia|nova|rhea|group|sab|sabko|everyone)"
     r"(?:\s+(?:se baat(?: kar(?:ni hai|na hai|ao|o)?)?|aa ?ja\w*|aa|ko bula\w*|wapas|back|"
     r"come here|on))?\s*[.!]*$", re.IGNORECASE)
 
 
 def _try_persona_switch(session, text):
     _t = (text or "").strip()
-    if _t.lower() in ("/all", "/everyone"):   # bare "all" stays normal chat
+    if _t.lower() in ("/all", "/everyone", "!all", "all girls", "all of you", "sab aa jao", "sab aa jaao"):   # bare "all" stays normal chat
         _t = "/group"
     m = _PERSONA_RX.match(_t)
     if not m:
