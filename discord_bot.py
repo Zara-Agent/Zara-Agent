@@ -155,7 +155,7 @@ def _register_discord_send(gw):
             return "[error] path is required"
         p = Path(path).expanduser()
         cid = _state.get("channel_id")
-        client = _clients.get("zara")
+        client = _acting_client()
         chan = client.get_channel(cid) if (client and cid) else None
         if p.is_file() and chan is not None:
             try:
@@ -189,7 +189,7 @@ def _register_discord_send(gw):
         if not text:
             return "[error] nothing to speak"
         cid = _state.get("channel_id")
-        client = _clients.get("zara")
+        client = _acting_client()
         chan = client.get_channel(cid) if (client and cid) else None
         if chan is None:
             return "[error] no active channel"
@@ -427,7 +427,7 @@ def _register_discord_extras(gw):
         if not path:
             return report
         cid = _state.get("channel_id")
-        client = _clients.get("zara")
+        client = _acting_client()
         chan = client.get_channel(cid) if (client and cid) else None
         if chan is not None:
             try:
@@ -666,9 +666,27 @@ def _register_tool_engine_discord(gw):
     logger.info("tool engine (discord, no telethon): %d registry entries", len(reg))
 
 
+def _acting_client():
+    """The Discord client of whichever agent is running this tool right now
+    (Rhea's DM / file / embed leave from Rhea's account, not Zara's). Falls
+    back to Zara's when the agent's bot is offline or nobody is delegated."""
+    try:
+        import agents.subagent_base as _sab
+        pet = _CANON2PET.get(_sab._ACTIVE_AGENT.get() or "")
+    except Exception:  # noqa: BLE001
+        pet = None
+    c = _clients.get(pet) if pet else None
+    try:
+        if c is not None and c.is_ready():
+            return c
+    except Exception:  # noqa: BLE001
+        pass
+    return _clients.get("zara")
+
+
 def _active_channel():
     cid = _state.get("channel_id")
-    client = _clients.get("zara")
+    client = _acting_client()
     return client.get_channel(cid) if (client and cid) else None
 
 
@@ -779,7 +797,7 @@ def _register_discord_native(gw):
         text = (args.get("text") or "").strip()
         if not (DISCORD_OWNER_ID and text):
             return "[error] need text (and owner id)"
-        client = _clients.get("zara")
+        client = _acting_client()
         try:
             uid = int(DISCORD_OWNER_ID)
             user = client.get_user(uid) or await client.fetch_user(uid)
@@ -979,6 +997,245 @@ async def _send_as_persona(channel, reply: str) -> None:
         return
     for who, body in plan:
         await _send_as(who, channel, body)
+
+
+_ZARA_CARD = ("# YOU ARE ZARA\nThe lead of the crew: warm, soft, lightly teasing, the one "
+              "who runs things. Hinglish when he uses it, never say 'baba'.")
+_round_lock = None
+
+
+def _notes_path(girl: str) -> Path:
+    d = Path(DATA_DIR) / "agent_memories"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{girl}_chat.md"
+
+
+def _notes_load(girl: str, n: int = 25) -> str:
+    try:
+        lines = _notes_path(girl).read_text(encoding="utf-8").splitlines()
+        return "\n".join(lines[-n:])
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _notes_add(girl: str, line: str) -> None:
+    try:
+        p = _notes_path(girl)
+        old = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+        old.append(line.replace("\n", " ")[:320])
+        p.write_text("\n".join(old[-200:]) + "\n", encoding="utf-8")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("notes for %s not saved: %s", girl, e)
+
+
+async def _transcript(channel, limit: int = 14) -> str:
+    ids = {c.user.id: pet for pet, c in _clients.items() if getattr(c, "user", None)}
+    rows = []
+    try:
+        async for m in channel.history(limit=limit):
+            t = (m.content or "").strip()
+            if not t:
+                continue
+            who = ids[m.author.id].title() if m.author.id in ids else (
+                "Owner" if not m.author.bot else (m.author.display_name or "bot"))
+            rows.append(f"{who}: {t}")
+    except Exception:  # noqa: BLE001
+        pass
+    rows.reverse()
+    return "\n".join(rows)
+
+
+async def _girl_reply(girl: str, channel, owner_text: str, nudge: str = "") -> str:
+    from gateway.agent_loop import LLMRequest, _CHAT_RULES, _GIRL_PERSONAS, _NO_FAKE_DONE
+    sess = _shared_session()
+    # Same prompt pieces Telegram uses (base persona + mode overlay + chat
+    # rules + her own persona) so a girl sounds the same on both apps.
+    persona = _GIRL_PERSONAS.get(girl, "")
+    try:
+        from gateway.agent_loop import _persona_overlay
+        _lp = _gw.loop.persona
+        _base = (_lp(sess.chat_id) if callable(_lp) else _lp) or ""
+        _mode_ov = _persona_overlay(getattr(sess, "persona_mode", None),
+                                    owner=_gw.loop.owner) or ""
+    except Exception:
+        _base, _mode_ov = _ZARA_CARD if girl == "zara" else "", ""
+    others = ", ".join(g.title() for g in ("zara", "zoya", "myra", "sia", "nova", "rhea") if g != girl)
+    mem = _notes_load(girl)
+    system = "\n\n".join(x for x in (_base.strip(), _mode_ov, _CHAT_RULES, _NO_FAKE_DONE, _DM_NOTE, persona) if x).replace("{owner}", "Owner") + (
+        f"\n\n# GROUP CHAT ON DISCORD\nYou are {girl.title()}, a separate person with your own "
+        f"account and your own memory. Also here: Owner and {others}; each of them is their own "
+        "agent and says her own things. Write ONLY your own next message: 2 to 4 lines with real substance (say something, do not just react), never open with \"haan owner\" or \"kya scene hai\" and never start like another girl did, no "
+        f"name prefix. Be friendly and don't lecture. Read what the others really said above and react to it; you can talk to "
+        "another girl directly by name, tease, disagree, back someone up. Stay in YOUR voice: do not copy the "
+        "others' wording, openers, emoji or length, and never repeat a line you already said above."
+        + (f"\n\n# YOUR OWN NOTES (what you remember)\n{mem}" if mem else ""))
+    if getattr(channel, "guild", 1) is None and "\n\n# GROUP CHAT ON DISCORD" in system:
+        # 2026-12-20: this is her own DM, not the group channel; say so.
+        _i = system.index("\n\n# GROUP CHAT ON DISCORD")
+        _j = system.find("\n\n# YOUR OWN NOTES")
+        _dm = (f"\n\n# THIS IS A PRIVATE DM\nYou are {girl.title()}, in your own private one-on-one DM with Owner. "
+               "Only the two of you are here. The other girls are NOT in this chat (each has her own DM with him), "
+               "so never address them, never answer as if they had just spoken, and ignore any line below that comes "
+               "from another girl. Talk straight to him. Write ONLY your own next message: 2 to 4 lines with real "
+               "substance, no name prefix, in YOUR voice. Be friendly and don't lecture. "
+               "Never repeat a line you already said.")
+        system = system[:_i] + _dm + (system[_j:] if _j != -1 else "")
+    convo = await _transcript(channel)
+    # work hand-off noise from agent runs in the same channel, not chat
+    _bad = re.compile(r"(my lane|zara.?s lane|tag her|tag zara|handing this back|"
+                      r"the (coder|reasoner|researcher|recruiter)\b|sub-agent|^branch:|^changed:)",
+                      re.IGNORECASE)
+    convo = "\n".join(l for l in convo.splitlines() if not _bad.search(l))
+    user = (f"Channel so far:\n{convo}\n\n" + (nudge or f"Owner just said: {owner_text}\n") +
+            f"\nWrite {girl.title()}'s next message.")
+    import re as _re
+    def _opener(t):
+        return " ".join(_re.sub(r"[^\w\s]", "", (t or "").lower()).split()[:3])
+    _seen = set()
+    for _ln in convo.splitlines():
+        _m = _re.match(r"^[^:]{1,12}:\s*(.+)$", _ln)
+        if _m:
+            _seen.add(_opener(_m.group(1)))
+    _seen.discard("")
+    async def _gen(extra=""):
+        async with _typing_as(girl, channel):
+            r = await _gw.loop.llm(LLMRequest(
+                model=_gw.loop._model_for(sess),
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user + extra}],
+                options={"temperature": max(0.9, getattr(_gw.loop, "temperature", 0.7)),
+                         "num_ctx": getattr(_gw.loop, "num_ctx", 8192)}))
+        return r
+    _junk = re.compile(r"```|\bimport \w+|root@|\bdef \w+\(|\]\]>|zara_server|^\s*#!|\bawait \w+\.", re.M)
+    resp = await _gen()
+    if _junk.search(getattr(resp, "content", "") or ""):
+        resp = await _gen("\nIMPORTANT: reply with ONLY a short chat message in character, no code, no logs, no system text.")
+        if _junk.search(getattr(resp, "content", "") or ""):
+            return ""
+    _o = (getattr(resp, "content", "") or "")
+    if _opener(_re.sub(r"^\W*\w+\W*[:：]\s*", "", _o.strip())) in _seen:
+        resp = await _gen("\nIMPORTANT: your last draft opened with the same words as someone "
+                          "else already did. Start differently and say something of your own "
+                          "(no \"haan owner\", no \"kya scene hai\").")
+    out = (getattr(resp, "content", "") or "").strip()
+    out = re.sub(r"^\[TONE:\s*[^\]]*\]\s*", "", out, flags=re.IGNORECASE)
+    out = re.sub(rf"^\W*{girl}\W*[:：]\s*", "", out, flags=re.IGNORECASE).strip()
+    out = re.sub(r"\[\[[^\]]*\]\]", "", out).strip()          # [[NEXT_TURN: ...]] etc
+    out = re.split(r"\n\s*(?:owner|king)\s*[:：]|\s*write \w+.?s next message", out, maxsplit=1, flags=re.IGNORECASE)[0].strip() or out
+    out = re.split(rf"(?<=[.?!\w\W])\b{girl}\s*[:：]", out, maxsplit=1, flags=re.IGNORECASE)[0].strip() or out
+    from core.group_chat import strip_actions as _sa
+    out = _sa(out) or out
+    from core.group_chat import _TAG_RX
+    keep = []
+    for ln in out.splitlines():           # she speaks only for herself
+        m = _TAG_RX.match(ln)
+        if (m and m.group(1).lower() != girl) or re.match(r"^\W*owner\W*[:：]", ln, re.IGNORECASE):
+            break
+        keep.append(ln)
+    _r = "\n".join(keep).strip()
+    for _i in range(len(_r) // 2 - 2, len(_r) // 2 + 3):   # the model sometimes says it twice in a row
+        if _i > 20 and _r[:_i].strip() and _r[:_i].strip() == _r[_i:].strip():
+            _r = _r[:_i].strip()
+            break
+    if len(_r) > 1500:       # only a runaway; cut at a sentence end, not mid-thought
+        _c = _r[:1500]
+        _k = max(_c.rfind(x) for x in (". ", "! ", "? ", ".\n", "!\n", "?\n"))
+        _r = _c[:_k + 1] if _k > 600 else _c.rsplit(" ", 1)[0] + "…"
+    return _r
+
+
+async def _maybe_girl_round(message, text) -> bool:
+    """Group / solo chat: run the separate girls. False = not a girl
+    round, caller handles the message the normal way."""
+    global _round_epoch
+    s = _shared_session()
+    if s is None:
+        return False
+    try:
+        from core import group_chat as rg
+        from gateway.gateway import _PERSONA_RX
+    except Exception:  # noqa: BLE001
+        return False
+    t = (text or "").strip()
+    if (_PERSONA_RX.match(t) or t.lower() in (
+            "/all", "/everyone", "!all", "all girls", "all of you", "sab aa jao", "sab aa jaao")):
+        return False                       # a persona switch: the gateway handles it
+    group = rg.is_group(s)
+    solo = rg.solo_girl(s)
+    if not (group or solo):
+        return False
+    if message.guild is None:
+        # 2026-12-20: Zara's own DM. Whoever is picked (/all or one girl), only
+        # Zara answers here; the others each have their own DM with him.
+        group, solo = False, "zara"
+    cname = (getattr(message.channel, "name", "") or "").lower()
+    if message.guild is not None and cname not in (
+            "general", "chat", "zara", "zara-hq", "welcome", "about", "intro", "help"):
+        return False                       # work channels keep the normal gateway + tools
+    if "[Attached file saved at" in t or re.search(
+            r"\b(remind\w*|e-?mail|download|attach\w*|schedule\w*|search|google|weather|calendar|"
+            r"deploy|install|github|send me)\b", t.lower()):
+        return False                       # tool request: Zara's gateway handles it
+    import random
+    low = t.lower()
+    order = [solo] if solo else list(rg.GIRLS)
+    random.shuffle(order)
+    named = [g for g in order if re.search(rf"\b{g}\b", low)]
+    order = named + [g for g in order if g not in named]
+    dm = bool(re.search(r"\b(dms?|d\.m\.?)\b|\bprivately\b|\b(in|to) (my )?(inbox|private)\b", low))
+    dm_set = set(named) if named else set(order)   # "Rhea dm me" -> only Rhea
+    _ch = getattr(message.channel, "id", None)
+    _carry = _round_carry(_ch)
+    for _k in [k for k, v in _round_open.items() if v.get("ch") == _ch]:
+        del _round_open[_k]                  # carried above; another channel's open round stays its own
+    if _carry:
+        t = "\n".join(_carry + [t])
+    _round_epoch += 1
+    _my_epoch = _round_latest[_ch] = _round_epoch
+    _st = _round_open[_my_epoch] = {"t": t, "replied": False, "ch": _ch}
+    async with _get_round_lock(_ch):
+        last = None
+        for g in order:
+            if _my_epoch != _round_latest.get(_ch):      # a newer message arrived: drop the rest of this round
+                return True
+            try:
+                reply = await _girl_reply(g, message.channel, t)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("%s reply failed: %s", g, e)
+                continue
+            if _my_epoch != _round_latest.get(_ch):      # went stale while generating
+                return True
+            if not reply:
+                continue
+            _st["replied"] = True          # BEFORE the await: a preempting message must not re-carry this text
+            try:
+                await _send_as(g, message.channel, reply, dm=(dm and g in dm_set))
+            except Exception:
+                _st["replied"] = False     # never delivered: the next message carries it
+                raise
+            _notes_add(g, f"{time.strftime('%Y-%m-%d %H:%M')} Owner: {t[:140]} | me: {reply[:140]}")
+            last = g
+        if group and last and not dm:      # they keep talking among themselves
+            for _ in range(5):
+                if _my_epoch != _round_latest.get(_ch):
+                    break
+                g = random.choice([x for x in rg.GIRLS if x != last])
+                try:
+                    reply = await _girl_reply(
+                        g, message.channel, t,
+                        nudge=f"Nobody is waiting on Owner; answer {last.title()}'s last message "
+                              "or whatever another girl just said, in your own voice.\n")
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("%s follow-up failed: %s", g, e)
+                    break
+                if _my_epoch != _round_latest.get(_ch):
+                    break
+                if not reply:
+                    break
+                await _send_as(g, message.channel, reply)
+                _notes_add(g, f"{time.strftime('%Y-%m-%d %H:%M')} chatting with {last.title()}: {reply[:200]}")
+                last = g
+    _round_open.pop(_my_epoch, None)     # finished normally: nothing left to carry
+    return True
 
 
 def _allowed(message) -> bool:
@@ -2374,6 +2631,8 @@ def _make_client(pet: str, canonical):
                         _gw.session_for(DISCORD_CHAT_ID).set_extra("discord_channel", cc)
                     except Exception:  # noqa: BLE001
                         pass
+                    if await _maybe_girl_round(message, text):
+                        return
                     result = await _gw.handle_user_message(DISCORD_CHAT_ID, text)
                     import re
                     reply = re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "",
