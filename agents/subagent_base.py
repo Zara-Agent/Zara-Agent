@@ -206,11 +206,32 @@ class BaseSubAgent:
         """Sends a file to Telegram using the active Telethon client."""
         if telethon_client:
             try:
+                # 2026-11-09: persona voice on an agent's own direct file sends (resume, cover letter)
+                try:
+                    _rl = await ""
+                    if _rl:
+                        caption = f"{_rl}\n{caption}" if caption else _rl
+                except Exception:
+                    pass
                 await telethon_client.send_file(chat_id, filepath, caption=caption)
             except Exception as e:
                 logger.error(f"Failed to send sub-agent file to Telegram: {e}")
         else:
             logger.info(f"[Offline Telegram Send File to {chat_id}]: {filepath} (caption: {caption})")
+
+def _canonical_for(name):
+    n = (name or "").lower()
+    for k in ("recruiter", "researcher", "reasoner", "coder", "ml_intern"):
+        if k in n:
+            return k
+    if "job" in n or "hiring" in n or "career" in n:
+        return "recruiter"
+    if "research" in n:
+        return "researcher"
+    if "reason" in n:
+        return "reasoner"
+    return n
+
 
 def register(sub_agent: BaseSubAgent):
     """Registers a sub-agent class instance."""
