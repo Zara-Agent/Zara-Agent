@@ -677,7 +677,8 @@ def _acting_client():
         pet = None
     c = _clients.get(pet) if pet else None
     try:
-        if c is not None and c.is_ready():
+        cid = _state.get("channel_id")
+        if c is not None and c.is_ready() and (not cid or c.get_channel(cid) is not None):
             return c
     except Exception:  # noqa: BLE001
         pass
@@ -2560,7 +2561,7 @@ async def _handle_voice(channel, text: str, paths: list):
             reply = re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "",
                            res.assistant_text or "", flags=re.IGNORECASE)
             if reply:
-                await _send(channel, reply)
+                await _send_as_persona(channel, reply)
                 # voice-in → voice-out: speak the reply back too
                 await _speak_to_channel(channel, reply)
         except Exception as e:  # noqa: BLE001
@@ -2606,7 +2607,7 @@ async def _handle_vision(channel, text: str, paths: list):
             res = await _gw.handle_user_message(DISCORD_CHAT_ID, composed)
             reply = re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "",
                            res.assistant_text or "", flags=re.IGNORECASE)
-            await _send(channel, reply or "…")
+            await _send_as_persona(channel, reply or "…")
         except Exception as e:  # noqa: BLE001
             logger.warning("vision→zara failed: %s", e)
             await _send(channel, "saw it, but couldn't form a reply 😅")

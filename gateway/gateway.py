@@ -3391,6 +3391,10 @@ def _try_persona_switch(session, text):
     if who in ("group", "sab", "sabko", "everyone"):
         who = "all"
     session.active_persona = None if who == "zara" else who
+    try:
+        session.drop_girl_turns()   # old multi-girl turns would make her imitate the block
+    except Exception:
+        pass
     _save_session_modes(session)
     logger.info("persona persona -> %s for chat %s", who, session.chat_id)
     return who
@@ -3971,6 +3975,14 @@ class Gateway:
         only the girls it left out and add their lines to the reply."""
         try:
             from core import group_chat as _rg
+            if (result is not None and getattr(session, "girl_chat", False)
+                    and not _rg.is_group(session)):
+                # one voice only (Zara or the picked girl): never a multi-girl block
+                _pp = _rg.split_group_reply(getattr(result, "assistant_text", "") or "")
+                if len(_pp) >= 2:
+                    _want = _rg.solo_girl(session) or "zara"
+                    result.assistant_text = next((b for w, b in _pp if w == _want), _pp[0][1])
+                return result
             if result is None or not _rg.is_group(session):
                 return result
             reply = (getattr(result, "assistant_text", "") or "").strip()
