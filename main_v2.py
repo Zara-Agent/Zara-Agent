@@ -1506,6 +1506,10 @@ async def run():
             return False
         if len(parts) < 2:
             return False
+        try:
+            _rg.record_turn(getattr(event, "raw_text", "") or event.text, parts)
+        except Exception:
+            pass
         for i, (who, body) in enumerate(parts):
             if i:
                 try:
@@ -1949,6 +1953,15 @@ async def run():
                 reply = _build_reply(result, event)
                 if reply is None:
                     return
+                try:
+                    from core import group_chat as _rgn
+                    _sn = gw.session_for(event.chat_id)
+                    _g = _rgn.solo_girl(_sn) or ("zara" if getattr(_sn, "girl_chat", False)
+                                                 and not _rgn.is_group(_sn) else None)
+                    if _g:
+                        _rgn.record_turn(getattr(event, "raw_text", "") or event.text, [(_g, reply)])
+                except Exception:
+                    pass
                 if not await _send_group_reply(event, reply):
                     await event.respond(reply)
             else:

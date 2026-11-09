@@ -76,3 +76,42 @@ def missing_girls(parts: list[tuple[str, str]]) -> list[str]:
 
 def join_group_reply(parts: list[tuple[str, str]]) -> str:
     return "\n".join(f"{who.title()}: {body}" for who, body in parts)
+
+
+# ── per-girl memory (2026-11-09, Owner) ──────────────────────────────────────
+# What Owner says to a girl and what she says back go ONLY in her own notes.
+# Zara's stay Zara's. A message to the whole group is heard by each girl, but
+# each girl only ever stores her own reply next to it.
+import time as _time
+from pathlib import Path as _Path
+
+
+def notes_path(girl: str) -> _Path:
+    from core.config import DATA_DIR
+    d = _Path(DATA_DIR) / "agent_memories"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{girl}_chat.md"
+
+
+def notes_load(girl: str, n: int = 25) -> str:
+    try:
+        return "\n".join(notes_path(girl).read_text(encoding="utf-8").splitlines()[-n:])
+    except Exception:
+        return ""
+
+
+def notes_add(girl: str, line: str) -> None:
+    try:
+        p = notes_path(girl)
+        old = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+        old.append(line.replace("\n", " ")[:320])
+        p.write_text("\n".join(old[-200:]) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def record_turn(user_text: str, replies: list[tuple[str, str]]) -> None:
+    ts = _time.strftime("%Y-%m-%d %H:%M")
+    for who, body in replies:
+        if who in GIRLS:
+            notes_add(who, f"{ts} Owner: {(user_text or '')[:140]} | me: {body[:140]}")

@@ -1004,28 +1004,14 @@ _ZARA_CARD = ("# YOU ARE ZARA\nThe lead of the crew: warm, soft, lightly teasing
 _round_lock = None
 
 
-def _notes_path(girl: str) -> Path:
-    d = Path(DATA_DIR) / "agent_memories"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / f"{girl}_chat.md"
-
-
 def _notes_load(girl: str, n: int = 25) -> str:
-    try:
-        lines = _notes_path(girl).read_text(encoding="utf-8").splitlines()
-        return "\n".join(lines[-n:])
-    except Exception:  # noqa: BLE001
-        return ""
+    from core import group_chat as _rg
+    return _rg.notes_load(girl, n)
 
 
 def _notes_add(girl: str, line: str) -> None:
-    try:
-        p = _notes_path(girl)
-        old = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
-        old.append(line.replace("\n", " ")[:320])
-        p.write_text("\n".join(old[-200:]) + "\n", encoding="utf-8")
-    except Exception as e:  # noqa: BLE001
-        logger.warning("notes for %s not saved: %s", girl, e)
+    from core import group_chat as _rg
+    _rg.notes_add(girl, line)
 
 
 async def _transcript(channel, limit: int = 14) -> str:
@@ -1141,6 +1127,75 @@ async def _girl_reply(girl: str, channel, owner_text: str, nudge: str = "") -> s
         _k = max(_c.rfind(x) for x in (". ", "! ", "? ", ".\n", "!\n", "?\n"))
         _r = _c[:_k + 1] if _k > 600 else _c.rsplit(" ", 1)[0] + "…"
     return _r
+
+
+def _get_round_lock():
+    global _round_lock
+    if _round_lock is None:
+        _round_lock = asyncio.Lock()
+    return _round_lock
+
+
+async def _idle_burst(channel) -> None:
+    """Nobody has written for a while: one girl starts talking on her own and
+    two others pick it up. Only runs in group mode."""
+    import random
+    from core import group_chat as rg
+    _idle_epoch = _round_epoch
+    async with _get_round_lock(getattr(channel, "id", None)):
+        order = random.sample(list(rg.GIRLS), 3)
+        last = None
+        for i, g in enumerate(order):
+            if _idle_epoch != _round_epoch:    # Owner wrote: stop chattering, he goes first
+                return
+            nudge = ("Nobody has written for a while. Start a conversation yourself: something on "
+                     "your mind, a joke, a dig at another girl, a question for Owner. Use your own "
+                     "notes if they give you something.\n" if i == 0 else
+                     f"Answer {last.title()}'s last message, or jump in on what she said, in your own voice.\n")
+            try:
+                reply = await _girl_reply(g, channel, "", nudge=nudge)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("idle %s failed: %s", g, e)
+                return
+            if _idle_epoch != _round_epoch:
+                return
+            if not reply:
+                return
+            await _send_as(g, channel, reply)
+            _notes_add(g, f"{time.strftime('%Y-%m-%d %H:%M')} on my own: {reply[:200]}")
+            last = g
+
+
+async def _idle_chatter_loop():
+    """Group mode only (!all). Every 40-90 min, 09:00-24:00, max 6 bursts a
+    day, and only if #general has been quiet for 20 minutes. !zara stops it."""
+    import random
+    from core import group_chat as rg
+    await asyncio.sleep(180)
+    done: dict = {}
+    while True:
+        await asyncio.sleep(random.randint(40, 90) * 60)
+        try:
+            s = _shared_session()
+            if s is None or not rg.is_group(s):
+                continue
+            if int(time.strftime("%H")) < 9:
+                continue
+            day = time.strftime("%Y-%m-%d")
+            if done.get(day, 0) >= 6:
+                continue
+            ch = _find_channel(_clients.get("zara"), "general")
+            if ch is None:
+                continue
+            async for m in ch.history(limit=1):
+                if (discord.utils.utcnow() - m.created_at).total_seconds() < 1200:
+                    ch = None
+            if ch is None:
+                continue
+            done[day] = done.get(day, 0) + 1
+            await _idle_burst(ch)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("idle chatter failed: %s", e)
 
 
 async def _maybe_girl_round(message, text) -> bool:
@@ -2821,6 +2876,7 @@ async def main():
     logger.info("starting %d bot(s): %s", len(started), ", ".join(started))
     tasks.append(asyncio.create_task(_scheduler()))  # AI/ML news + German tip
     tasks.append(asyncio.create_task(_game_outbox_poll()))  # Zara-Craft pings
+    tasks.append(asyncio.create_task(_idle_chatter_loop()))  # girls chat on their own in group mode
     await asyncio.gather(*tasks, return_exceptions=True)
 
 

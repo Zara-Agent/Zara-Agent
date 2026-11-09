@@ -1234,6 +1234,17 @@ class AgentLoop:
             _girl = getattr(session, "active_persona", None)
             if _girl in _GIRL_PERSONAS:
                 girl_block += "\n\n" + _GIRL_PERSONAS[_girl].replace("{owner}", self.owner)
+            try:
+                from core import group_chat as _rgm
+                _who = list(_rgm.GIRLS) if _girl == "all" else [_girl or "zara"]
+                _blk = "\n".join(
+                    f"[{w.title()}'s own notes]\n{_rgm.notes_load(w, 6 if _girl == 'all' else 25)}"
+                    for w in _who if _rgm.notes_load(w, 6))
+                if _blk:
+                    girl_block += ("\n\n# EACH GIRL'S OWN MEMORY (only she knows hers; never put one "
+                                    "girl's notes in another's mouth)\n" + _blk)
+            except Exception:
+                pass
             _recap = _girl_chat_recap(session)
             if _recap:
                 girl_block += "\n\n" + _recap
