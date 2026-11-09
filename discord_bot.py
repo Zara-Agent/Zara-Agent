@@ -953,10 +953,29 @@ def _name_bot_mentions(text: str) -> str:
     return (text or "").strip()
 
 
-async def _send_as(pet: str, channel, text: str) -> None:
+async def _dm_owner_as(pet: str, text: str) -> bool:
+    """DM Owner from ``pet``'s OWN account (never Zara's, unless pet is zara)."""
+    c = _clients.get(pet)
+    try:
+        if c is None or not c.is_ready() or not DISCORD_OWNER_ID:
+            return False
+        uid = int(DISCORD_OWNER_ID)
+        user = c.get_user(uid) or await c.fetch_user(uid)
+        dm = user.dm_channel or await user.create_dm()
+        return await _send(dm, text)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("%s could not DM: %s", pet, e)
+        return False
+
+
+async def _send_as(pet: str, channel, text: str, dm: bool = False) -> None:
     """Post ``text`` in ``channel`` from ``pet``'s own bot account. If her
     bot is offline or can't see that channel (a DM, missing perms), Zara
     posts it with her name in front so nothing is lost."""
+    # He asked for a DM, or this is Zara's DM (other bots can't post in it):
+    # the girl writes from her own account in her own DM with him.
+    if (dm or getattr(channel, "guild", 1) is None) and await _dm_owner_as(pet, text):
+        return
     if pet != "zara":
         c = _clients.get(pet)
         chan = None
