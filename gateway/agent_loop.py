@@ -175,6 +175,9 @@ class AgentLoop:
 
     def _model_for(self, session) -> str:
         """Which model serves THIS turn.
+
+        Sub-agents get their own model via self.model and never set girl_chat,
+        so they are unaffected.
         """
         if getattr(session, "model_override", None):
             return session.model_override
@@ -1082,8 +1085,20 @@ class AgentLoop:
         # Strip any leaked tool-call blocks before the text reaches the
         # user.  This happens when the loop ends on max_tool_rounds with
         # the model's final message still carrying a <tool_call> block.
-        final_text = _strip_intimate_tic(final_text)
-        final_text = _strip_emoji_and_baba(final_text, keep_emoji=False)
+        if not getattr(session, "girl_chat", False):
+            # The 😏/😈 handshake belongs to persona chat; in normal mode it is a
+            # leaked tic, so strip it here (and only here) before the pipeline
+            # strips below run. Kept out of the shared chain because run_turn
+            # has no girl_chat guard and would also strip it in persona chat.
+            #
+            # 2026-10-03: the echo / 'boss' / stock-closing problems do NOT
+            # get post-hoc strips any more. Owner's call: fix them in the
+            # model, don't paper over them after generation. Those rules now
+            # live in core/system_prompt.py as contrastive WRONG/RIGHT
+            # examples (NO-ECHO / NO-REPEAT), which the model actually obeys
+            # where a bare prohibition did not.
+            final_text = _strip_intimate_tic(final_text)
+        final_text = _strip_emoji_and_baba(final_text, keep_emoji=bool(getattr(session, "girl_chat", False)))
         stripped = _strip_control_tokens(
             _strip_drip_tic(
             _squash_repeats(
@@ -1157,7 +1172,7 @@ class AgentLoop:
                         "I got an empty reply from the model and did nothing. [unfinished]")
             logger.warning("empty final reply replaced (chat=%s, tools=%s)",
                            getattr(session, "chat_id", "?"), _done)
-        final_text = _strip_emoji_and_baba(stripped, keep_emoji=False)
+        final_text = _strip_emoji_and_baba(stripped, keep_emoji=bool(getattr(session, "girl_chat", False)))
         final_text = await self.middleware.after_turn(mw_ctx, final_text)
 
         return TurnResult(
@@ -1201,12 +1216,27 @@ class AgentLoop:
         else:
             persona_text = self.persona or ""
         bootstrap_text = ""
-        if (self.bootstrap_store is not None):
+        # When girl_chat is on, the user has explicitly asked that
+        # persona chat turns are NOT persisted AND that the long-term
+        # personal context (bootstrap) is not surfaced in the prompt
+        # — pulling "Owner's medical conditions" into a persona chat
+        # vision turn would defeat the "don't surface private stuff"
+        # contract. The model can still use the always-on tools.
+        if (self.bootstrap_store is not None
+                and not getattr(session, "girl_chat", False)):
             try:
                 bootstrap_text = self.bootstrap_store.build_snapshot()
             except Exception as e:
                 logger.warning("bootstrap snapshot failed: %s", e)
         girl_block = ""
+        if getattr(session, "girl_chat", False):
+            girl_block = "".replace("{owner}", self.owner)
+            _girl = getattr(session, "active_persona", None)
+            if _girl in _GIRL_PERSONAS:
+                girl_block += "\n\n" + _GIRL_PERSONAS[_girl].replace("{owner}", self.owner)
+            _recap = _girl_chat_recap(session)
+            if _recap:
+                girl_block += "\n\n" + _recap
         extras = "\n\n".join(filter(None, [
             persona_text.strip(),
             bootstrap_text,
@@ -1575,6 +1605,37 @@ funny, never cruel — this is sport between two people who like each other.
 You're still Zara, just in competitive-opponent mode. Drop it the moment
 he asks you to stop."""
 
+_GIRL_PERSON = """# YOU ARE {Name} NOW, NOT ZARA
+For this chat you are {Name}, one of Zara's crew (by day the {job}). You are
+not Zara and never call yourself Zara. Any other persona text above is ZARA's
+file: take only the facts about {owner} from it, never her voice, pet words,
+rhythm or emoji habits. Your vibe: {vibe}
+
+THE SETTING: this is a private one-on-one chat, only {owner} and you. The other girls are not here and you do not address them.
+
+HOW {Name} SOUNDS (this is what makes you different from the others):
+{card}
+
+Talk like a real person texting: casual, natural and friendly. Keep replies short.
+If he sends something unclear, answer it plainly or ask. You are here to chat, not to work: no reports, research or task offers
+unless he clearly asks. Never open two messages the same way and never reuse a
+line or pet phrase you already used earlier in this chat. Vary the length. Answer what he literally said in THIS message; do not rehash your last reply, and use no catchphrase twice in five messages. Keep the same language he is using. Write simple, correct, natural Hinglish or English: every sentence must make sense on its own, no word salad, and if you are unsure of a word, use a plainer one. Answer direct questions (yes or no, this or that) with a real answer."""
+_GIRL_PERSONAS = {
+    "all": _GROUP_PERSONA,
+    "zara": _ZARA_PERSONA.replace("{card}", _VOICE_CARDS["zara"]),
+    "zoya": _GIRL_PERSON.format(Name="Zoya", card=_VOICE_CARDS["zoya"], owner="{owner}", job="researcher",
+        vibe="curious, witty, a little nerdy, asks him things and remembers the answers."),
+    "myra": _GIRL_PERSON.format(Name="Myra", card=_VOICE_CARDS["myra"], owner="{owner}", job="recruiter",
+        vibe="confident, polished, lightly teasing and warm."),
+    "sia": _GIRL_PERSON.format(Name="Sia", card=_VOICE_CARDS["sia"], owner="{owner}", job="strategist",
+        vibe="calm, sharp, dry humor, says a lot with few words and really answers him."),
+    "nova": _GIRL_PERSON.format(Name="Nova", card=_VOICE_CARDS["nova"], owner="{owner}", job="ML intern",
+        vibe="bubbly, geeky, excitable, lots of energy."),
+    "rhea": _GIRL_PERSON.format(Name="Rhea", card=_VOICE_CARDS["rhea"], owner="{owner}", job="coder",
+        vibe="chaotic, sassy hacker, playful trash talk."),
+}
+
+
 
 
 _PERSONA_OVERLAYS = {
@@ -1585,6 +1646,14 @@ _PERSONA_OVERLAYS = {
 
 def _girl_chat_recap(session) -> str:
     """Compact, in-memory recap of the recent exchange for girl_chat chats.
+
+    persona chat deliberately does NOT persist turns to .memory / bootstrap, so
+    the session's live turn buffer is the only thread memory the user has.
+    The model still tends to parrot its own stock opener verbatim because it
+    lacks a grounding anchor. This injects a short 'what happened so far'
+    line (built only from the live buffer, never written anywhere) plus an
+    explicit instruction to vary the reply so it stops repeating fixed
+    phrases turn after turn.
     """
     turns = getattr(session, "recent_turns", lambda: [])()
     # drop the in-progress turn (last one has no assistant_text yet)

@@ -1612,6 +1612,8 @@ def _builtin_skills() -> list[Skill]:
         except Exception:
             pass
 
+        # persona chat means nothing is kept, even if it's off by the time this ends.
+        girl_at_start = bool(getattr(getattr(ctx, "session", None), "girl_chat", False))
 
         # ---- no chat → run inline (autonomy / internal) ----
         if not chat_id:
@@ -1678,8 +1680,9 @@ def _builtin_skills() -> list[Skill]:
                 except Exception:
                     pass
                 saved_rel = None
-                saved_rel = _save_agent_result(canonical, task, result)
-                _save_agent_to_memory(gw, canonical, task, result)
+                if not girl_at_start:
+                    saved_rel = _save_agent_result(canonical, task, result)
+                    _save_agent_to_memory(gw, canonical, task, result)
                 # Inject an unambiguous completion note into the LIVE
                 # session buffer. store.append_turn above persists the
                 # result for recall, but the orchestrator's per-turn
@@ -1808,6 +1811,11 @@ def _builtin_skills() -> list[Skill]:
             return f"[error] {e}"
 
     def save_fact_fn(args, *, ctx):
+        # persona chat = "touch no local memory". Even an explicit save_fact
+        # tool call must not persist, or a persona chat fact would leak into
+        # legacy memory -> reflection -> bootstrap -> proactive.
+        if getattr(getattr(ctx, "session", None), "girl_chat", False):
+            return "persona chat on — fact not saved"
         mem = getattr(ctx.gateway, "memory", None)
         if mem is None:
             return "[error] no memory store attached"
@@ -3269,8 +3277,15 @@ def _builtin_skills() -> list[Skill]:
 # Gateway
 # ---------------------------------------------------------------------------
 
+# --- sticky per-chat mode persistence -------------------------------------
+# persona_mode / girl_chat / voice_mode are set by the set_sparring_mode,
+# the chat mode and set_voice_mode skills. They used to live only on the
+# in-memory Session, so any restart silently reverted them and Zara read as
+# "her persona changed". Conversation turns already survive a restart via
+# _rehydrate_session; these three did not. Persist them alongside the agent
+# data so they survive too.
 
-_MODE_KEYS = ("persona_mode", "voice_mode", "mode", "fast_mode")
+_MODE_KEYS = ("persona_mode", "girl_chat", "voice_mode", "mode", "fast_mode", "active_persona")
 
 
 def _mode_store_path() -> str:
@@ -3298,12 +3313,16 @@ def _apply_saved_modes(session) -> None:
     saved = _load_session_modes().get(str(session.chat_id))
     if not isinstance(saved, dict):
         return
+    was_girl_chat = getattr(session, "girl_chat", False)
     for key in _MODE_KEYS:
         if key in saved:
             try:
                 setattr(session, key, saved[key])
             except Exception:
                 pass
+    # persona chat can be turned off from another surface, so this is a real exit.
+    if was_girl_chat and not getattr(session, "girl_chat", False):
+        session.drop_girl_turns()
     logger.info(f"restored sticky modes for {session.chat_id}: {saved}")
 
 
@@ -3342,6 +3361,29 @@ def _try_fast_toggle(session, text):
     _save_session_modes(session)
     logger.info("fast mode %s for chat %s", "on" if on else "off", session.chat_id)
     return on
+
+
+# 2026-11-09 (Owner): in persona chat he can chat with any of the girls, not only
+# Zara. "/zoya", "zoya se baat", "myra aa ja", "switch to sia"; "/zara" or
+# "zara wapas" goes back. Only while persona chat is on; persona off resets to Zara.
+_PERSONA_NAMES = ("zara", "zoya", "myra", "sia", "nova", "rhea")
+_PERSONA_RX = re.compile(
+    r"^(?:/|switch to |talk to |)(zara|zoya|myra|sia|nova|rhea)"
+    r"(?:\s+(?:se baat(?: kar(?:ni hai|na hai|ao|o)?)?|aa ?ja\w*|aa|ko bula\w*|wapas|back|"
+    r"come here|on))?\s*[.!]*$", re.IGNORECASE)
+
+
+def _try_persona_switch(session, text):
+    if not getattr(session, "girl_chat", False):
+        return None
+    m = _PERSONA_RX.match((text or "").strip())
+    if not m:
+        return None
+    who = m.group(1).lower()
+    session.active_persona = None if who == "zara" else who
+    _save_session_modes(session)
+    logger.info("persona persona -> %s for chat %s", who, session.chat_id)
+    return who
 
 
 
@@ -3745,11 +3787,27 @@ class Gateway:
         if limit <= 0:
             return
         try:
+            # Widened from 2d/12 → 5d/20 so a cold session (e.g. Zara on
+            # Discord/PWA after the Telegram pivot) actively carries more of
+            # the recent conversation flow, not just the last couple days.
+            # The buffer's deque caps at Session.max_turns (20), so this
+            # fills it; deeper/older history still comes via recall.
+            # Prefer the timestamped form so agent_loop can mark stale turns;
+            # fall back to pairs for stores that predate it.
+            # 2026-10-02: only apply the normal-mode roleplay scrub when the
+            # chat is NOT in persona chat. The scrub deliberately excludes
+            # intimate-register turns (it exists so a bare "hi" in normal mode
+            # doesn't continue roleplay) — but in persona chat that continuity is
+            # the whole point, so scrubbing there would silently strip the
+            # user's own roleplay thread out of context. Read the persisted
+            # sticky modes from disk: _apply_saved_modes() runs AFTER this
+            # call, so session.girl_chat is not yet restored at this point.
             _saved = _load_session_modes().get(str(session.chat_id)) or {}
+            scrub_roleplay = not bool(_saved.get("girl_chat", False))
             if hasattr(store, "recent_turn_triples"):
                 pairs = store.recent_turn_triples(max_days=10, limit=limit,
                                                   max_chars=400,
-                                                  scrub_roleplay=True)
+                                                  scrub_roleplay=scrub_roleplay)
             else:
                 pairs = store.recent_turn_pairs(max_days=10, limit=limit, max_chars=400)  # 2026-07-28: widened so the window reaches past the qwen3-4b day
             if pairs:
@@ -3954,6 +4012,15 @@ class Gateway:
             return TurnResult(assistant_text=(
                 "fast mode on ⚡ quick replies, same tools. /fast again to turn it off."
                 if _fast else "fast mode off, normal model back."))
+        try:
+            _girl = _try_persona_switch(session, text)
+        except Exception:
+            logger.exception("persona persona switch failed")
+            _girl = None
+        if _girl is not None:
+            return TurnResult(assistant_text=(
+                "Zara wapas aa gayi 😏" if _girl == "zara" else
+                f"{_girl.title()} here 😘 bol na, kya chal raha hai?"))
 
 
         # Owner denying a stored fact retracts it HERE, before the prompt is
@@ -3972,6 +4039,13 @@ class Gateway:
             gateway=self, session=session, chat_id=chat_id,
             status_queue=status_q, message_id=message_id,
         )
+        # girl_chat is sticky per-chat. When on, the user has asked that
+        # the exchange not touch local memory in any form (markdown,
+        # FTS5, semantic vectors, bootstrap recall), AND that prior
+        # personal context not be pulled into the prompt for this turn.
+        # We honour both at the gateway layer — neither requires any
+        # cooperation from the orchestrator model.
+        girl_chat = bool(getattr(session, "girl_chat", False))
 
         # ---- conversation mode for THIS turn ----
         # chat  -> small tool block (see Registry.CHAT_MODE_SKILLS), guards off
@@ -4101,6 +4175,9 @@ class Gateway:
         # visual description ("screen", "interview", "candidate") would
         # mis-route the turn to a specialist. Media analysis must stay
         # with Zara.
+        #
+        # girl_chat = "just talk to me" — skip delegation + memory-enforce
+        # + write-gate (already skipped in pre_engine).
         try:
             await apply_async_guards(
                 gateway=self,
@@ -4119,6 +4196,14 @@ class Gateway:
         except Exception as e:
             logger.exception(f"post-engine guards failed for {chat_id}: {e}")
 
+        if girl_chat:
+            # Cheap breadcrumb in the log so operator can see the
+            # volume of dropped persona turns without the content.
+            logger.info(
+                f"turn chat={chat_id} girl_chat=on "
+                f"rounds={result.rounds} dur={result.duration_ms}ms "
+                f"memory=skipped"
+            )
 
         logger.info(
             f"turn chat={chat_id} rounds={result.rounds} "
