@@ -1,0 +1,78 @@
+"""group chat helpers (2026-11-09, Owner).
+
+In persona chat "/all" (or "/group", "sab", "everyone") turns on a group chat:
+Zara, Zoya, Myra, Sia, Nova and Rhea ALL answer every message. The model
+writes one reply with a "Name: ..." line per girl; this module
+
+  - parses that reply into (girl, text) pieces,
+  - says which girls are missing so the gateway can ask for just those,
+  - tells the transports (Telegram, Discord) whether a chat is in group mode,
+
+so Telegram can send each girl as her own message and Discord can post each
+girl from her own bot account.
+"""
+from __future__ import annotations
+
+import re
+
+GIRLS = ("zara", "zoya", "myra", "sia", "nova", "rhea")
+
+# "Zoya: hi", "**Zoya:** hi", "- Zoya: hi", "😘 Zoya: hi", "Zoya (smirking): hi"
+_TAG_RX = re.compile(
+    r"^[\s>*_~`•·\-]*(?:[^\w\s]{1,3}\s*)?[*_]{0,2}"
+    r"(zara|zoya|myra|sia|nova|rhea)"
+    r"[*_]{0,2}\s*(?:\([^)\n]{0,40}\)\s*)?[:：][*_]{0,2}\s*(.*)$",
+    re.IGNORECASE)
+# The model sometimes opens with a "[TONE: flirty]" tag; never send it.
+_TONE_RX = re.compile(r"^\s*\[TONE:\s*[^\]]*\]\s*", re.IGNORECASE)
+
+
+def is_group(session) -> bool:
+    """True when this chat is in group chat (all the girls)."""
+    return (bool(getattr(session, "girl_chat", False))
+            and getattr(session, "active_persona", None) == "all")
+
+
+def solo_girl(session):
+    """The one girl he picked in persona chat ('zoya', ...), else None (Zara)."""
+    if not getattr(session, "girl_chat", False):
+        return None
+    g = getattr(session, "active_persona", None)
+    return g if g in GIRLS and g != "zara" else None
+
+
+def split_group_reply(text: str) -> list[tuple[str, str]]:
+    """Split a group reply into [(girl, text), ...] in the order written.
+
+    Lines without a name tag continue the current girl's message. Text before
+    the first tag goes to Zara. Returns [] when no girl is tagged at all, so
+    callers can fall back to sending the reply as one message."""
+    parts: list[list] = []
+    preamble: list[str] = []
+    for line in (text or "").splitlines():
+        line = _TONE_RX.sub("", line)
+        m = _TAG_RX.match(line)
+        if m:
+            parts.append([m.group(1).lower(), [m.group(2).rstrip()]])
+        elif parts:
+            parts[-1][1].append(line.rstrip())
+        else:
+            preamble.append(line.rstrip())
+    if not parts:
+        return []
+    pre = "\n".join(preamble).strip()
+    out = [("zara", pre)] if pre else []
+    for who, lines in parts:
+        body = "\n".join(lines).strip()
+        if body:
+            out.append((who, body))
+    return out
+
+
+def missing_girls(parts: list[tuple[str, str]]) -> list[str]:
+    said = {who for who, _ in parts}
+    return [g for g in GIRLS if g not in said]
+
+
+def join_group_reply(parts: list[tuple[str, str]]) -> str:
+    return "\n".join(f"{who.title()}: {body}" for who, body in parts)

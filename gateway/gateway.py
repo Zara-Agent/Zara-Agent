@@ -3965,6 +3965,54 @@ class Gateway:
             logger.debug("Gate A bounce skipped: %s", _e)
             return result
 
+    async def _group_fill(self, session, text, result):
+        """2026-11-09 (Owner): in group chat (/all) ALL the girls answer,
+        not two or three. The model often stops early, so ask once more for
+        only the girls it left out and add their lines to the reply."""
+        try:
+            from core import group_chat as _rg
+            if result is None or not _rg.is_group(session):
+                return result
+            reply = (getattr(result, "assistant_text", "") or "").strip()
+            if not reply:
+                return result
+            parts = _rg.split_group_reply(reply) or [("zara", reply)]
+            missing = _rg.missing_girls(parts)
+            if not missing:
+                return result
+            from gateway.agent_loop import LLMRequest, _GIRL_PERSONAS
+            owner = getattr(self.loop, "owner", "Owner")
+            system = ("" + "\n\n" + _GIRL_PERSONAS["all"]).replace("{owner}", owner)
+            names = ", ".join(g.title() for g in missing)
+            ask = (f"{owner} just said to the group:\n{text}\n\n"
+                   f"Already answered:\n{_rg.join_group_reply(parts)}\n\n"
+                   f"Now write ONLY the replies of {names}, in that order: one or two "
+                   "short lines each, each starting with her name and a colon. React "
+                   "to him and to what the others said. Nobody else, nothing else.")
+            resp = await self.loop.llm(LLMRequest(
+                model=self.loop._model_for(session),
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": ask}],
+                options={"temperature": 0.9, "num_ctx": getattr(self.loop, "num_ctx", 8192)},
+            ))
+            add, seen = [], set()
+            for who, body in _rg.split_group_reply(getattr(resp, "content", "") or ""):
+                if who in missing and who not in seen:
+                    seen.add(who)
+                    add.append((who, body))
+            if not add:
+                logger.warning("persona group: fill-in returned none of %s", names)
+                return result
+            result.assistant_text = _rg.join_group_reply(parts + add)
+            turn = session.last_turn()
+            if turn is not None and (turn.assistant_text or "").strip() == reply:
+                turn.assistant_text = result.assistant_text
+            logger.info("persona group: added %s (model skipped them)",
+                        ", ".join(w for w, _ in add))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("persona group fill-in failed: %s", e)
+        return result
+
     async def handle_user_message(
         self, chat_id: int, text: str, *, status_q: Optional[asyncio.Queue] = None,
         message_id: Optional[int] = None, suppress_delegation: bool = False,
@@ -4031,7 +4079,7 @@ class Gateway:
             return TurnResult(assistant_text=(
                 "Zara wapas aa gayi 😏" if _girl == "zara" else
                 "Group chat on 💬 Zara, Zoya, Myra, Sia, Nova aur Rhea sab yahin hain. "
-                "Kisi ka naam lo to wo bolegi, warna sab bolengi. /zara se wapas." if _girl == "all" else
+                "Har message pe sab bolengi; kisi ka naam lo to wo pehle bolegi. /zara se wapas." if _girl == "all" else
                 f"{_girl.title()} here 😘 bol na, kya chal raha hai?"))
 
 
@@ -4179,6 +4227,7 @@ class Gateway:
                 errors=["no_engine_result"],
             )
 
+        result = await self._group_fill(session, text, result)
         result = await self._gate_a_bounce(session, text, result, ctx, chat_id)
         # ---- delegation + memory + write-gate guards ----
         # suppress_delegation: the caller injected a SYNTHETIC prompt

@@ -1205,6 +1205,8 @@ async def run():
                     _pp = await replied.download_media(file=_d)
                     _desc = ""
                     if _pp:
+                        _girl = bool(getattr(
+                            gw.session_for(event.chat_id), "girl_chat", False))
                         _desc = await _aio.to_thread(
                             describe_image, _pp,
                             "Describe this photo in detail: what's in it, any "
@@ -1489,6 +1491,32 @@ async def run():
             event.chat_id, prompt, suppress_delegation=True)
         await event.respond(_strip_reply_prefix(result.assistant_text))
 
+    async def _send_group_reply(event, reply):
+        """2026-11-09 (Owner): group chat (/all) -> each girl's line goes
+        out as its own Telegram message, with a short typing pause between
+        them, instead of one block. Returns False when this is not a group
+        reply, so the caller sends it the normal way."""
+        try:
+            from core import group_chat as _rg
+            if not _rg.is_group(gw.session_for(event.chat_id)):
+                return False
+            parts = _rg.split_group_reply(reply)
+        except Exception as e:
+            logger.debug("group split skipped: %s", e)
+            return False
+        if len(parts) < 2:
+            return False
+        for i, (who, body) in enumerate(parts):
+            if i:
+                try:
+                    async with client.action(event.chat_id, "typing"):
+                        await asyncio.sleep(0.9)
+                except Exception:
+                    await asyncio.sleep(0.9)
+            await event.respond(f"**{who.title()}:** {body}")
+        logger.info("v2: group reply sent as %d messages", len(parts))
+        return True
+
     def _build_reply(result, event):
         """Post-process a TurnResult into the final reply string, or
         None to suppress (double-send duplicate / empty-with-action). Shared
@@ -1755,6 +1783,20 @@ async def run():
                 pass
             logger.info(f"v2: streamed reply suppressed (mode={mode}) — double-send/empty")
             return result
+        # group chat: swap the streamed block for one message per girl.
+        try:
+            from core import group_chat as _rgs
+            _grp = (_rgs.is_group(gw.session_for(event.chat_id))
+                    and len(_rgs.split_group_reply(reply)) > 1)
+        except Exception:
+            _grp = False
+        if _grp:
+            try:
+                await sent.delete()
+            except Exception:
+                pass
+            await _send_group_reply(event, reply)
+            return result
         if len(reply) <= 3900:
             if reply == last["text"]:
                 # Streaming already put exactly this text on screen. Editing
@@ -1907,7 +1949,8 @@ async def run():
                 reply = _build_reply(result, event)
                 if reply is None:
                     return
-                await event.respond(reply)
+                if not await _send_group_reply(event, reply):
+                    await event.respond(reply)
             else:
                 # _streamed_reply owns the full send (edit-in-place finalize
                 # + voice mode). Falling through to _build_reply + respond
@@ -2087,6 +2130,10 @@ async def run():
                     if not path:
                         await event.respond("[photo] couldn't download that image.")
                         return
+                    # Both readers are blocking `requests` calls, so run them
+                    # concurrently -- the slower one sets the latency, not the sum.
+                    _girl = bool(getattr(
+                        gw.session_for(event.chat_id), "girl_chat", False))
                     desc, ocr = await asyncio.gather(
                         asyncio.to_thread(
                             describe_image, path,

@@ -883,10 +883,12 @@ def _chunks(text: str):
     return out
 
 
-async def _send(channel, text: str, files=None):
-    """Send text (chunked) + any file attachments to a Discord channel."""
+async def _send(channel, text: str, files=None) -> bool:
+    """Send text (chunked) + any file attachments to a Discord channel.
+    Returns False if any part failed to send."""
     paths = [f for f in (files or []) if f and os.path.exists(f)]
     parts = _chunks(text) or ([""] if paths else [])
+    ok = True
     for i, chunk in enumerate(parts):
         fobjs = []
         if i == 0 and paths:
@@ -895,6 +897,88 @@ async def _send(channel, text: str, files=None):
             await channel.send(content=(chunk or None), files=fobjs)
         except Exception as e:  # noqa: BLE001
             logger.warning("discord send failed: %s", e)
+            ok = False
+    return ok
+
+
+# ── persona chat on Discord (2026-11-09, Owner) ──────────────────────────────────
+# Every girl has her own bot account, so in persona chat she talks from it:
+#   /all (group chat) -> each girl's line is its own message from HER bot;
+#   /zoya, /myra, ... -> that girl's replies come from her bot;
+#   otherwise Zara as before.
+def _shared_session():
+    try:
+        return _gw.session_for(DISCORD_CHAT_ID) if _gw is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _group_chat_on() -> bool:
+    try:
+        from core import group_chat as _rg
+        s = _shared_session()
+        return s is not None and _rg.is_group(s)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _name_bot_mentions(text: str) -> str:
+    """<@id> mentions of our own bots -> "@Zoya", so the gateway knows who
+    he is talking to (group chat: the named girl answers first)."""
+    for pet, c in list(_clients.items()):
+        u = getattr(c, "user", None)
+        if u is None:
+            continue
+        for tag in (f"<@{u.id}>", f"<@!{u.id}>"):
+            text = text.replace(tag, f"@{pet.title()}")
+    return (text or "").strip()
+
+
+async def _send_as(pet: str, channel, text: str) -> None:
+    """Post ``text`` in ``channel`` from ``pet``'s own bot account. If her
+    bot is offline or can't see that channel (a DM, missing perms), Zara
+    posts it with her name in front so nothing is lost."""
+    if pet != "zara":
+        c = _clients.get(pet)
+        chan = None
+        try:
+            if c is not None and c.is_ready():
+                chan = c.get_channel(channel.id)
+        except Exception:  # noqa: BLE001
+            chan = None
+        if chan is not None:
+            try:
+                async with chan.typing():
+                    await asyncio.sleep(min(2.5, 0.6 + len(text) / 150))
+            except Exception:  # noqa: BLE001
+                pass
+            if await _send(chan, text):
+                return
+            logger.warning("%s could not post in #%s; Zara relays it",
+                           pet, getattr(channel, "name", channel.id))
+        text = f"**{pet.title()}:** {text}"
+    await _send(channel, text)
+
+
+async def _send_as_persona(channel, reply: str) -> None:
+    """Send Zara's gateway reply, routed to the right girl(s) in persona chat."""
+    plan = None
+    try:
+        from core import group_chat as _rg
+        s = _shared_session()
+        if s is not None and _rg.is_group(s):
+            parts = _rg.split_group_reply(reply)
+            if parts:
+                plan = parts
+        elif s is not None and _rg.solo_girl(s):
+            plan = [(_rg.solo_girl(s), reply)]
+    except Exception as e:  # noqa: BLE001
+        logger.warning("persona routing failed, Zara sends it: %s", e)
+    if not plan:
+        await _send(channel, reply)
+        return
+    for who, body in plan:
+        await _send_as(who, channel, body)
 
 
 def _allowed(message) -> bool:
@@ -927,6 +1011,13 @@ def _addressed(message, client, identity) -> bool:
     ``identity`` is the agent's canonical name ('coder'/…) or 'zara'."""
     if message.guild is None:
         return True  # DM
+    # group chat (/all): in Zara's channels (#general, ...) everyone talks.
+    # Zara's client takes every message, even "@Zoya ...", and each girl's
+    # line goes out from her own bot; the girls' own clients stand down here
+    # so nobody answers twice.
+    if (_channel_owner(getattr(message.channel, "name", "")) == "zara"
+            and _group_chat_on()):
+        return identity == "zara"
     if client.user in message.mentions:
         return True
     ref = message.reference
@@ -2221,7 +2312,7 @@ def _make_client(pet: str, canonical):
             return
         if not _allowed(message) or not _addressed(message, client, identity):
             return
-        text = _strip_mention(message, client)
+        text = _name_bot_mentions(_strip_mention(message, client))
         saved = await _save_attachments(message)
         if not text and not saved:
             return
@@ -2287,7 +2378,7 @@ def _make_client(pet: str, canonical):
                     import re
                     reply = re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "",
                                    result.assistant_text or "", flags=re.IGNORECASE)
-                    await _send(message.channel, reply or "…")
+                    await _send_as_persona(message.channel, reply or "…")
                 else:
                     # Sub-agent — give it the RECENT CHANNEL HISTORY for
                     # continuity (so it remembers what was already said here),
