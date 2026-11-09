@@ -178,6 +178,9 @@ class AgentLoop:
         """
         if getattr(session, "model_override", None):
             return session.model_override
+        if getattr(session, "fast_mode", False):
+            import os as _os
+            return _os.environ.get("FAST_MODE_MODEL", "gpt-oss:120b-cloud")
         return self.model
 
     # ---- public ----

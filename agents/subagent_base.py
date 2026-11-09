@@ -399,6 +399,10 @@ def is_same_report(path, output: str) -> bool:
         return False
 
 
+
+
+
+
 async def deliver_agent_result(client, chat_id: int, canonical: str,
                                output: str, status: str = "success",
                                attach: bool = True) -> None:
@@ -422,6 +426,7 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
     if status == "partial" and len(body) > 600 and \
             not body.lstrip().lower().startswith(("[error", "error")):
         status = "success"
+    raw_line = await ""
     try:  # mirror every user-facing delivery to Discord #agent-reports
         from core.discord_ping import post as _discord_post
         _icon = "\u2705" if status == "success" else f"\u26a0\ufe0f {status}"
@@ -452,6 +457,7 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
         pet = pet_name(canonical)
         tldr = _tldr(body)
         intro = _AGENT_INTRO_TEMPLATES.get(canonical, "{pet}'s done 👇").format(pet=pet)
+        intro = raw_line or intro
         for chunk in _chunks(f"{intro}\n\n{tldr}\n\n📄 Full report is the file above." if tldr
                              else f"{intro}\n\n📄 Full report is the file above."):
             try:
@@ -468,6 +474,7 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
         tldr = _tldr(body)
         intro = _AGENT_INTRO_TEMPLATES.get(
             canonical, "{pet}'s done 👇").format(pet=pet)
+        intro = raw_line or intro
         inline = (f"{intro}\n\n{tldr}\n\n📄 Full report attached "
                   f"\u2014 tap for all the details + sources."
                   if tldr else f"{intro}\n\n📄 Full report attached.")
@@ -490,6 +497,8 @@ async def deliver_agent_result(client, chat_id: int, canonical: str,
                 pass
     # short result, error, or file-send failure → inline (chunked)
     msg = format_agent_delivery(canonical, output, status)
+    if raw_line:
+        msg = f"{raw_line}\n\n{(output or '').strip() or '(no output)'}"
     for chunk in _chunks(msg):
         try:
             await client.send_message(chat_id, chunk)

@@ -1359,7 +1359,7 @@ async def run():
         # through here and mapped to their skill below.
         if e.text.startswith("/"):
             _word = e.text[1:].split()[0].lower() if e.text[1:].split() else ""
-            if _word not in _GATEWAY_SLASH:
+            if _word not in _GATEWAY_SLASH and _word != "fast":  # /fast -> gateway toggle
                 return False
         if e.is_private:
             return e.sender_id in ALLOWED_CHAT_IDS

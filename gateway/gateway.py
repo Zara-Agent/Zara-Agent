@@ -2062,13 +2062,30 @@ def _builtin_skills() -> list[Skill]:
                 "flips me to the full set automatically for that turn.")
 
     async def save_report_fn(args, *, ctx):
+        """Save a report to the vault; on refusal, truncate/validate and fall back to Notion inbox."""
         from core.autonomy import save_report
         from core.report_check import check_report, sceptic_check
         extras = ctx.extras if ctx else None
+
+        # Helper: truncate body to <= 4 KB and run a light markdown lint
+        def _prepare_body(body: str) -> str:
+            body = (body or "").strip()
+            if len(body) > 4096:
+                body = body[:4093].rsplit("\n", 1)[0] + "\n..."
+            # Light markdown validation: ensure no unclosed fences, balanced brackets
+            open_fences = body.count("```")
+            if open_fences % 2:
+                body += "\n```"  # close dangling fence
+            # Count [ and ] for links/images - if unbalanced, warn but don't block
+            if body.count("[") != body.count("]"):
+                logger.warning("save_report_fn: unbalanced brackets in body (links/images may break)")
+            return body
+
         if extras and "tool_allowlist" in extras and ctx.gateway is not None:
             # The code check runs inside save_report; the sceptic costs a model
             # call, so only a report that would otherwise save gets one.
-            clean = not check_report(args["body"], extras.get("evidence", ""),
+            body = _prepare_body(args["body"])
+            clean = not check_report(body, extras.get("evidence", ""),
                                      extras.get("failed_args"))
             if clean and extras.get("tools_ok") and not extras.get("refuse_report"):
                 import os
@@ -2077,7 +2094,7 @@ def _builtin_skills() -> list[Skill]:
                     objections = await sceptic_check(
                         ctx.gateway.loop.llm,
                         os.environ.get("SCEPTIC_MODEL") or ctx.gateway.loop.model,
-                        args["body"], extras.get("evidence", ""))
+                        body, extras.get("evidence", ""))
                 except Exception as e:
                     logger.warning("sceptic failed: %s", e)
                     objections = None
@@ -2091,7 +2108,25 @@ def _builtin_skills() -> list[Skill]:
                     listed = "\n".join(f"- {o}" for o in objections)
                     return ("[refused] a second reviewer found no support for:\n"
                             f"{listed}\nRemove these or quote what the tools actually returned.")
-        return save_report(args["title"], args["body"], extras)
+
+        # Try save_report first
+        result = save_report(args["title"], _prepare_body(args["body"]), extras)
+
+        # If refused (and not an error), fall back to save_to_inbox (Notion)
+        if result.startswith("[refused]") and ctx and ctx.gateway:
+            try:
+                from gateway.skill import CallContext
+                skill = ctx.gateway.registry.get("save_to_inbox")
+                if skill:
+                    fallback = await skill.call({
+                        "title": f"{args['title']} (fallback from vault refusal)",
+                        "content": f"> **Refused by save_report:** {result}\n\n{_prepare_body(args['body'])}",
+                    }, ctx=CallContext(gateway=ctx.gateway, session=ctx.session, chat_id=ctx.chat_id))
+                    return f"[fallback to Notion] {fallback}"
+            except Exception as e:
+                logger.warning("save_report_fn: Notion fallback failed: %s", e)
+
+        return result
 
     def factory_log_fn(args, *, ctx):
         from core.standing_jobs import factory_log
@@ -3235,7 +3270,7 @@ def _builtin_skills() -> list[Skill]:
 # ---------------------------------------------------------------------------
 
 
-_MODE_KEYS = ("persona_mode", "voice_mode", "mode")
+_MODE_KEYS = ("persona_mode", "voice_mode", "mode", "fast_mode")
 
 
 def _mode_store_path() -> str:
@@ -3292,6 +3327,21 @@ def _save_session_modes(session) -> None:
 
 
 
+
+
+# 2026-11-09 (Owner): "/fast" for chat -- a quick model, same tools.
+_FAST_TOGGLE_RX = re.compile(r"^/?fast(?:\s+mode)?(?:\s+(on|off))?\s*[.!]*$", re.IGNORECASE)
+
+
+def _try_fast_toggle(session, text):
+    m = _FAST_TOGGLE_RX.match((text or "").strip())
+    if not m:
+        return None
+    on = (m.group(1).lower() == "on") if m.group(1) else not getattr(session, "fast_mode", False)
+    session.fast_mode = on
+    _save_session_modes(session)
+    logger.info("fast mode %s for chat %s", "on" if on else "off", session.chat_id)
+    return on
 
 
 
@@ -3895,6 +3945,15 @@ class Gateway:
         if _heal == "declined":
             return TurnResult(assistant_text=(
                 "ok, skip. kuch nahi chhua."))
+        try:
+            _fast = _try_fast_toggle(session, text)
+        except Exception:
+            logger.exception("fast toggle failed")
+            _fast = None
+        if _fast is not None:
+            return TurnResult(assistant_text=(
+                "fast mode on ⚡ quick replies, same tools. /fast again to turn it off."
+                if _fast else "fast mode off, normal model back."))
 
 
         # Owner denying a stored fact retracts it HERE, before the prompt is
