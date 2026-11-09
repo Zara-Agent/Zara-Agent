@@ -1031,6 +1031,36 @@ async def _transcript(channel, limit: int = 14) -> str:
     return "\n".join(rows)
 
 
+def _typing_as(pet: str, channel):
+    """'<pet> is typing…' shown by HER OWN bot while she thinks."""
+    import contextlib
+    c = _clients.get(pet)
+    try:
+        ch = c.get_channel(channel.id) if (c is not None and c.is_ready()) else None
+        if ch is not None:
+            return ch.typing()
+    except Exception:  # noqa: BLE001
+        pass
+    return contextlib.nullcontext()
+
+
+def _typing_cm(message, canonical, text):
+    """Zara's bot shows 'typing' for her own turns only. When the girls
+    answer (their own bots type, see _girl_reply) she stays quiet."""
+    import contextlib
+    if canonical is None:
+        try:
+            from core import group_chat as rg
+            from gateway.gateway import _PERSONA_RX
+            s = _shared_session()
+            t = (text or "").strip()
+            if ((s is not None and getattr(s, "girl_chat", False) and (rg.is_group(s) or rg.solo_girl(s)) and not _PERSONA_RX.match(t))):
+                return contextlib.nullcontext()
+        except Exception:  # noqa: BLE001
+            pass
+    return message.channel.typing()
+
+
 async def _girl_reply(girl: str, channel, owner_text: str, nudge: str = "") -> str:
     from gateway.agent_loop import LLMRequest, _CHAT_RULES, _GIRL_PERSONAS, _NO_FAKE_DONE
     sess = _shared_session()
@@ -2641,7 +2671,7 @@ def _make_client(pet: str, canonical):
                     await _send(message.channel, "Modes: " + ", ".join(sorted(_VALID_MODES))
                                 + "\nUse e.g. `/mode casual` (or `flirty`).")
                 return
-        async with message.channel.typing():
+        async with _typing_cm(message, canonical, text):
             try:
                 # Attachments: in #docs, index them (RAG) + answer; elsewhere
                 # hand the saved path to the agent/Zara so it can use the file.
