@@ -3374,13 +3374,18 @@ _PERSONA_RX = re.compile(
 
 
 def _try_persona_switch(session, text):
-    if not getattr(session, "girl_chat", False):
-        return None
     _t = (text or "").strip()
     if _t.lower() in ("/all", "/everyone"):   # bare "all" stays normal chat
         _t = "/group"
     m = _PERSONA_RX.match(_t)
     if not m:
+        return None
+    # 2026-11-09: picking a girl or the group also turns persona chat on -- it was
+    # silently ignored while raw was off, so only Zara answered. /zara alone
+    # leaves persona chat as it is.
+    if m.group(1).lower() != "zara" and not getattr(session, "girl_chat", False):
+        session.girl_chat = True
+    elif not getattr(session, "girl_chat", False):
         return None
     who = m.group(1).lower()
     if who in ("group", "sab", "sabko", "everyone"):
