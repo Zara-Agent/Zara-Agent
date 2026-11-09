@@ -3366,9 +3366,9 @@ def _try_fast_toggle(session, text):
 # 2026-11-09 (Owner): in persona chat he can chat with any of the girls, not only
 # Zara. "/zoya", "zoya se baat", "myra aa ja", "switch to sia"; "/zara" or
 # "zara wapas" goes back. Only while persona chat is on; persona off resets to Zara.
-_PERSONA_NAMES = ("zara", "zoya", "myra", "sia", "nova", "rhea")
+_PERSONA_NAMES = ("zara", "zoya", "myra", "sia", "nova", "rhea", "all")
 _PERSONA_RX = re.compile(
-    r"^(?:/|switch to |talk to |)(zara|zoya|myra|sia|nova|rhea)"
+    r"^(?:/|switch to |talk to |)(zara|zoya|myra|sia|nova|rhea|group|sab|sabko|everyone)"
     r"(?:\s+(?:se baat(?: kar(?:ni hai|na hai|ao|o)?)?|aa ?ja\w*|aa|ko bula\w*|wapas|back|"
     r"come here|on))?\s*[.!]*$", re.IGNORECASE)
 
@@ -3376,10 +3376,15 @@ _PERSONA_RX = re.compile(
 def _try_persona_switch(session, text):
     if not getattr(session, "girl_chat", False):
         return None
-    m = _PERSONA_RX.match((text or "").strip())
+    _t = (text or "").strip()
+    if _t.lower() in ("/all", "/everyone"):   # bare "all" stays normal chat
+        _t = "/group"
+    m = _PERSONA_RX.match(_t)
     if not m:
         return None
     who = m.group(1).lower()
+    if who in ("group", "sab", "sabko", "everyone"):
+        who = "all"
     session.active_persona = None if who == "zara" else who
     _save_session_modes(session)
     logger.info("persona persona -> %s for chat %s", who, session.chat_id)
@@ -4020,6 +4025,8 @@ class Gateway:
         if _girl is not None:
             return TurnResult(assistant_text=(
                 "Zara wapas aa gayi 😏" if _girl == "zara" else
+                "Group chat on 💬 Zara, Zoya, Myra, Sia, Nova aur Rhea sab yahin hain. "
+                "Kisi ka naam lo to wo bolegi, warna sab bolengi. /zara se wapas." if _girl == "all" else
                 f"{_girl.title()} here 😘 bol na, kya chal raha hai?"))
 
 
