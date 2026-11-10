@@ -142,7 +142,11 @@ def recent_runs(n: int = 15) -> str:
     ~/.agent_data, outside the sandbox her file tools can read, so unattended
     turns kept failing to open it (2026-11-10)."""
     try:
-        lines = _LOG_PATH.read_text(encoding="utf-8").splitlines()[-max(1, min(int(n or 15), 50)):]
+        n = int(n or 15)
+    except (TypeError, ValueError):
+        n = 15
+    try:
+        lines = _LOG_PATH.read_text(encoding="utf-8").splitlines()[-max(1, min(n, 50)):]
     except OSError:
         return "no standing job has run yet"
     out = []

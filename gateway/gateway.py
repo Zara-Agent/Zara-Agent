@@ -3993,7 +3993,7 @@ class Gateway:
                     and not _rg.is_group(session)):
                 # one voice only (Zara or the picked girl): never a multi-girl block
                 _pp = _rg.split_group_reply(getattr(result, "assistant_text", "") or "")
-                if len(_pp) >= 2:
+                if len({w for w, _ in _pp}) >= 3:   # a real multi-girl block, not a quote
                     _want = _rg.solo_girl(session) or "zara"
                     result.assistant_text = next((b for w, b in _pp if w == _want), _pp[0][1])
                 return result
