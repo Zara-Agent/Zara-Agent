@@ -1489,9 +1489,34 @@ async def run():
                   f"anything notable.")
         result = await gw.handle_user_message(
             event.chat_id, prompt, suppress_delegation=True)
-        await event.respond(_strip_reply_prefix(result.assistant_text))
+        await _respond_media(event, _strip_reply_prefix(result.assistant_text),
+                           "[sent a reel]")
 
-    async def _send_group_reply(event, reply):
+    def _record_solo(event, reply, user_text=None):
+        """persona chat with one girl (or Zara): keep the turn in HER notes."""
+        try:
+            from core import group_chat as _rgn
+            _sn = gw.session_for(event.chat_id)
+            if not getattr(_sn, "girl_chat", False) or _rgn.is_group(_sn):
+                return
+            _g = _rgn.solo_girl(_sn) or "zara"
+            _rgn.record_turn(
+                user_text or getattr(event, "raw_text", "") or event.text or "",
+                [(_g, reply)])
+        except Exception:
+            pass
+
+    async def _respond_media(event, reply, user_text=None):
+        """Send a reply to a photo/video/voice/reel: one message per girl in
+        group chat, otherwise one message (noted for the girl who said it)."""
+        if not (reply or "").strip():
+            reply = "❤️"
+        if await _send_group_reply(event, reply, user_text):
+            return
+        _record_solo(event, reply, user_text)
+        await event.respond(reply)
+
+    async def _send_group_reply(event, reply, user_text=None):
         """2026-11-09 (Owner): group chat (/all) -> each girl's line goes
         out as its own Telegram message, with a short typing pause between
         them, instead of one block. Returns False when this is not a group
@@ -1507,7 +1532,7 @@ async def run():
         if len(parts) < 2:
             return False
         try:
-            _rg.record_turn(getattr(event, "raw_text", "") or event.text, parts)
+            _rg.record_turn(user_text or getattr(event, "raw_text", "") or event.text or "", parts)
         except Exception:
             pass
         for i, (who, body) in enumerate(parts):
@@ -1801,6 +1826,7 @@ async def run():
                 pass
             await _send_group_reply(event, reply)
             return result
+        _record_solo(event, reply)
         if len(reply) <= 3900:
             if reply == last["text"]:
                 # Streaming already put exactly this text on screen. Editing
@@ -2089,7 +2115,7 @@ async def run():
             result = await gw.handle_user_message(
                 event.chat_id, prompt, suppress_delegation=True)
             reply = _strip_reply_prefix(result.assistant_text)
-            await event.respond(reply)
+            await _respond_media(event, reply, "[sent a video] " + (caption or ""))
             logger.info(f"v2 video: analysed clip for chat {event.chat_id} (errs={len(result.errors)})")
         except Exception as e:
             logger.exception(f"v2 video handler failed: {e}")
@@ -2185,7 +2211,7 @@ async def run():
             if not reply:
                 # respond("") raises; an empty turn should not look like a crash.
                 reply = "❤️"
-            await event.respond(reply)
+            await _respond_media(event, reply, "[sent a photo] " + caption)
             logger.info(
                 f"v2 photo: chat {event.chat_id} vision={len(desc)}c ocr={len(ocr)}c "
                 f"caption={bool(caption)} rounds={result.rounds} "
@@ -2232,9 +2258,12 @@ async def run():
             # You sent a voice note → Zara replies with voice (mirror the
             # modality). Falls back to text if TTS fails. This makes voice
             # "just work" without depending on a separate on/off toggle.
-            voice_ok = await send_voice_reply(event, reply)
-            if not voice_ok:
-                await event.respond(reply)
+            # Group chat: six girls cannot share one voice note -> text each.
+            if not await _send_group_reply(event, reply, text):
+                _record_solo(event, reply, text)
+                voice_ok = await send_voice_reply(event, reply)
+                if not voice_ok:
+                    await event.respond(reply)
 
             logger.info(f"v2 voice: replied (len={len(result.assistant_text)}, errors={len(result.errors)})")
         except Exception as e:

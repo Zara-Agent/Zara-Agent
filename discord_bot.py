@@ -2503,10 +2503,30 @@ async def _save_attachments(message) -> list:
     """Download any file attachments on a message to the phone, return paths."""
     out = []
     atts = getattr(message, "attachments", None) or []
-    if not atts:
+    stickers = getattr(message, "stickers", None) or []
+    if not atts and not stickers:
         return out
     d = Path(DATA_DIR) / "discord_uploads"
     d.mkdir(parents=True, exist_ok=True)
+    # Stickers are not attachments; save a still so she can see them.
+    for st in stickers:
+        try:
+            fmt = str(getattr(st, "format", "")).rsplit(".", 1)[-1].lower()
+            if fmt == "lottie":
+                jp = d / f"{message.id}_sticker_{st.id}.json"
+                await st.save(str(jp))
+                from rlottie_python import LottieAnimation
+                an = LottieAnimation.from_file(str(jp))
+                p = d / f"{message.id}_sticker_{st.id}.png"
+                an.save_frame(str(p), frame_num=max(
+                    0, an.lottie_animation_get_totalframe() // 2))
+                jp.unlink(missing_ok=True)
+            else:
+                p = d / f"{message.id}_sticker_{st.id}.{'gif' if fmt == 'gif' else 'png'}"
+                await st.save(str(p))
+            out.append(str(p))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("sticker save failed: %s", e)
     for att in atts:
         try:
             safe = (att.filename or "file").replace("/", "_").replace("\\", "_")

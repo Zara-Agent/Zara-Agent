@@ -290,7 +290,17 @@ def _try_parse_call_body(body: str) -> ToolCall | None:
     try:
         obj = json.loads(body, strict=False)
     except json.JSONDecodeError as e:
-        return ToolCall(name="", arguments={}, raw=body, ok=False, error=f"invalid JSON: {e}")
+        # "Extra data": a well-formed call followed by junk (a stray brace, a
+        # second object, a sentence). Keep the first object instead of
+        # failing the whole call.
+        obj = None
+        if body[:1] in "{[":
+            try:
+                obj, _end = json.JSONDecoder(strict=False).raw_decode(body)
+            except json.JSONDecodeError:
+                obj = None
+        if obj is None:
+            return ToolCall(name="", arguments={}, raw=body, ok=False, error=f"invalid JSON: {e}")
 
     calls = _calls_from_obj(obj, body)
     if not calls:

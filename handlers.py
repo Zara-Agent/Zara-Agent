@@ -1576,7 +1576,18 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                         image_path = str(png_path)
                 except Exception as fe:
                     logger.warning(f"sticker frame extract failed: {fe}")
-                # No usable frame (or Lottie .tgs) → react from the emoji alt.
+                # No usable frame → react from the emoji alt.
+            elif "tgsticker" in _smime:
+                # Animated Lottie sticker (.tgs): render a middle frame.
+                try:
+                    from rlottie_python import LottieAnimation
+                    _an = LottieAnimation.from_tgs(str(webp_path))
+                    _an.save_frame(str(png_path),
+                                   frame_num=max(0, _an.lottie_animation_get_totalframe() // 2))
+                    if png_path.exists() and png_path.stat().st_size > 0:
+                        image_path = str(png_path)
+                except Exception as le:
+                    logger.warning(f"tgs sticker render failed: {le}")
             else:
                 # Static .webp sticker → Pillow to PNG.
                 try:
@@ -1588,6 +1599,10 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                     logger.error(f"Failed to convert WebP sticker to PNG: {ce}")
                     image_path = str(webp_path)
 
+            # Look at the sticker. The reply used to be built from the emoji
+            # alone in persona chats, so she answered stickers she never saw.
+            girl_chat = bool(gateway) and getattr(
+                gateway.session_for(event.chat_id), "girl_chat", False)
             seen = ""
             if image_path and image_path.endswith(".png"):
                 try:
@@ -1620,7 +1635,32 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             # The v1 agent below writes memory with no persona check, so a raw
             # chat's sticker goes through the gateway, which writes nothing.
             # What the sticker shows is already in the text above.
-            await agent.process_message(event, text, image_path=image_path)
+            if girl_chat:
+                result = await gateway.handle_user_message(
+                    event.chat_id, text, message_id=event.id,
+                    suppress_delegation=True)
+                _txt = (result.assistant_text or "").strip() or "❤️"
+                _parts = []
+                try:
+                    from core import group_chat as _rg
+                    _ss = gateway.session_for(event.chat_id)
+                    _who = f"[sent a sticker {emoji}]"
+                    if _rg.is_group(_ss):
+                        _parts = _rg.split_group_reply(_txt)
+                        if len(_parts) > 1:
+                            _rg.record_turn(_who, _parts)
+                    else:
+                        _rg.record_turn(_who, [(_rg.solo_girl(_ss) or "zara", _txt)])
+                except Exception:
+                    _parts = []
+                if len(_parts) > 1:
+                    for _w, _b in _parts:
+                        await event.respond(f"**{_w.title()}:** {_b}")
+                        await asyncio.sleep(0.7)
+                else:
+                    await event.respond(_txt)
+            else:
+                await agent.process_message(event, text, image_path=image_path)
             
             # Cleanup temp files after a short delay
             async def cleanup():

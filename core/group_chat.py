@@ -101,11 +101,18 @@ def notes_load(girl: str, n: int = 25) -> str:
 
 
 def notes_add(girl: str, line: str) -> None:
+    # The Telegram and Discord bots are separate processes writing the same
+    # file; lock around read-modify-write so neither drops the other's line.
     try:
+        import fcntl
         p = notes_path(girl)
-        old = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
-        old.append(line.replace("\n", " ")[:320])
-        p.write_text("\n".join(old[-200:]) + "\n", encoding="utf-8")
+        with open(str(p) + ".lock", "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            old = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+            old.append(line.replace("\n", " ")[:320])
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text("\n".join(old[-200:]) + "\n", encoding="utf-8")
+            tmp.replace(p)
     except Exception:
         pass
 
