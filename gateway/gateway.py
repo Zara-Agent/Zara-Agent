@@ -2153,6 +2153,10 @@ def _builtin_skills() -> list[Skill]:
         from core.standing_jobs import list_jobs
         return list_jobs()
 
+    def standing_jobs_log_fn(args, *, ctx):
+        from core.standing_jobs import recent_runs
+        return recent_runs(args.get("n", 15))
+
     def remove_standing_job_fn(args, *, ctx):
         from core.standing_jobs import remove_job
         return remove_job(args["name"])
@@ -2932,6 +2936,9 @@ def _builtin_skills() -> list[Skill]:
               add_standing_job_fn, category="autonomy", always_on=True, tags=["autonomy", "cron"]),
         Skill("list_standing_jobs", "List your standing jobs, when each runs next and how it last went.",
               {"properties": {}}, list_standing_jobs_fn, category="autonomy", always_on=True, tags=["autonomy", "cron"]),
+        Skill("standing_jobs_log", "Recent runs of your standing jobs: when, status, time taken, what failed. Use this, not read_file.",
+              {"properties": {"n": {"type": "integer", "description": "how many runs (default 15)"}}},
+              standing_jobs_log_fn, category="autonomy", always_on=True, tags=["autonomy", "cron"]),
         Skill("remove_standing_job", "Remove one of your standing jobs by name.",
               {"properties": {"name": {"type": "string", "description": "the job name"}}, "required": ["name"]},
               remove_standing_job_fn, category="autonomy", always_on=True, tags=["autonomy", "cron"]),
@@ -3636,6 +3643,13 @@ class Gateway:
             # any whose name is missing, leave operator customisations alone
             existing = {j.name for j in registry.all()}
             fresh = [j for j in default_jobs() if j.name not in existing]
+            # A stored job keeps its old timeout forever otherwise: take the
+            # code default when it has been raised (autonomy 300s -> 600s).
+            _dflt = {j.name: j.timeout_seconds for j in default_jobs()}
+            for _j in registry.all():
+                if _dflt.get(_j.name, 0) > (_j.timeout_seconds or 0):
+                    _j.timeout_seconds = _dflt[_j.name]
+                    registry.update(_j)
             for job in fresh:
                 registry.add(job)
             if fresh:

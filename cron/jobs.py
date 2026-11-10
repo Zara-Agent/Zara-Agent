@@ -582,7 +582,7 @@ def default_jobs() -> list[Job]:
             schedule="@every 45m",
             callable="cron.jobs:tick_autonomy",
             description="Self-directed agency: Zara reflects + may act on her own (gated by ZARA_AUTONOMY=1; cooldown + quiet-hours bounded)",
-            timeout_seconds=300.0,
+            timeout_seconds=600.0,
             retry=RetryPolicy(max_attempts=1),
             quiet=QuietHours(start_hour=23, end_hour=8),
             tags=["autonomy", "self-directed", "background"],

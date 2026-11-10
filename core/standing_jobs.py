@@ -137,6 +137,28 @@ def list_jobs() -> str:
         for j in jobs)
 
 
+def recent_runs(n: int = 15) -> str:
+    """Last n runs from the standing jobs log, newest last. The log lives in
+    ~/.agent_data, outside the sandbox her file tools can read, so unattended
+    turns kept failing to open it (2026-11-10)."""
+    try:
+        lines = _LOG_PATH.read_text(encoding="utf-8").splitlines()[-max(1, min(int(n or 15), 50)):]
+    except OSError:
+        return "no standing job has run yet"
+    out = []
+    for ln in lines:
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        row = (f"{datetime.fromtimestamp(e.get('at', 0)).strftime('%m-%d %H:%M')} "
+               f"{e.get('name')}: {e.get('status')} ({e.get('seconds')}s, {len(e.get('tools') or [])} tools)")
+        if e.get("failed"):
+            row += " failed: " + "; ".join(str(f)[:120] for f in e["failed"][:3])
+        out.append(row)
+    return "\n".join(out) or "no standing job has run yet"
+
+
 def remove_job(name: str) -> str:
     jobs = _load()
     kept = [j for j in jobs if j["name"] != name]

@@ -49,7 +49,7 @@ _REPORTS_DIR = Path.home() / "storage" / "vault" / "Zara"
 # and her own notes. No tool here can message anyone or change anything else.
 QUIET_TOOLS = frozenset({
     "read_intentions", "add_intention", "save_report",
-    "add_standing_job", "list_standing_jobs",
+    "add_standing_job", "list_standing_jobs", "standing_jobs_log",
     "recall_facts", "recall_markdown", "read_memory_file",
     "reach_search", "reach_trending", "reach_read", "deep_research",
     "search_tools", "list_skills", "list_scheduled_tasks", "team_board",
