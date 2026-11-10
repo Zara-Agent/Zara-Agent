@@ -597,6 +597,25 @@ class AgentLoop:
                 "the tool it finds (web search / reach_search / web_fetch also work for any "
                 f"live fact) and answer him. His request: {user_text[:1200]}"),
                 ctx=ctx, on_token=on_token)
+        _names = {str(c.get("name", "")) for c in (result.tool_calls or []) if isinstance(c, dict)}
+        if (_READ_PATH_RE.search(user_text or "") and not (_names & _FILE_TOOLS)
+                and not _unfinished_reason(result.assistant_text)):
+            logger.warning("answered about a file without opening it - forcing the read (chat=%s)",
+                           getattr(session, "chat_id", "?"))
+            result = await self._run_turn_once(session, (
+                "[tool-required] He asked about a specific file. Call read_file on that exact "
+                "path first (even if you think it is missing), then answer from what the tool "
+                f"returned. His request: {user_text[:1200]}"), ctx=ctx, on_token=on_token)
+        elif (_WANTS_LINKS_RE.search(user_text or "") and (result.tool_calls or [])
+                and "http" not in (result.assistant_text or "")
+                and not _unfinished_reason(result.assistant_text)):
+            logger.warning("links asked for, none in the reply - asking for full URLs (chat=%s)",
+                           getattr(session, "chat_id", "?"))
+            result = await self._run_turn_once(session, (
+                "[fix] He asked for links. Rewrite your last answer keeping the content, and put "
+                "the full https:// URL from your tool results next to each point. If a result "
+                "gave no URL, search again. No bare site names. "
+                f"His request: {user_text[:1200]}"), ctx=ctx, on_token=on_token)
         for attempt in range(self._AUTO_RETRIES):
             why = _unfinished_reason(result.assistant_text)
             if not why:
@@ -740,6 +759,25 @@ class AgentLoop:
                 final_text = f"i'm having trouble thinking right now. ({e})"
                 break
 
+            if not (resp.content or "").strip() and not resp.tool_calls_raw:
+                # 2026-11-10: the model sometimes returns nothing at all. Say so
+                # in the log with enough to diagnose it, and ask once more
+                # before the turn is written off as blank.
+                logger.warning(
+                    "blank model reply (chat=%s model=%s round=%d msgs=%d prompt_toks=%s "
+                    "completion_toks=%s ms=%s) - asking once more",
+                    session.chat_id, req.model, rounds, len(req.messages),
+                    getattr(resp, "prompt_tokens", "?"), getattr(resp, "completion_tokens", "?"),
+                    getattr(resp, "duration_ms", "?"))
+                try:
+                    await asyncio.sleep(2)
+                    req = LLMRequest(model=req.model, options=req.options, messages=req.messages + [{
+                        "role": "user", "content":
+                        "[system] Your last reply came back empty. Reply NOW with either one "
+                        "<tool_call> or the final answer to him. No thinking, no preamble."}])
+                    resp = await self.llm(req)
+                except Exception as _e:  # noqa: BLE001
+                    logger.warning("blank-reply retry failed: %s", _e)
             assistant_text = (resp.content or "").strip()
             # If the LLM client returned structured tool_calls (Ollama's
             # native format), serialize them into Hermes `<tool_call>` text
@@ -2067,6 +2105,9 @@ def _wants_manga_file(session, user_text):
     return bool(_MANGA_WORD_RE.search(t) and _SEND_WORD_RE.search(t))
 
 
+_READ_PATH_RE = re.compile(r"\b(read|open|cat|show)\b[^\n]{0,40}?(/|~/)[\w./-]+\.\w{1,6}\b", re.I)
+_FILE_TOOLS = {"read_file", "run_command", "find_files", "list_directory", "read_memory_file"}
+_WANTS_LINKS_RE = re.compile(r"\b(links?|sources?|urls?|citations?)\b", re.I)
 _NO_TOOL_CLAIM_RE = re.compile(
     r"(don'?t|do not|dont) have (a|an|any|the)?\s*[\w\s-]{0,30}\btool|no [\w\s-]{0,20}\btool (handy|available)"
     r"|tool nahi hai|can'?t (check|access|look up|browse) (the )?(live|current|real-time|internet|web)", re.I)

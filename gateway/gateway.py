@@ -3080,6 +3080,8 @@ def _builtin_skills() -> list[Skill]:
         Skill("run_command",
               "Run ONE allowlisted command in the project sandbox (cwd is "
               "the project root ~/files) and get its exit code + stdout/stderr. "
+              "Pipes between allowlisted commands work; redirects (2>/dev/null, >) do not. "
+              "Count: 'ls agents/*.py | wc -l'. Largest files: 'ls -lS | head -6'. "
               "For running and testing code: e.g. 'python script.py', "
               "'pytest tests/test_x.py', 'node app.js', 'git diff', 'ls core'. "
               "Allowlisted run/test/read tools only — NO deletes, network, "

@@ -51,7 +51,7 @@ def tasks() -> list[dict]:
         dict(q="define the word 'ephemeral' in one line", rx=r"short|brief|lasting|transitory|temporary", tool=False),
         dict(q="what is 17*23+5? only the number", rx=r"\b396\b", tool=False),
         dict(q="give me a 4-bullet brief on Raspberry Pi 5 power supply requirements, with source links",
-             rx=r"(27\s*W|5\s*V|5\s*A)[\s\S]*https?://|https?://[\s\S]*(27\s*W|5\s*V|5\s*A)", tool=True),
+             rx=r"(?=[\s\S]*(27\s*W|5\s*V|5\s*A))(?=[\s\S]*https?://)", tool=True),
         dict(q="list my standing jobs and tell me which one ran most recently", rx=r"\w", tool=True),
         dict(q="which are the 3 largest files (by size) directly in this project folder? names and sizes",
              rx=re.escape(sh("ls -S | head -1")[:20]), tool=True),

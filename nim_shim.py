@@ -580,6 +580,17 @@ def _strip_thinking(text: str) -> str:
     return cleaned.strip()
 
 
+_TC_RE = re.compile(r"<tool_call>.*?</tool_call>", re.S | re.I)
+
+
+def _salvage_tool_calls(text: str) -> str:
+    """2026-11-10: the model sometimes puts its whole turn, tool call
+    included, inside a <think> block or reasoning_content, so the stripped
+    reply is empty and the turn dies as 'blank reply'. Keep the tool calls
+    it wrote there; never the reasoning itself."""
+    return "\n".join(_TC_RE.findall(text or ""))
+
+
 def _norm_tool_calls(raw: list) -> list[dict]:
     """OpenAI hands back function.arguments as a JSON *string*; Ollama uses a
     dict. agent_loop tolerates both, but the sub-agent paths do not, so
@@ -612,7 +623,9 @@ def nim_to_ollama(data: dict, model: str, elapsed_ns: int) -> dict:
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "message": {
             "role": "assistant",
-            "content": _strip_thinking(msg.get("content") or ""),
+            "content": (_strip_thinking(msg.get("content") or "")
+                        or _salvage_tool_calls((msg.get("content") or "") + "\n"
+                                               + (msg.get("reasoning_content") or ""))),
             "tool_calls": _norm_tool_calls(msg.get("tool_calls") or []),
         },
         "done": True,
