@@ -1588,12 +1588,28 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                     logger.error(f"Failed to convert WebP sticker to PNG: {ce}")
                     image_path = str(webp_path)
 
+            seen = ""
+            if image_path and image_path.endswith(".png"):
+                try:
+                    from tools.video_tools import describe_image
+                    seen = (await asyncio.wait_for(asyncio.to_thread(
+                        describe_image, image_path,
+                        "This is a chat sticker. In one or two short "
+                        "sentences: who or what is on it, what expression or "
+                        "action, and any text written on it. No preamble."), timeout=45) or "").strip()[:400]
+                except Exception as ve:
+                    logger.warning(f"sticker vision failed: {ve}")
+            logger.info(f"sticker: chat {event.chat_id} mime={_smime} "
+                        f"emoji={emoji!r} seen={len(seen)}c")
+            _seen_txt = (f" What the sticker shows: {seen}" if seen else
+                         " (You could not see the picture, only the emoji.)")
+
             # Owner doesn't want a visual essay every time he sends a sticker.
             # Treat it like a friend would: glance, react in ONE short, natural
             # line (or just a few words), and move on — don't describe or
             # analyse the sticker, don't send multiple messages about it.
             text = (
-                f"{reply_ctx}[Owner sent a sticker (emoji: {emoji or '—'}). "
+                f"{reply_ctx}[Owner sent a sticker (emoji: {emoji or '—'}).{_seen_txt} "
                 f"Reply the way a friend would — ONE short, natural line in "
                 f"Hinglish matching the sticker's vibe. Do NOT describe or "
                 f"analyse the sticker. You MUST say actual words — never reply "
@@ -1601,6 +1617,9 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                 f"is genuinely nothing, a quick real word (lol, accha, nice) "
                 f"still beats a thumbs-up. Variety rules: never reuse a line you already sent earlier today (your recent lines are right there in your history), and skip the worn-out cliches - no dil-khush-ho-gaya, no dil-se, no aww-openers, no love/sweet sap. React like a real friend: mostly dry and specific to the sticker, occasionally warm - never sappy.]"
             )
+            # The v1 agent below writes memory with no persona check, so a raw
+            # chat's sticker goes through the gateway, which writes nothing.
+            # What the sticker shows is already in the text above.
             await agent.process_message(event, text, image_path=image_path)
             
             # Cleanup temp files after a short delay
