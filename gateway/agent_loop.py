@@ -623,10 +623,12 @@ class AgentLoop:
             # A blank reply three times over is the model, not the task: retry on
             # the fallback model instead of the same one.
             _swapped = False
-            if why.startswith("blank") and not getattr(session, "model_override", None):
-                import os as _os_b
-                session.model_override = (_os_b.environ.get("ZARA_BLANK_FALLBACK_MODEL")
-                                          or _os_b.environ.get("FAST_MODE_MODEL", "gpt-oss:120b-cloud"))
+            import os as _os_b
+            _fb = _os_b.environ.get("ZARA_BLANK_FALLBACK_MODEL", "").strip()
+            # Opt-in only: the old default (gpt-oss cloud) is out of credits, and
+            # the shim already fails over between NIM models on its own.
+            if _fb and why.startswith("blank") and not getattr(session, "model_override", None):
+                session.model_override = _fb
                 _swapped = True
             logger.warning("turn unfinished (%s) - auto-continue %d/%d (chat=%s)",
                            why, attempt + 1, self._AUTO_RETRIES,

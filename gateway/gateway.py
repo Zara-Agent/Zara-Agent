@@ -3078,8 +3078,9 @@ def _builtin_skills() -> list[Skill]:
               tags=["voice", "stt", "hindi", "language", "transcribe"]),
 
         Skill("run_command",
-              "Run ONE allowlisted command in the project sandbox (cwd is "
-              "the project root ~/files) and get its exit code + stdout/stderr. "
+              "Run ONE allowlisted command in the project sandbox (cwd is ALREADY "
+              "the project root: use relative paths like 'ls agents', never ~/files "
+              "or 'git -C') and get its exit code + stdout/stderr. "
               "Pipes between allowlisted commands work; redirects (2>/dev/null, >) do not. "
               "Count: 'ls agents/*.py | wc -l'. Largest files: 'ls -lS | head -6'. "
               "For running and testing code: e.g. 'python script.py', "

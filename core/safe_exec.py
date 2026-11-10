@@ -195,8 +195,17 @@ def validate(command: str) -> tuple[list[str] | None, str | None]:
     return argv, None
 
 
+def _fix_home_alias(command: str) -> str:
+    """Her prompt long called the project root '~/files', which does not exist
+    on the Pi, so 'ls ~/files' returned nothing and she reported an empty
+    folder (2026-11-10). Point that alias at the real project dir."""
+    import re as _re
+    return _re.sub(r"(?<![\w/.])~/files(?=/|\s|$)", str(PROJECT_DIR), command or "")
+
+
 def run(command: str, timeout: int = TIMEOUT_S) -> dict:
     """Validate and execute a single command in the project sandbox."""
+    command = _fix_home_alias(command)
     # 2026-11-06: the model reaches for `X | wc -l` constantly and every one
     # failed, so tasks stalled. Allow a short pipe chain of allowlisted
     # commands where every stage after the first is a read-only filter.

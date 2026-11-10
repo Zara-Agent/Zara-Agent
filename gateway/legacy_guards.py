@@ -434,8 +434,11 @@ async def enforce_work_delegation(
     # still routes to the specialist.
     try:
         _last_ok = bool(tool_calls) and tool_calls[-1].get("status") == "ok"
-        _build_failed = any(c.get("status") != "ok" for c in tool_calls
-                            if c.get("name") in BUILDER_TOOLS)
+        # a builder call that failed but was then retried successfully is fine:
+        # only the LAST call of each builder tool has to have worked
+        _last_by = {c.get("name"): c.get("status") for c in tool_calls
+                    if c.get("name") in BUILDER_TOOLS}
+        _build_failed = any(st != "ok" for st in _last_by.values())
         if (_last_ok and not _build_failed and len(tool_calls) <= 6
                 and len((getattr(result, "assistant_text", "") or "").strip()) >= 2):
             logger.info(f"work-delegation guard: standing down, she finished it "

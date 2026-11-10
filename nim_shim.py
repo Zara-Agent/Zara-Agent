@@ -423,7 +423,7 @@ NIM_GATE = _RateGate(int(os.environ.get("NIM_RPM", "32")),
 
 _LIFEBOATS = [t.strip() for t in os.environ.get(
     "NIM_LIFEBOATS",
-    "nvidia/nemotron-3-ultra-550b-a55b,mistralai/mistral-large-4-1t-a52b,nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b").split(",") if t.strip()]  # probed live w/ tool calls 2026-11-06
+    "nvidia/nemotron-3-ultra-550b-a55b,nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b,mistralai/mistral-large-4-1t-a52b").split(",") if t.strip()]  # probed; 2026-11-10 mistral LAST: as a lifeboat it returns only reasoning_content (blank replies) live w/ tool calls 2026-11-06
 
 
 
@@ -618,6 +618,12 @@ def nim_to_ollama(data: dict, model: str, elapsed_ns: int) -> dict:
     choices = data.get("choices") or []
     msg = (choices[0].get("message") or {}) if choices else {}
     usage = data.get("usage") or {}
+    if not _strip_thinking(msg.get("content") or "") and not msg.get("tool_calls"):
+        # A reply with no text and no tool call. Usually a model that answered
+        # only in reasoning_content (mistral-large as a lifeboat, 2026-11-10).
+        LOG.warning("blank reply from %s: finish=%s reasoning_chars=%d usage=%s", model,
+                    (choices[0].get("finish_reason") if choices else None),
+                    len(msg.get("reasoning_content") or msg.get("reasoning") or ""), usage)
     return {
         "model": model,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
