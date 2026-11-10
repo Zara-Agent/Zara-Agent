@@ -426,6 +426,23 @@ async def enforce_work_delegation(
                        or DIAGNOSTIC_RX.search(scan_txt))
     if not (did_build or work_shaped):
         return False
+    # 2026-11-10: a small job she ALREADY finished with tool evidence is not
+    # handed off. "latest git commit subject?" was answered correctly in one
+    # command, then replaced by "handing this to Zoya" and re-done by an agent.
+    # Stand down when the turn was short, its last tool call succeeded, no
+    # builder call failed, and there is a real answer. Big or failed work
+    # still routes to the specialist.
+    try:
+        _last_ok = bool(tool_calls) and tool_calls[-1].get("status") == "ok"
+        _build_failed = any(c.get("status") != "ok" for c in tool_calls
+                            if c.get("name") in BUILDER_TOOLS)
+        if (_last_ok and not _build_failed and len(tool_calls) <= 6
+                and len((getattr(result, "assistant_text", "") or "").strip()) >= 2):
+            logger.info(f"work-delegation guard: standing down, she finished it "
+                        f"herself in {len(tool_calls)} call(s) for chat {chat_id}")
+            return False
+    except Exception:  # noqa: BLE001
+        pass
     # Infer from the extracted text too: the preamble's own words skewed
     # routing ("analyze" in the file-reply preamble is why 04:46 went to
     # the reasoner rather than anywhere sensible).

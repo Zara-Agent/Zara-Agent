@@ -217,6 +217,28 @@ class AgentLoop:
         own words: regenerate once with the failure stated last, and only if
         that also comes back clean-looking, substitute a deterministic line.
         """
+        # 2026-11-10: a failed lookup that a LATER successful call made up for
+        # is not a false success (news_api had no key, reach_search then found
+        # the headlines, and the good answer was replaced by "a chat message").
+        # An action tool (send/write/download...) only counts as recovered when
+        # the SAME tool later succeeded.
+        try:
+            _seq = [m for m in messages if isinstance(m, ToolMessage)]
+            _left = []
+            for _f in failed:
+                _i = next((i for i, m in enumerate(_seq) if m is _f), -1)
+                _later = [m for m in _seq[_i + 1:] if m.ok] if _i >= 0 else []
+                _nm = getattr(_f, "name", "") or ""
+                _ok = (any(m.name == _nm for m in _later) if _ACTION_TOOL_RE.match(_nm)
+                       else bool(_later))
+                if not _ok:
+                    _left.append(_f)
+            if not _left:
+                logger.info("failure-honesty: every failed call was recovered by a later one")
+                return final_text
+            failed = _left
+        except Exception as _e:  # noqa: BLE001
+            logger.debug("recovered-failure check skipped: %s", _e)
         digest = self._failure_digest(failed)
         if self._FAILURE_ACK.search(final_text or ""):
             return final_text  # she already owned it
@@ -563,10 +585,30 @@ class AgentLoop:
                 if sent:
                     result.assistant_text = sent
                     return result
+        # 2026-11-10: "I don't have a weather tool handy" with ZERO tool calls,
+        # while the weather tool sat in her registry. Make her look before she
+        # says she can't.
+        if not (result.tool_calls or []) and _NO_TOOL_CLAIM_RE.search(result.assistant_text or ""):
+            logger.warning("claimed no tool without looking - forcing a search (chat=%s)",
+                           getattr(session, "chat_id", "?"))
+            result = await self._run_turn_once(session, (
+                "[tool-required] You said you have no tool for this without checking. You have "
+                "250+ tools. Call search_tools with a few keywords from his request, then call "
+                "the tool it finds (web search / reach_search / web_fetch also work for any "
+                f"live fact) and answer him. His request: {user_text[:1200]}"),
+                ctx=ctx, on_token=on_token)
         for attempt in range(self._AUTO_RETRIES):
             why = _unfinished_reason(result.assistant_text)
             if not why:
                 return result
+            # A blank reply three times over is the model, not the task: retry on
+            # the fallback model instead of the same one.
+            _swapped = False
+            if why.startswith("blank") and not getattr(session, "model_override", None):
+                import os as _os_b
+                session.model_override = (_os_b.environ.get("ZARA_BLANK_FALLBACK_MODEL")
+                                          or _os_b.environ.get("FAST_MODE_MODEL", "gpt-oss:120b-cloud"))
+                _swapped = True
             logger.warning("turn unfinished (%s) - auto-continue %d/%d (chat=%s)",
                            why, attempt + 1, self._AUTO_RETRIES,
                            getattr(session, "chat_id", "?"))
@@ -576,6 +618,8 @@ class AgentLoop:
                 "Look at what you already did above, then continue and FINISH the "
                 f"work with tools. His request was: {user_text[:1500]}"),
                 ctx=ctx, on_token=on_token)
+            if _swapped:
+                session.model_override = None
         if _next_turn_note(result.assistant_text) is not None:
             result.assistant_text = (_drop_next_turn(result.assistant_text)
                                      or "Still working on it.")
@@ -2021,6 +2065,14 @@ def _wants_manga_file(session, user_text):
     if t.startswith("["):
         return False
     return bool(_MANGA_WORD_RE.search(t) and _SEND_WORD_RE.search(t))
+
+
+_NO_TOOL_CLAIM_RE = re.compile(
+    r"(don'?t|do not|dont) have (a|an|any|the)?\s*[\w\s-]{0,30}\btool|no [\w\s-]{0,20}\btool (handy|available)"
+    r"|tool nahi hai|can'?t (check|access|look up|browse) (the )?(live|current|real-time|internet|web)", re.I)
+_ACTION_TOOL_RE = re.compile(
+    r"^(send_|write_|edit_|create_|delete_|remove_|download|schedule_|add_|set_|commit|publish|"
+    r"manga_download|save_|run_agent|draft_|react|post_|speak|dm_)", re.I)
 
 
 def _unfinished_reason(text):

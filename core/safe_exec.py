@@ -187,6 +187,8 @@ def validate(command: str) -> tuple[list[str] | None, str | None]:
                     if err:
                         return None, err
             continue
+        if base == "df":
+            continue    # df only reports disk usage; "df -h /" is a fair question
         err = _path_ok(tok)
         if err:
             return None, err
