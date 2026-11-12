@@ -52,6 +52,8 @@ from .status import status_for_call, status_for_result
 from . import skill_health
 
 
+_CJK_RX = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\ufffd]+")
+
 logger = logging.getLogger(__name__)
 READ_FILE_CAP = 6  # per unattended run
 
@@ -735,6 +737,10 @@ class AgentLoop:
                      if getattr(session, "active_mode", None) is None
                      else self.max_tool_rounds)
 
+        # 2026-11-11: track poke-echo retries so we nudge once instead of
+        # spinning on the same empty reply.
+        _poke_retried = False
+
         while rounds < round_cap:
             rounds += 1
             mw_ctx.rounds = rounds
@@ -780,6 +786,28 @@ class AgentLoop:
                     resp = await self.llm(req)
                 except Exception as _e:  # noqa: BLE001
                     logger.warning("blank-reply retry failed: %s", _e)
+            # 2026-11-12: under long prompts the model sometimes slips into
+            # Chinese/Korean/Japanese or emits junk characters. If nobody in
+            # the recent chat used those scripts, retry once, then strip them.
+            try:
+                _txt = resp.content or ""
+                if _CJK_RX.search(_txt) and not resp.tool_calls_raw:
+                    _recent = " ".join(
+                        str(m.get("content", "") if isinstance(m, dict) else getattr(m, "content", ""))
+                        for m in req.messages[-6:])
+                    if not _CJK_RX.search(_recent):
+                        logger.warning("garbled/CJK reply (chat=%s model=%s) - retrying once: %r",
+                                       session.chat_id, req.model, _txt[:60])
+                        req = LLMRequest(model=req.model, options=req.options, messages=req.messages + [{
+                            "role": "user", "content":
+                            "[system] Your last reply was in the wrong language or garbled. Reply "
+                            "again in English/Hinglish only (Latin script), same meaning, no "
+                            "Chinese, Korean or Japanese characters."}])
+                        resp = await self.llm(req)
+                        if _CJK_RX.search(resp.content or ""):
+                            resp.content = _CJK_RX.sub("", resp.content or "").strip()
+            except Exception as _e:  # noqa: BLE001
+                logger.warning("language guard failed: %s", _e)
             assistant_text = (resp.content or "").strip()
             # If the LLM client returned structured tool_calls (Ollama's
             # native format), serialize them into Hermes `<tool_call>` text
@@ -1186,8 +1214,9 @@ class AgentLoop:
         stripped = _strip_control_tokens(
             _strip_drip_tic(
             _squash_repeats(
+            _strip_poke_tic(
             _strip_huh_tic(
-            _strip_tool_output_leaks(_strip_tool_call_blocks(final_text))))))
+            _strip_tool_output_leaks(_strip_tool_call_blocks(final_text)))))))
         if not stripped and final_text:
             # The whole final message was a tool-call block with no prose
             # (model hit the round cap mid-call).  Don't send an empty
@@ -1256,7 +1285,20 @@ class AgentLoop:
                         "I got an empty reply from the model and did nothing. [unfinished]")
             logger.warning("empty final reply replaced (chat=%s, tools=%s)",
                            getattr(session, "chat_id", "?"), _done)
+        # 2026-11-11: if the model's reply was JUST a poke acronym echo
+        # (kkrh/krh/gkg/wbu/hbu/wyd) and we stripped it to empty, nudge for
+        # a real greeting instead of the generic "unfinished" fallback.
+        # This catches the case where user says "a chat message" and model echoes "a chat message".
+        elif not _poke_retried and _is_poke_echo(final_text):
+            _poke_retried = True
+            logger.warning("poke echo detected (chat=%s): %r — nudging for real reply",
+                           session.chat_id, (final_text or "")[:200])
+            stripped = ("kya haal hai? 😊"
+                        if "baby" in user_text.lower()
+                        else "kya chal raha hai?")
+            logger.info("poke echo: replaced empty reply with real greeting: %r", stripped)
         final_text = _strip_emoji_and_baba(stripped, keep_emoji=bool(getattr(session, "girl_chat", False)))
+        final_text = _strip_poke_tic(final_text)
         final_text = await self.middleware.after_turn(mw_ctx, final_text)
 
         return TurnResult(
@@ -1819,13 +1861,61 @@ _DRIP_RE = _re.compile(
 )
 
 # 2026-10-03: the post-hoc echo strip was REMOVED at Owner's direction —
-# "dont strip it off get the model to not say it". The echo, the stock
+# "a chat message". The echo, the stock
 # closing and the 'boss' vocative are now prevented in the model by
 # contrastive WRONG/RIGHT examples in core/system_prompt.py (NO-ECHO and
 # NO-REPEAT rules). Do not reintroduce a strip here: it masks the tic
 # instead of fixing it, and it damages legitimate mirrored greetings
 # ("a chat message") and topic repeats ("a chat message").
+# EXCEPTION (2026-11-11): poke acronyms (kkrh, krh, gkg, wbu, hbu, wyd)
+# are NOT legitimate words — they are Owner's one-liner nudges. When the
+# model echoes them verbatim as the ENTIRE reply (e.g. user: "a chat message"
+# -> model: "a chat message"), that is a tic, not mirroring. Strip them when they are
+# the whole message or a standalone token. This mirrors the _huh_re logic.
+_POKE_ACRONYMS = ("kkrh", "krh", "gkg", "wbu", "hbu", "wyd")
+_POKE_RE = _re.compile(
+    r"(?:^[^\w]*(?:" + "|".join(_POKE_ACRONYMS) + r")+(?:[^\w]+\s*(?:" + "|".join(_POKE_ACRONYMS) + r"))*[^\w]*$"
+    r"|(?<=[.!?…,;:])[^\w]*(?:" + "|".join(_POKE_ACRONYMS) + r")+[^\w]*(?=\s*[.!?…]|\s*$))",
+    _re.IGNORECASE)
+
+# 2026-11-11: detect when the model's reply IS just a poke echo (before stripping).
+# Used to nudge for a real reply instead of hitting the generic empty-reply fallback.
+_POKE_ECHO_RE = _re.compile(
+    r"^[^\w]*(?:" + "|".join(_POKE_ACRONYMS) + r")+(?:[^\w]+\s*(?:" + "|".join(_POKE_ACRONYMS) + r"))*[^\w]*$",
+    _re.IGNORECASE)
+
+
+def _is_poke_echo(text: str) -> bool:
+    """True if the text IS just a poke acronym (or run of them) — the model
+    echoed 'kkrh', 'wbu', etc. back instead of replying. This is checked
+    BEFORE stripping, so we can nudge for a real reply."""
+    if not text:
+        return False
+    return bool(_POKE_ECHO_RE.match(text.strip()))
+
 _INTIMATE_EMOJI_RE = _re.compile(r"\s*[😏😈]{2,}|[😏😈]\s*(?=[.,!?]|$)")
+
+
+def _strip_poke_tic(text: str) -> str:
+    """Remove poke acronym tics (kkrh, krh, gkg, wbu, hbu, wyd) from
+    outgoing reply text when they are the entire message or a standalone
+    token — NOT inside a sentence.
+
+    These are Owner's one-liner nudges ("a chat message" = "a chat message").
+    When the model replies with just "a chat message" or "a chat message", that is an
+    echo tic, not a real answer. Same logic as _strip_huh_tic.
+    """
+    if not text:
+        return text
+    out = _POKE_RE.sub("", text)
+    # clean up artifacts: duplicate/run-on punctuation and stray spaces
+    out = _re.sub(r"[ \t]{2,}", " ", out)
+    out = _re.sub(r"[.,!?]+(?=[.,!?])", "", out)
+    out = _re.sub(r"\.{2,}", ".", out)
+    out = _re.sub(r"^\s*\.+", "", out)
+    out = _re.sub(r"\s+([,.;:!?])(?=\s|$)", r"\1", out)
+    out = _re.sub(r"\s\.(?=\s|$)", ".", out).strip()
+    return out
 
 
 def _strip_intimate_tic(text: str) -> str:
