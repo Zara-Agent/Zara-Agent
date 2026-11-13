@@ -118,6 +118,16 @@ def add_task(chat_id: int, schedule: str, agent: str, task: str) -> dict:
         raise ValueError("task is empty")
     schedule = (schedule or "").strip()
     next_fire = _compute_next_fire(schedule)  # validates the schedule
+    # 2026-11-13: "send Nova's brief now" became a recurring '@every 1m' task
+    # that re-ran and re-delivered every minute. A recurring agent task may
+    # not fire more often than every 15 minutes; one-off requests belong to
+    # run_agent / delegate, not the scheduler.
+    if (next_fire is not None
+            and _compute_next_fire(schedule, after=next_fire) - next_fire < 15 * 60):
+        raise ValueError(
+            "that schedule fires more than once every 15 minutes -- too often for an "
+            "agent task. To get something sent NOW, ask the agent directly (no schedule); "
+            "to repeat it, use a schedule like 'every day 10:00'.")
     item = {
         "id": uuid.uuid4().hex[:8],
         "chat_id": int(chat_id),
