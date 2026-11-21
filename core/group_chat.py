@@ -93,14 +93,23 @@ def notes_path(girl: str) -> _Path:
     return d / f"{girl}_chat.md"
 
 
+_ACT_RX = re.compile(r"\*[^*\n]{2,80}\*")
+
+
+def strip_actions(s: str) -> str:
+    """Drop *asterisk stage directions* so they are neither stored nor re-learned."""
+    return re.sub(r"[ \t]{2,}", " ", _ACT_RX.sub("", s or "")).strip()
+
+
 def notes_load(girl: str, n: int = 25) -> str:
     try:
-        return "\n".join(notes_path(girl).read_text(encoding="utf-8").splitlines()[-n:])
+        return strip_actions("\n".join(notes_path(girl).read_text(encoding="utf-8").splitlines()[-n:]))
     except Exception:
         return ""
 
 
 def notes_add(girl: str, line: str) -> None:
+    line = strip_actions(line) or line
     # The Telegram and Discord bots are separate processes writing the same
     # file; lock around read-modify-write so neither drops the other's line.
     try:
