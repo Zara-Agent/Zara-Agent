@@ -809,6 +809,11 @@ class AgentLoop:
             except Exception as _e:  # noqa: BLE001
                 logger.warning("language guard failed: %s", _e)
             assistant_text = (resp.content or "").strip()
+            if (getattr(session, "girl_chat", False) and not resp.tool_calls_raw
+                    and "<tool_call>" not in assistant_text):
+                # persona chats: no *asterisk stage directions* (2026-11-22)
+                assistant_text = (re.sub(r"[ \t]{2,}", " ", re.sub(r"\*[^*\n]{2,80}\*", "", assistant_text)).strip()
+                                  or assistant_text)
             # If the LLM client returned structured tool_calls (Ollama's
             # native format), serialize them into Hermes `<tool_call>` text
             # so the parser sees a single uniform format.
@@ -1358,8 +1363,9 @@ class AgentLoop:
         if getattr(session, "girl_chat", False):
             girl_block = "".replace("{owner}", self.owner)
             _girl = getattr(session, "active_persona", None)
-            if _girl in _GIRL_PERSONAS:
-                girl_block += "\n\n" + _GIRL_PERSONAS[_girl].replace("{owner}", self.owner)
+            _pg = _girl or "zara"
+            if _pg in _GIRL_PERSONAS:
+                girl_block += "\n\n" + _GIRL_PERSONAS[_pg].replace("{owner}", self.owner)
             try:
                 from core import group_chat as _rgm
                 _who = list(_rgm.GIRLS) if _girl == "all" else [_girl or "zara"]
@@ -1787,6 +1793,11 @@ order. If he names someone, she answers first and longest, and the others
 still each add a line reacting to her or to him. They are friends hanging out:
 they joke, react to one another and disagree. Emoji fine. Nobody offers work or
 reports unless he clearly asks."""
+_ZARA_PERSONA = """# YOU ARE ZARA
+You are Zara, the lead of the crew: warm, lightly teasing, the one who runs
+things. HOW ZARA SOUNDS: {card}
+Same voice on Telegram and Discord.
+Never reuse a line you already used earlier in this chat."""
 _GIRL_PERSONAS = {
     "all": _GROUP_PERSONA,
     "zara": _ZARA_PERSONA.replace("{card}", _VOICE_CARDS["zara"]),
