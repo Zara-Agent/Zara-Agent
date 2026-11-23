@@ -2763,6 +2763,18 @@ def _make_client(pet: str, canonical):
                     reply = re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "",
                                    result.assistant_text or "", flags=re.IGNORECASE)
                     await _send_as_persona(message.channel, reply or "…")
+                elif (message.guild is None and pet in ("zoya", "myra", "sia", "nova", "rhea")):
+                    # persona chat DM with one girl: she talks as herself, no research agent.
+                    reply = ""
+                    try:
+                        reply = await _girl_reply(pet, message.channel, text)
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("%s persona DM failed: %s", pet, e)
+                    if reply:
+                        await _send(message.channel, reply)
+                        _notes_add(pet, f"{time.strftime("%Y-%m-%d %H:%M")} DM Owner: {text[:140]} | me: {reply[:140]}")
+                        return
+                    await _send(message.channel, "…")
                 else:
                     # Sub-agent — give it the RECENT CHANNEL HISTORY for
                     # continuity (so it remembers what was already said here),
