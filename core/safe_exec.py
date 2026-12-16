@@ -150,6 +150,10 @@ def validate(command: str) -> tuple[list[str] | None, str | None]:
                     f"local writes (add/commit/branch…) need "
                     f"ZARA_EXEC_ALLOW_GIT_WRITE=1.")
 
+    if base == "find" and any(a in ("-exec", "-execdir", "-ok", "-okdir", "-delete",
+                                    "-fprint", "-fprint0", "-fprintf", "-fls") for a in argv[1:]):
+        return None, "find -exec/-delete/-fprint can run commands or change files - not allowed."
+
     if base == "systemctl":
         subs = [a for a in argv[1:] if not a.startswith("-")]
         if not subs or subs[0] not in _SYSTEMCTL_OK:

@@ -1346,8 +1346,8 @@ async def _maybe_girl_round(message, text) -> bool:
 def _allowed(message) -> bool:
     if message.author.bot:
         return False  # never react to bots (incl. ourselves) — prevents loops
-    if DISCORD_OWNER_ID and str(message.author.id) != str(DISCORD_OWNER_ID):
-        return False
+    if not DISCORD_OWNER_ID or str(message.author.id) != str(DISCORD_OWNER_ID):
+        return False  # fail closed: no owner configured -> answer nobody
     return True
 
 
@@ -2726,8 +2726,22 @@ def _make_client(pet: str, canonical):
                 # Images anywhere → vision, so she can actually SEE a photo
                 # dropped in #general (not only in #vision).
                 if saved and (ch_name.startswith("vision") or _is_image_set(saved)):
-                    await _handle_vision(message.channel, text, saved)
-                    return
+                    if pet in ("zoya", "myra", "sia", "nova", "rhea") and _is_image_set(saved):
+                        # her own photo reply: the picture goes into HER chat as text, never into Zara's session
+                        from tools.video_tools import describe_image
+                        _seen = ""
+                        try:
+                            _seen = await asyncio.get_event_loop().run_in_executor(
+                                None, describe_image, Path([p for p in saved if _is_image_set([p])][0]),
+                                "Describe this image in detail: people, objects, text, setting, mood.")
+                        except Exception as e:  # noqa: BLE001
+                            logger.warning("%s vision failed: %s", pet, e)
+                        text = (f"[Owner sent you a photo. It shows: {_seen}] " if _seen else
+                                "[Owner sent you a photo you could not make out] ") + (text or "")
+                        saved = [p for p in saved if not _is_image_set([p])]   # other files still go to her
+                    else:
+                        await _handle_vision(message.channel, text, saved)
+                        return
                 # text-only follow-up in #docs → answer from the latest doc
                 if not saved and is_docs and text and canonical is None:
                     await _answer_latest_doc(message.channel, text)
@@ -2772,7 +2786,7 @@ def _make_client(pet: str, canonical):
                         logger.warning("%s persona DM failed: %s", pet, e)
                     if reply:
                         await _send(message.channel, reply)
-                        _notes_add(pet, f"{time.strftime("%Y-%m-%d %H:%M")} DM Owner: {text[:140]} | me: {reply[:140]}")
+                        _notes_add(pet, f"{time.strftime('%Y-%m-%d %H:%M')} DM Owner: {text[:140]} | me: {reply[:140]}")
                         return
                     await _send(message.channel, "…")
                 else:

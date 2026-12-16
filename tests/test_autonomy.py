@@ -184,8 +184,8 @@ def test_proactive_off_runs_quietly_with_no_sending_tools():
         ctx = gw.loop.run_turn.await_args.kwargs["ctx"]
         allowed = ctx.extras["tool_allowlist"]
         assert "save_report" in allowed
-        assert "run_command" in allowed and "read_file" in allowed
-        for name in ("run_agent", "send_message", "write_file", "edit_file",
+        assert "run_command" in allowed and "read_file" in allowed and "run_agent" in allowed
+        for name in ("send_message", "write_file", "edit_file",
                      "set_proactive", "schedule_agent_task", "shorts_post"):
             assert name not in allowed
         assert (tmp / "autonomy_log.jsonl").exists()
@@ -232,3 +232,8 @@ def test_self_fix_is_limited_to_one_a_day():
     assert autonomy._self_fix_used_today() is True
     autonomy._LOG_PATH.write_text(_json.dumps({"at": 1000, "tools": ["self_fix"]}) + "\n")
     assert autonomy._self_fix_used_today() is False
+
+
+def test_autonomy_model_override_default():
+    src = open(__file__.replace("tests/test_autonomy.py", "core/autonomy.py")).read()
+    assert "ZARA_AUTONOMY_MODEL" in src and "session.model_override" in src

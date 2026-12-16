@@ -7,6 +7,7 @@ is not asserted again.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Optional
 
@@ -63,13 +64,22 @@ def find_contradicted_fact(user_text: str, facts_block: str) -> Optional[str]:
     """
     if not user_text or not facts_block:
         return None
-    if not _DENIAL_RX.search(user_text):
+    if user_text.lstrip().startswith("[") or user_text.rstrip().endswith("?"):
+        return None   # a photo/system prompt or a question is not a correction
+    _m = _DENIAL_RX.search(user_text)
+    if not _m:
         return None
 
-    said = _tokens(user_text)
+    # Only words right around the denial count: "i don't want to go, the office
+    # is far" must not retract an unrelated fact that merely mentions "office".
+    said = _tokens(user_text[max(0, _m.start() - 40): _m.end() + 50])
     if not said:
         return None
 
+    # Strict: an explicit "that's wrong / not true / galat hai" may match on one
+    # shared word (near the denial); a plain "i don't ..." needs two.
+    _strong = re.search(r"that'?s\s+(?:wrong|not\s+right|not\s+true|false)|\bnot\s+true\b|\bgalat\s+hai\b|\bjhooth\b",
+                        user_text[max(0, _m.start() - 40): _m.end() + 50], re.I)
     scored: list[tuple[int, str]] = []
     for line in facts_block.splitlines():
         stripped = line.strip()
@@ -80,8 +90,10 @@ def find_contradicted_fact(user_text: str, facts_block: str) -> Optional[str]:
         # record it and delete Owner's own correction.
         if _IS_NEGATIVE_RX.search(stripped):
             continue
-        overlap = said & _tokens(stripped)
-        if overlap:
+        _ft = _tokens(stripped)
+        overlap = said & _ft
+        # one shared word is enough only when it is ALL he talked about ("a chat message"), not one word among others ("i don't like office politics")
+        if overlap and (len(overlap) >= 2 or _strong or said <= _ft):
             scored.append((len(overlap), stripped))
 
     if not scored:
@@ -126,4 +138,12 @@ def apply_correction(user_text: str, bootstrap, *, today: str = "") -> Optional[
         return None
 
     logger.info("memory correction: retracted %r", fact)
+    try:   # deleted-facts list: every retraction is kept so a wrong one can be put back
+        import json, time
+        from core.config import DATA_DIR
+        with open(os.path.join(str(DATA_DIR), "deleted_facts.jsonl"), "a", encoding="utf-8") as _f:
+            _f.write(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "fact": fact,
+                                 "said": (user_text or "")[:300]}, ensure_ascii=False) + "\n")
+    except Exception:
+        logger.warning("memory correction: could not write deleted_facts.jsonl", exc_info=True)
     return {"retracted": fact, "replacement": negative}

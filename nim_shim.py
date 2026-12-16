@@ -555,7 +555,7 @@ def ollama_to_nim(body: dict, nim_model: str) -> dict:
     # raw chain-of-thought straight into content with NO <think> tags to
     # strip — "The user asks: ... So we must output" reaches Telegram.
     if DISABLE_THINKING and body.get("think") is False:
-        payload["chat_template_kwargs"] = {"thinking": False}
+        payload["chat_template_kwargs"] = {"thinking": False, "enable_thinking": False}
 
     return payload
 

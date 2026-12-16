@@ -101,9 +101,46 @@ def strip_actions(s: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", _ACT_RX.sub("", s or "")).strip()
 
 
+def _session_floor() -> float:
+    """Latest /reset time saved for any chat (0 if none)."""
+    try:
+        import json
+        from core.config import DATA_DIR
+        with open(_Path(DATA_DIR) / "session_modes.json") as fh:
+            data = json.load(fh)
+        return max((float(v.get("reset_at") or 0.0) for v in data.values()
+                    if isinstance(v, dict)), default=0.0)
+    except Exception:
+        return 0.0
+
+
+def _session_lines(lines: list, now: float | None = None) -> list:
+    """Only the lines of the chat still going on: stop at a /reset or at a
+    silence longer than the session gap, like the main chat does."""
+    try:
+        from core.config import ZARA_SESSION_GAP_HOURS
+        gap = float(ZARA_SESSION_GAP_HOURS) * 3600.0
+    except Exception:
+        gap = 4 * 3600.0
+    floor = _session_floor()
+    cur = _time.time() if now is None else now
+    out = []
+    for line in reversed(lines):
+        try:
+            ts = _time.mktime(_time.strptime(line[:16], "%Y-%m-%d %H:%M"))
+        except (ValueError, OverflowError):
+            break
+        if ts < floor - 60 or (gap and cur - ts > gap):
+            break
+        out.append(line)
+        cur = ts
+    return out[::-1]
+
+
 def notes_load(girl: str, n: int = 25) -> str:
     try:
-        return strip_actions("\n".join(notes_path(girl).read_text(encoding="utf-8").splitlines()[-n:]))
+        lines = notes_path(girl).read_text(encoding="utf-8").splitlines()
+        return strip_actions("\n".join(_session_lines(lines)[-n:]))
     except Exception:
         return ""
 

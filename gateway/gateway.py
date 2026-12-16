@@ -4121,9 +4121,20 @@ class Gateway:
         # to break a turn.
         self._last_memory_correction = None
         try:
-            self._apply_memory_correction(text)
+            if not getattr(session, "girl_chat", False):   # persona chat is roleplay, never a correction
+                self._apply_memory_correction(text)
         except Exception:
             logger.exception("memory correction guard failed")
+        try:   # 2026-12-16: debug log of what this turn can see (photo/persona carry-over hunt)
+            _tt = session.recent_turns()[-6:]
+            logger.info("turn-ctx chat=%s private=%s persona=%s turns=%d seen=%s now=%r", chat_id,
+                        getattr(session, "girl_chat", False), getattr(session, "active_persona", None),
+                        len(session.recent_turns()),
+                        [("R" if t.girl_chat else "N") + (":photo" if "sent a photo" in (t.user_text or "").lower()
+                                                    or "sent you a photo" in (t.user_text or "").lower() else "") for t in _tt],
+                        "photo" if "photo" in (text or "")[:60].lower() else "-")   # flags only, never chat text
+        except Exception:
+            pass
         ctx = CallContext(
             gateway=self, session=session, chat_id=chat_id,
             status_queue=status_q, message_id=message_id,

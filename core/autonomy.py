@@ -61,13 +61,15 @@ QUIET_TOOLS = frozenset({
 AUTONOMY_TOOLS = QUIET_TOOLS | frozenset({
     "run_command", "read_file", "grep", "list_directory", "scrape",
     "browser_read", "browser_query", "news_api", "hn", "wiki",
-    "create_agent_skill", "self_fix",
+    "create_agent_skill", "self_fix", "run_agent",
 })
 
 _QUIET_SYSTEM = (
     "\n\nQUIET MODE IS ON, and it overrides everything above. Owner has turned "
-    "unprompted messages off, so do not try to reach him. run_agent, "
-    "schedule_agent_task and every sending or changing tool are blocked. "
+    "unprompted messages off, so do not try to reach him. schedule_agent_task "
+    "and every sending or changing tool are blocked. For heavy work, run_agent hands it to a subagent "
+    "(coder, reasoner, researcher, ml_intern, recruiter, filesystem, job_hunter); its result IS posted "
+    "to Owner's chat and a coder run can change files, so use it only for work worth a message. "
     "You can read, research and keep notes: use read_intentions, add_intention, "
     "reach_search, reach_read, deep_research, shorts_status, linkedin_status, "
     "scrape, browser_read, read_file, grep, run_command (allowlisted, for "
@@ -264,6 +266,8 @@ async def run_autonomy_tick(gateway) -> str:
 
     reflection = _build_reflection(recent, intentions)
     session = Session(chat_id)
+    # 2026-12-14: nemotron-3-ultra returns blank replies on this ~30k prompt.
+    session.model_override = os.environ.get("ZARA_AUTONOMY_MODEL", "nvidia/nemotron-3-super-120b-a12b")
     allowed = AUTONOMY_TOOLS - {"self_fix"} if _self_fix_used_today() else AUTONOMY_TOOLS
     if quiet:
         session.tool_allowlist = allowed
@@ -278,7 +282,8 @@ async def run_autonomy_tick(gateway) -> str:
         # she keeps watching; once she acts, the leash holds for cooldown_h.
         if acted:
             _mark_action()
-        head = (result.assistant_text or "").strip()[:120].replace("\n", " ")
+        _full = (result.assistant_text or "").strip().replace("\n", " ")
+        head = _full if len(_full) <= 320 else _full[:120] + " ... " + _full[-200:]
         tools = [tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")
                  for tc in getattr(result, "tool_calls", []) or []]
         # Her own summary said "completed CDS research reports" on ticks where every
