@@ -2802,9 +2802,7 @@ def _make_client(pet: str, canonical):
                     task += f"\n\nOwner now says:\n{text}"
                     import agents.subagent_base as sab
                     res = await sab.SubAgentRunner.run(
-                        canonical, task, {"gateway": _gw}, None)
-                    sab.save_result_to_memory(
-                        getattr(_gw, "memory_store", None), canonical, task, res)
+                        canonical, task, {"gateway": _gw, "no_chat_context": True}, None)
                     await _send(message.channel, res.output or "(no output)",
                                 files=getattr(res, "files", None))
             except Exception as e:  # noqa: BLE001
