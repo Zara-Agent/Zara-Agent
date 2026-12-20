@@ -93,6 +93,55 @@ flowchart LR
 
 You need **Python 3.11+**, a **Telegram bot token** from [@BotFather](https://t.me/BotFather) and a language model: a reachable Ollama, an `NVIDIA_API_KEY` for NIM, or both.
 
+**The easy way.** One command makes the virtualenv, installs the dependencies and opens a guided setup screen that writes your `.env` for you (secrets are typed hidden and the file is saved `chmod 600`):
+
+```bash
+git clone https://github.com/Zara-Agent/Zara-Agent.git
+cd Zara-Agent
+./install.sh
+```
+
+<details>
+<summary><b>What the setup screen looks like</b></summary>
+
+```text
+╭──────────────────────────────────────────────────────────╮
+│                                                          │
+│                         Z A R A                          │
+│                personal AI agent · setup                 │
+│                                                          │
+╰──────────────────────────────────────────────────────────╯
+
+  Step 1/5  Checking your machine
+  ✓ Python 3.13.5
+  ✓ dependencies installed
+
+  Step 2/5  Telegram bot
+  Bot token (hidden):
+  ✓ connected to @your_bot
+  Your chat ID:
+
+  Step 3/5  Language model
+  1) Local Ollama            2) NVIDIA NIM (through nim_shim.py)
+  Choose [1]:
+
+  Step 4/5  Optional extras (press Enter to skip any)
+  Add Discord bots? [y/N]:
+  Add integrations (Notion, Gmail, GitHub, Brave search)? [y/N]:
+
+  Step 5/5  Where she keeps her memory
+  State folder [./.agent_data]:
+
+  Write .env now? [Y/n]:
+  ✓ wrote .env (permissions 600)
+```
+
+Re-check an existing install any time with `python scripts/setup_wizard.py --check`.
+
+</details>
+
+**By hand**, if you prefer:
+
 ```bash
 git clone https://github.com/Zara-Agent/Zara-Agent.git
 cd Zara-Agent
