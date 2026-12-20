@@ -678,7 +678,12 @@ class AgentLoop:
         messages: list = []
         messages.append(self._build_system_message(session))
         # Prior turns (user + assistant) as chat history
+        # 2026-12-20 (Owner: memory fully separate): a girl only sees her own
+        # persona chat, never Zara's normal turns or Zara's reloaded history.
+        _girl_only = _is_girl_persona(session)
         for prev in session.recent_turns()[:-1]:  # exclude the one we just started
+            if _girl_only and not getattr(prev, "girl_chat", False):
+                continue
             if prev.user_text:
                 messages.append(UserMessage(
                     content=_with_age(prev.user_text, prev.user_ts)))
@@ -1386,7 +1391,7 @@ class AgentLoop:
             _persona_overlay(getattr(session, "persona_mode", None),
                              owner=self.owner),
             girl_block,
-            session.system_extras_text(),
+            _extras_for(session),
             self._registry_summary_extras(),
         ]))
         return SystemMessage(content=build_hermes_system_prompt(
@@ -2119,6 +2124,25 @@ def _with_age(text: str, ts: float) -> str:
 
 
 _BARE_CALL_RE = _re.compile(r"^\s*`?([a-z][a-z0-9_]{2,40})((?:\s+[a-z_]+=\S+)*)`?\s*$")
+
+
+_ZARA_MEMORY_KEYS = ("memory_recall", "earlier_sessions", "memory_pending_pii")
+
+
+def _is_girl_persona(session) -> bool:
+    """True when one of the other girls (or the /all group) is talking, not Zara."""
+    return getattr(session, "active_persona", None) not in (None, "", "zara")
+
+
+def _extras_for(session) -> str:
+    """Session context, minus Zara's memory when a girl is talking."""
+    if not _is_girl_persona(session):
+        return session.system_extras_text()
+    kept = {k: v for k, v in (session.system_extras or {}).items()
+            if k not in _ZARA_MEMORY_KEYS}
+    if not kept:
+        return ""
+    return "\n\n".join(["# Session context"] + [f"## {k}\n{v}" for k, v in kept.items()])
 
 
 def _bare_call_to_block(text, registry):

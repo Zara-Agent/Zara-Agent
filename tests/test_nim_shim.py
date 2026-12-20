@@ -124,7 +124,7 @@ def test_think_false_becomes_chat_template_kwargs():
     """Load-bearing: without it the nemotrons emit raw chain-of-thought into
     content with no <think> tags to strip."""
     p = S.ollama_to_nim({"messages": [], "think": False}, "m")
-    assert p["chat_template_kwargs"] == {"thinking": False}
+    assert p["chat_template_kwargs"] == {"thinking": False, "enable_thinking": False}
 
 
 # --- response translation --------------------------------------------------
