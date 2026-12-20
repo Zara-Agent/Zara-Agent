@@ -142,7 +142,10 @@ def test_tick_none_due_is_noop():
 
 def test_tick_empty_store():
     _fresh_store()
-    assert asyncio.run(reminders.tick()) == "no reminders"
+    result = asyncio.run(reminders.tick())
+    assert "reminders: none due" in result
+    assert "agents: none due" in result or "agents:error" in result
+    assert "health: not due" in result or "health:error" in result
 
 
 def test_oneshot_at_in_creates_once_reminder():

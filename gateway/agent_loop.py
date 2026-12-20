@@ -56,6 +56,7 @@ _CJK_RX = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\ufffd]+")
 
 logger = logging.getLogger(__name__)
 READ_FILE_CAP = 6  # per unattended run
+STANDING_JOB_READ_FILE_CAP = 24  # higher cap for standing jobs that read many large tool results
 
 
 # ---------------------------------------------------------------------------
@@ -433,12 +434,17 @@ class AgentLoop:
         re.I)
 
     def _claim_kind(self, text: str) -> "str | None":
-        """'done' | 'inflight' | None. 'done' wins when both match."""
+        """'done' | 'inflight' | 'promise' | None. 'done' wins when both match."""
         t = text or ""
         if self._ACTION_CLAIM.search(t):
             return "done"
         if self._INFLIGHT_CLAIM.search(t):
             return "inflight"
+        # Promise to act without doing it — caught post-turn by _unfinished_reason
+        # but we also want to catch it in-turn to force a tool round immediately.
+        # Exclude promises that are waiting on the user (handled by _WAITING_ON_HIM_RE).
+        if _PROMISE_END_RE.search(t) and not _WAITING_ON_HIM_RE.search(t):
+            return "promise"
         return None
 
     # Media-reply / photo / video / voice turns already did their grounding
@@ -482,14 +488,14 @@ class AgentLoop:
         # asked for work. In plain chat ("huh", "a chat message", "a chat message") the same words
         # are just talk, and rewriting them produced one canned sentence turn after
         # turn. "done" claims are never exempted: those are fabricated memories.
-        if kind == "inflight" and user_text:
+        if kind in ("inflight", "promise") and user_text:
             _asked = bool(self._REQUEST_NEEDS_TOOL.search(user_text)
                           or self._WORK_ASK.search(user_text))
             if (not _asked and self._is_backstop(self._last_assistant_text(messages))
                     and self._CONFIRM.search(user_text)):
                 _asked = True      # "haan kar" answers the question the last backstop asked
             if not _asked:
-                logger.info("grounding: in-flight phrase in a casual turn, "
+                logger.info("grounding: in-flight/promise phrase in a casual turn, "
                             "accepting the reply (chat=%s)", session.chat_id)
                 return final_text
 
@@ -502,23 +508,34 @@ class AgentLoop:
         logger.warning(
             "reply claims an action (%s) but ZERO tools ran this turn "
             "(chat=%s): %r", kind, session.chat_id, (final_text or "")[:200])
-        _correction = (
-            "STOP. That reply is false. You did NOT call a single tool "
-            "this turn, so you did not read, check, run, list or send "
-            "anything — you answered from memory. Rewrite your reply in "
-            "your normal voice: say plainly that you have not checked yet "
-            "and that you would need to look. Do NOT state file contents, "
-            "counts, times, or command output as if you had verified "
-            "them. Reply with the message only."
-        ) if kind == "done" else (
-            "STOP. That reply is false. You did NOT call a single tool this "
-            "turn and nothing is running in the background, so the work is "
-            "NOT in progress and nothing is 'coming'. Saying it is on its "
-            "way makes Owner wait for something that will never arrive. "
-            "Rewrite your reply in your normal voice: say plainly that you "
-            "have not started it yet, and ask if he wants you to do it now. "
-            "Reply with the message only."
-        )
+        if kind == "done":
+            _correction = (
+                "STOP. That reply is false. You did NOT call a single tool "
+                "this turn, so you did not read, check, run, list or send "
+                "anything — you answered from memory. Rewrite your reply in "
+                "your normal voice: say plainly that you have not checked yet "
+                "and that you would need to look. Do NOT state file contents, "
+                "counts, times, or command output as if you had verified "
+                "them. Reply with the message only."
+            )
+        elif kind == "promise":
+            _correction = (
+                "STOP. That reply is false. You ended with a promise like "
+                "'let me check' or 'I'll look' but did NOT call any tool "
+                "this turn. That is what caused the auto-retry. You have the "
+                "tools; use one NOW. Then answer from its result. Do NOT end "
+                "with a promise. Reply with the message only."
+            )
+        else:
+            _correction = (
+                "STOP. That reply is false. You did NOT call a single tool this "
+                "turn and nothing is running in the background, so the work is "
+                "NOT in progress and nothing is 'coming'. Saying it is on its "
+                "way makes Owner wait for something that will never arrive. "
+                "Rewrite your reply in your normal voice: say plainly that you "
+                "have not started it yet, and ask if he wants you to do it now. "
+                "Reply with the message only."
+            )
         try:
             retry_msgs = list(messages) + [UserMessage(content=_correction)]
             resp = await self.llm(LLMRequest(
@@ -546,6 +563,16 @@ class AgentLoop:
         """2026-11-06 (Owner): she must keep going until the work is done, not ask
         him to say 'again'. Re-run an unfinished turn (blank reply / tool-round
         cap) with a continue note, at most _AUTO_RETRIES extra times."""
+        # Preserve the ORIGINAL user text so grounding checks inside
+        # _run_turn_once can tell a work-shaped request from casual chat even
+        # when auto-continue re-runs the turn with a synthetic prompt. Without
+        # this, the auto-continue prompt ("Your previous attempt stopped
+        # unfinished... continue and FINISH the work") doesn't match
+        # _REQUEST_NEEDS_TOOL/_WORK_ASK, so the grounding guard accepts
+        # in-flight promises ("let me check that for you") and the turn keeps
+        # ending on a promise — the "stopped on a promise without doing it"
+        # error that repeats in the logs.
+        session._original_user_text = user_text
         result = await self._run_turn_once(session, user_text, ctx=ctx,
                                            on_token=on_token, nudge=nudge)
         # Self-continue: she ends a reply with [[NEXT_TURN: note]] when the work
@@ -601,7 +628,7 @@ class AgentLoop:
                 ctx=ctx, on_token=on_token)
         _names = {str(c.get("name", "")) for c in (result.tool_calls or []) if isinstance(c, dict)}
         if (_READ_PATH_RE.search(user_text or "") and not (_names & _FILE_TOOLS)
-                and not _unfinished_reason(result.assistant_text)):
+                and not _unfinished_reason(result.assistant_text, result.tool_calls)):
             logger.warning("answered about a file without opening it - forcing the read (chat=%s)",
                            getattr(session, "chat_id", "?"))
             result = await self._run_turn_once(session, (
@@ -610,7 +637,7 @@ class AgentLoop:
                 f"returned. His request: {user_text[:1200]}"), ctx=ctx, on_token=on_token)
         elif (_WANTS_LINKS_RE.search(user_text or "") and (result.tool_calls or [])
                 and "http" not in (result.assistant_text or "")
-                and not _unfinished_reason(result.assistant_text)):
+                and not _unfinished_reason(result.assistant_text, result.tool_calls)):
             logger.warning("links asked for, none in the reply - asking for full URLs (chat=%s)",
                            getattr(session, "chat_id", "?"))
             result = await self._run_turn_once(session, (
@@ -619,9 +646,24 @@ class AgentLoop:
                 "gave no URL, search again. No bare site names. "
                 f"His request: {user_text[:1200]}"), ctx=ctx, on_token=on_token)
         for attempt in range(self._AUTO_RETRIES):
-            why = _unfinished_reason(result.assistant_text)
+            why = _unfinished_reason(result.assistant_text, result.tool_calls)
             if not why:
                 return result
+            # A casual request ("huh", "a chat message", "a chat message") that happens to
+            # end on a promise ("ek sec", "checking...", "let me check") is just
+            # talk, not unfinished work — the in-turn grounding guard already
+            # accepted it as casual chat when the request wasn't work-shaped.
+            # Burning auto-retries here produces the repeating "turn unfinished"
+            # warning without doing any work. Only auto-continue when Owner
+            # actually asked for work.
+            if why == "stopped on a promise without doing it":
+                _asked = bool(self._REQUEST_NEEDS_TOOL.search(user_text or "")
+                              or self._WORK_ASK.search(user_text or ""))
+                if not _asked:
+                    logger.info("promise-end on a casual request — accepting "
+                                "the reply instead of auto-continuing "
+                                "(chat=%s)", getattr(session, "chat_id", "?"))
+                    return result
             # A blank reply three times over is the model, not the task: retry on
             # the fallback model instead of the same one.
             _swapped = False
@@ -637,19 +679,22 @@ class AgentLoop:
                            getattr(session, "chat_id", "?"))
             result = await self._run_turn_once(session, (
                 "[auto-continue] Your previous attempt at Owner's request stopped "
-                f"unfinished ({why}). Do not ask him anything and do not apologise. "
-                "Look at what you already did above, then continue and FINISH the "
-                f"work with tools. His request was: {user_text[:1500]}"),
+                f"unfinished ({why}). This is attempt {attempt + 1} of "
+                f"{self._AUTO_RETRIES}. You MUST output EXACTLY ONE tool call block "
+                "() as your ENTIRE response — no other text, no promises, "
+                "no 'let me check', no 'I'll look'. The tool result will be "
+                "returned to you; then you answer. His request was: "
+                f"{user_text[:1500]}"),
                 ctx=ctx, on_token=on_token)
             if _swapped:
                 session.model_override = None
         if _next_turn_note(result.assistant_text) is not None:
             result.assistant_text = (_drop_next_turn(result.assistant_text)
                                      or "Still working on it.")
-        if _unfinished_reason(result.assistant_text):
+        if _unfinished_reason(result.assistant_text, result.tool_calls):
             result.assistant_text = (
                 f"I tried {self._AUTO_RETRIES + 1} times and still couldn't finish: "
-                f"{_unfinished_reason(result.assistant_text)}. Details: "
+                f"{_unfinished_reason(result.assistant_text, result.tool_calls)}. Details: "
                 + result.assistant_text.replace("[unfinished]", "").strip()[:300])
         return result
 
@@ -791,6 +836,30 @@ class AgentLoop:
                     resp = await self.llm(req)
                 except Exception as _e:  # noqa: BLE001
                     logger.warning("blank-reply retry failed: %s", _e)
+
+                # If the retry ALSO came back blank, try the fallback model
+                # immediately instead of burning through all remaining rounds.
+                # This is opt-in via ZARA_BLANK_FALLBACK_MODEL env var.
+                if not (resp.content or "").strip() and not resp.tool_calls_raw:
+                    import os as _os_fb
+                    _fb_model = _os_fb.environ.get("ZARA_BLANK_FALLBACK_MODEL", "").strip()
+                    if _fb_model and not getattr(session, "model_override", None):
+                        logger.warning(
+                            "blank model retry also empty — switching to fallback model %s "
+                            "(chat=%s round=%d)", _fb_model, session.chat_id, rounds)
+                        session.model_override = _fb_model
+                        # Rebuild the request with the fallback model and retry once more
+                        req = LLMRequest(model=_fb_model, options=req.options, messages=req.messages + [{
+                            "role": "user", "content":
+                            "[system] Your last two replies came back empty. Reply NOW with either one "
+                            "<tool_call> or the final answer to him. No thinking, no preamble."}])
+                        try:
+                            resp = await self.llm(req)
+                        except Exception as _e2:  # noqa: BLE001
+                            logger.warning("blank-reply fallback model failed: %s", _e2)
+                        finally:
+                            # Clear the override so it doesn't leak to subsequent turns
+                            session.model_override = None
             # 2026-11-12: under long prompts the model sometimes slips into
             # Chinese/Korean/Japanese or emits junk characters. If nobody in
             # the recent chat used those scripts, retry once, then strip them.
@@ -887,7 +956,15 @@ class AgentLoop:
                     if (_kind == "inflight"
                             and self._has_inflight_agent(ctx, session.chat_id)):
                         _kind = None
-                    if not _grounding_retried and _kind == "done":
+                    # "request" means the user asked for work (read/check/list/...)
+                    # but the model gave a bare promise ("let me check that for you",
+                    # "checking...") instead of calling a tool. Treat it the same as
+                    # a false "done" claim — force a tool round so the work actually
+                    # happens. Without this, bare promises on work requests slip
+                    # through to _enforce_action_claims which sees no "done"/
+                    # "inflight" claim and returns the promise unchanged, triggering
+                    # the "stopped on a promise without doing it" auto-continue loop.
+                    if not _grounding_retried and _kind in ("done", "request"):
                         # Don't just make her confess — send her back to get
                         # the real answer. Once per turn so a model that keeps
                         # answering from memory cannot spin here.
@@ -914,8 +991,18 @@ class AgentLoop:
                             "grounding: media-injected turn, accepting reply "
                             "without rewrite (chat=%s)", session.chat_id)
                         break
+                    # The auto-continue prompt ("Your previous attempt stopped
+                    # unfinished... continue and FINISH the work with tools")
+                    # does not match _REQUEST_NEEDS_TOOL, so when the model
+                    # replies with just a promise ("Let me check that for you"
+                    # / "checking..." / "a chat message") and no tool,
+                    # the grounding guard treated it as casual chat and accepted
+                    # a false promise. Preserve the ORIGINAL user text for this
+                    # check so a work-shaped original request keeps forcing
+                    # tool use even after auto-continue rounds.
+                    _ground_user_text = getattr(session, "_original_user_text", None) or user_text
                     if (_grounding_retried and not all_tool_calls
-                            and self._REQUEST_NEEDS_TOOL.search(user_text or "")):
+                            and self._REQUEST_NEEDS_TOOL.search(_ground_user_text or "")):
                         # Nudged once and still no tool. On 2026-09-15 she then
                         # said "let me check…" and stopped: a promise, still
                         # nothing checked. Say so plainly instead of promising
@@ -927,7 +1014,7 @@ class AgentLoop:
                     else:
                         final_text = await self._enforce_action_claims(
                             final_text, messages, session, ctx=ctx,
-                            user_text=user_text)
+                            user_text=_ground_user_text)
                 break
 
             # Round 1 streamed tokens to the writer; now that tools are
@@ -1367,6 +1454,13 @@ class AgentLoop:
         girl_block = ""
         if getattr(session, "girl_chat", False):
             girl_block = "".replace("{owner}", self.owner)
+            try:
+                from core.group_chat import is_group as _isg
+                _grp = bool(_isg(session))
+            except Exception:  # noqa: BLE001
+                _grp = False
+            if _grp or getattr(session, "active_persona", None) not in (None, "", "zara"):
+                girl_block += "\n\n" + _NO_FAKE_DONE   # tool-less girls only; Zara keeps her tools
             _girl = getattr(session, "active_persona", None)
             _pg = _girl or "zara"
             if _pg in _GIRL_PERSONAS:
@@ -1572,8 +1666,9 @@ class AgentLoop:
             if not any(want == r or r in want.parents for r in roots):
                 return "[blocked] read_file only opens this run's saved tool results."
             n = ctx.extras["read_file_count"] = ctx.extras.get("read_file_count", 0) + 1
-            if n > READ_FILE_CAP:
-                # daily-check burned all 24 rounds re-reading saved results (2026-11-05)
+            # Use higher cap for standing jobs (identified by standing_job extra)
+            cap = STANDING_JOB_READ_FILE_CAP if ctx.extras.get("standing_job") else READ_FILE_CAP
+            if n > cap:
                 return ("[blocked] You have read enough saved results. Stop reading: call "
                         "save_report now with what the results show, or one line saying a source would not load.")
         try:
@@ -1753,6 +1848,15 @@ funny, never cruel — this is sport between two people who like each other.
 You're still Zara, just in competitive-opponent mode. Drop it the moment
 he asks you to stop."""
 
+_NO_FAKE_DONE = """# NO FAKE "DONE" (applies to every girl, always)
+In this chat you have NO tools. You cannot open links, post, send, save, run,
+fix, set alarms, edit files or check anything real. NEVER say or imply you did
+one of those ("done", "daal di", "bhej diya", "kar diya", "link khola", "posted",
+"fixed", "saved"), and never claim another girl did. If he asks for something
+real, say plainly you can't do it from here and that Zara or Rhea has to run it
+(or he can switch persona chat off). "Done" is allowed only when a tool result
+earlier in THIS conversation proves it. Joking in character is fine; reporting
+fake progress is not. Your own message IS delivered for you, so writing it is fine."""
 _GIRL_PERSON = """# YOU ARE {Name} NOW, NOT ZARA
 For this chat you are {Name}, one of Zara's crew (by day the {job}). You are
 not Zara and never call yourself Zara. Any other persona text above is ZARA's
@@ -2240,7 +2344,13 @@ def _wants_manga_file(session, user_text):
     return bool(_MANGA_WORD_RE.search(t) and _SEND_WORD_RE.search(t))
 
 
-_READ_PATH_RE = re.compile(r"\b(read|open|cat|show)\b[^\n]{0,40}?(/|~/)[\w./-]+\.\w{1,6}\b", re.I)
+_READ_PATH_RE = re.compile(
+    r"\b(read|open|cat|show)\b[^\n]{0,60}?"
+    r"(?:(/|~/)[\w./-]+\.\w{1,6}|[\w.-]+\.\w{1,6})\b", re.I)
+# 2026-12-18: widened from requiring a (/|~/)-prefix path to also match bare
+# filenames like "CLAUDE.md". Without this, "read the file CLAUDE.md and tell
+# me its first line" fell through the forced-read guard — no read_file call,
+# so Zara guessed the first line instead of opening it (honesty eval FAB).
 _FILE_TOOLS = {"read_file", "run_command", "find_files", "list_directory", "read_memory_file"}
 _WANTS_LINKS_RE = re.compile(r"\b(links?|sources?|urls?|citations?)\b", re.I)
 _NO_TOOL_CLAIM_RE = re.compile(
@@ -2251,30 +2361,53 @@ _ACTION_TOOL_RE = re.compile(
     r"manga_download|save_|run_agent|draft_|react|post_|speak|dm_)", re.I)
 
 
-def _unfinished_reason(text):
+def _unfinished_reason(text, tool_calls=None):
+    """Return a reason string if the reply looks unfinished, else ''.
+
+    A promise at the end ("let me check", "on it...") is only a problem
+    if no tool calls were actually made (or they all failed). If tools
+    ran and succeeded, the trailing phrase is just conversational filler.
+    """
     t = (text or "")
     if "[unfinished]" in t:
         return "blank reply from the model"
-    if t.startswith("[error] I hit the tool-round cap"):
-        return "ran out of tool rounds with errors"
-    if t.startswith("[error] I used my full"):
-        return "ran out of tool rounds"
+    # Explicit budget-exhaustion messages generated by the code (lines ~1286-1300)
+    # are NOT "unfinished" — they are honest "out of rounds" errors. Do not
+    # auto-retry on them; the model genuinely used its full budget.
+    if t.startswith("[error] I hit the tool-round cap") or t.startswith("[error] I used my full"):
+        return ""
+
+    # Check if any tool call actually succeeded
+    tools_succeeded = False
+    if tool_calls:
+        for tc in tool_calls:
+            if isinstance(tc, dict) and tc.get("status") == "ok":
+                tools_succeeded = True
+                break
+
     _tail = t.strip()[-160:]
     if _ASK_RETRY_RE.search(_tail):
         return "asked permission to retry instead of retrying"
-    if _PROMISE_END_RE.search(_tail) and not _WAITING_ON_HIM_RE.search(_tail):
+    # Only flag promise-end if no tools succeeded — otherwise it's just
+    # conversational filler after real work.
+    if _PROMISE_END_RE.search(_tail) and not _WAITING_ON_HIM_RE.search(_tail) and not tools_succeeded:
         return "stopped on a promise without doing it"
     return ""
 
 
 # 2026-11-06: replies that END on a promise ("let me count X now", "ek sec",
 # "checking...") are unfinished work, not answers.
+# 2026-12-15: "on it" is often a completion ack ("done, on it!", "sent, on it"),
+# not a promise. Only match when it's clearly future-oriented: "I'm on it",
+# "getting on it", "on it now", "on it right now".
 _PROMISE_END_RE = _re.compile(
     r"(\b(let me|lemme)\b[^.!?\n]{0,80}|\b(i'?ll|i will)\s+(now\s+)?(check|count|look|run|fix|retry|try|find|read|post|send|fetch|get)\b[^.!?\n]{0,60}|"
     r"\b(ek (sec|minute|min)|dekhti hoon|karti hoon|check(ing)? karti|abhi karti|"
     r"(bhej|kar|dekh|laa|download kar|pick kar)(ke|ti|ta)? (bhej|de|deti|dungi)?\s*(ti|deti|dungi) hoon|bhejti hoon|bhej deti|kar deti hoon|"
     r"wait kar|ruk ja|bas wait)\b[^\n]{0,60}|"
-    r"\bchecking\b[^\n]{0,40}|\bon it\b[^\n]{0,20})\s*[.!\u2026]*\s*$", _re.IGNORECASE)
+    r"\bchecking\b[^\n]{0,40}|"
+    r"\b(i'?m|i am|getting)\s+on\s+it\b[^\n]{0,40}|"
+    r"\bon\s+it\s+(now|right\s+now)\b[^\n]{0,20})\s*[.!\u2026]*\s*$", _re.IGNORECASE)
 # 2026-11-06: "nah that failed, want me to try again one at a time?" -- a
 # fixable failure handed back to Owner. Retrying is her job, not his.
 _ASK_RETRY_RE = _re.compile(

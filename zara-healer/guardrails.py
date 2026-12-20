@@ -39,10 +39,13 @@ REPO = os.environ.get("ZARA_REPO", "/opt/zara")
 _FORBIDDEN = (
     re.compile(r"(^|/)\.agent_env"),
     re.compile(r"(^|/)zara-healer(/|$)"),
+    re.compile(r"(^|/)protocol(/|$)"),     # the evals import it: a heal editing it grades its own work
     re.compile(r"(^|/)tests/conftest\.py$"),
     re.compile(r"(^|/)\.git(/|$)"),
     re.compile(r"(^|/)\.venv(/|$)"),
     re.compile(r"\.bak"),
+    # the yardsticks and the CI bridge: a heal must never edit what grades it
+    re.compile(r"(^|/)scripts/(coder_eval|honesty_eval|honesty_eval_agents|work_eval|zara_ci_heal)\.py"),
 )
 
 #: Branch names the healer may commit to. Never main.

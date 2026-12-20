@@ -290,7 +290,7 @@ def _facts_block(store, user_text: str, *, limit: int = 3,
 
     Facts are rendered separately from recalled turns rather than merged
     into them: a curated ``location: City`` is a different KIND of claim
-    from "a chat message", and collapsing the two invites her to
+    from "something Owner once said", and collapsing the two invites her to
     quote an old conversation as though it were an established fact.
 
     Wired by attaching a ``facts_provider(query, limit, chat_id)`` returning
@@ -366,9 +366,38 @@ def _filter_candidates(
         c = _norm(content)
         if not c:
             continue
-        # 1. self-reference: identical, or the stored turn is just the
-        #    query verbatim (the echo we saw on top).
-        if c == q or (len(q) > 12 and min(len(c), len(q)) / max(len(c), len(q)) > 0.8 and (c in q or q in c)):
+        # 1. self-reference: identical, or one is a substring of the other.
+        #    This catches the case where the user's current message gets
+        #    written to the store BEFORE recall runs, so it matches itself
+        #    (exact or as a substring). We filter both directions:
+        #    - q in c: query is substring of stored content (short query, long content)
+        #      Filter when:
+        #        a) query is substantial (multi-word or > 10 chars) AND content > 50 chars
+        #        b) query is substantial AND content is VERY long (> 4x query or > +40 chars)
+        #           BUT only when content is ALSO substantial (> 50 chars absolute)
+        #        c) query is a PREFIX of content AND content is substantially longer (> +20 chars)
+        #        d) query is a PREFIX of substantially long content (> 50 chars) - this IS
+        #           self-reference: user said "hello world..." now says "hello"
+        #      Normal follow-ups like "hi" matching "hi there" (content 20 chars) pass.
+        #    - c in q: stored content is substring of query (long query, short content)
+        #      Always filter this direction - it means the user repeated/extended
+        #      their previous message.
+        if c == q:
+            continue
+        if q in c:
+            is_substantial_query = " " in q or len(q) > 10
+            is_substantial_content = len(c) > 50
+            # is_very_long: content is > 4x query OR > query+40, BUT only matters
+            # when content is ALSO substantial in absolute terms (> 50 chars).
+            # This prevents filtering normal short follow-ups like "hi" -> "hi there"
+            is_very_long = is_substantial_content and (len(c) > 4 * len(q) or len(c) > len(q) + 40)
+            is_prefix = c.startswith(q) and len(c) > len(q) + 20
+            is_prefix_long_content = c.startswith(q) and is_substantial_content
+            if is_substantial_query and (is_substantial_content or is_very_long or is_prefix):
+                continue
+            if is_prefix_long_content:
+                continue
+        if c in q:
             continue
         # 3. tool plumbing
         if "<tool_response>" in c or "<tool_call>" in c or '{"ok"' in c:

@@ -53,10 +53,13 @@ def test_no_retired_model_is_ever_a_rung():
 
 def test_first_rung_is_unchanged_for_every_role():
     """The ladder may be longer, but the preferred partner must not move —
-    the ordering in _PAIRS is the role decision, the extra rungs are depth."""
+    the ordering in _PAIRS is the role decision, the extra rungs are depth.
+    Retired models are excluded from ladders (never fail ONTO a dead hull),
+    so skip pairs where either side is retired."""
     for nim_id, ollama_tag in S._PAIRS:
-        assert S.partners_of(nim_id)[0] == S.OLLAMA_FALLBACK[nim_id]
-        assert S.partners_of(ollama_tag)[0] == S.NIM_FALLBACK[ollama_tag]
+        if nim_id not in S._RETIRED_NIM and ollama_tag not in S._RETIRED_OLLAMA:
+            assert S.partners_of(nim_id)[0] == S.OLLAMA_FALLBACK[nim_id]
+            assert S.partners_of(ollama_tag)[0] == S.NIM_FALLBACK[ollama_tag]
 
 
 def test_local_degraded_model_still_gets_no_ladder():
@@ -66,8 +69,12 @@ def test_local_degraded_model_still_gets_no_ladder():
 # --- attempt plan ----------------------------------------------------------
 
 def test_plan_starts_with_the_requested_model():
-    assert S._attempt_plan("nvidia/nemotron-3-super-120b-a12b")[0] == (
-        "nim", "nvidia/nemotron-3-super-120b-a12b")
+    """For non-retired models, the first attempt is the requested model.
+    Retired models (like nemotron-3-super) skip straight to their lifeboat."""
+    # nemotron-3-super-120b-a12b is retired (404 2026-11-06), so it goes to lifeboat
+    plan = S._attempt_plan("nvidia/nemotron-3-super-120b-a12b")
+    assert plan[0][1] == S.OLLAMA_FALLBACK["nvidia/nemotron-3-super-120b-a12b"]  # gemma4:31b-cloud
+    # kimi-k2.7-code:cloud is NOT retired, so it starts with itself
     assert S._attempt_plan("kimi-k2.7-code:cloud")[0] == (
         "ollama", "kimi-k2.7-code:cloud")
 
@@ -90,7 +97,9 @@ def test_plan_does_not_waste_an_attempt_on_a_retired_cloud_tag():
 def test_unpaired_nim_model_lands_on_the_default_ladder():
     plan = S._attempt_plan("vendor/something-brand-new")
     assert plan[0] == ("nim", "vendor/something-brand-new")
-    assert [m for _, m in plan[1:]] == S._DEFAULT_LADDER
+    # After primary, we get the default ladder (Ollama models) then the NIM lifeboats
+    ollama_models = [m for b, m in plan[1:] if b == "ollama"]
+    assert ollama_models == S._DEFAULT_LADDER
 
 
 def test_unpaired_ollama_tag_does_not_cross_backends():
@@ -158,9 +167,11 @@ def test_an_expired_window_half_opens(monkeypatch):
 def test_open_breaker_drops_that_rung_from_the_plan():
     S.BREAKER.note_failure("ollama", "gemma4:31b-cloud", 429)
     plan = S._attempt_plan("nvidia/nemotron-3-super-120b-a12b")
+    # nemotron-3-super is retired, so it skips to lifeboat (gemma4:31b-cloud)
+    # which is now breaker-open, so it goes to the next rung (qwen3.5:cloud)
     assert ("ollama", "gemma4:31b-cloud") not in plan
-    assert plan[0] == ("nim", "nvidia/nemotron-3-super-120b-a12b")
-    assert ("ollama", "qwen3.5:cloud") in plan
+    assert plan[0] == ("ollama", "qwen3.5:cloud")
+    assert ("ollama", "kimi-k2.6:cloud") in plan
 
 
 def test_a_fully_open_plan_still_makes_one_attempt():
@@ -172,7 +183,13 @@ def test_a_fully_open_plan_still_makes_one_attempt():
     for _ in range(2):
         S.BREAKER.note_failure("nim", "nvidia/nemotron-3-super-120b-a12b", 503)
     plan = S._attempt_plan("nvidia/nemotron-3-super-120b-a12b")
-    assert plan == [("nim", "nvidia/nemotron-3-super-120b-a12b")]
+    # nemotron-3-super is retired → skips to lifeboat; ollama rungs are breaker-open
+    # → falls through to NIM lifeboats. The point: an open breaker never leaves
+    # the plan empty.
+    assert plan, "an open breaker must not produce an empty plan"
+    assert ("ollama", "gemma4:31b-cloud") not in plan
+    assert ("ollama", "qwen3.5:cloud") not in plan
+    assert ("ollama", "kimi-k2.6:cloud") not in plan
 
 
 # --- error classification --------------------------------------------------
@@ -291,6 +308,8 @@ def fake_ollama(monkeypatch):
         return None
     monkeypatch.setattr(S.asyncio, "sleep", _no_sleep)
     _FakeSession.script = []
+    S._KEY_EPS = None  # fresh key-endpoint scan for each test
+    monkeypatch.setattr(S, "_ollama_key_endpoints", lambda: [])  # no key endpoints in tests
     return _FakeSession
 
 

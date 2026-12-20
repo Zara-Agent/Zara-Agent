@@ -186,6 +186,9 @@ VISION_MODEL        = os.environ.get("VISION_MODEL", "gemma4:31b-cloud")
 # designated emit-JSON-only emitter elsewhere in this codebase for the same
 # reason. Falls back to MODEL if unset.
 CONSOLIDATION_MODEL = os.environ.get("CONSOLIDATION_MODEL", "gemma4:31b-cloud")
+# Hours of silence from Owner after which his next message starts a new session
+# (memory_layer/sessions.py). 0 turns sessions off.
+ZARA_SESSION_GAP_HOURS = float(os.environ.get("ZARA_SESSION_GAP_HOURS", "4"))
 VISION_FRAMES       = int(os.environ.get("VISION_FRAMES", "5"))
 # Coding sub-agent model. Zara (MODEL) orchestrates; the coder does the
 # heavy lifting on a stronger code model. Cloud tag = zero phone-RAM cost.

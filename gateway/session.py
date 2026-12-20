@@ -48,6 +48,7 @@ class BufferedTurn:
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     assistant_ts: float = 0.0
     girl_chat: bool = False
+    synthetic: bool = False  # a prompt the bot made up (check-in), not Owner speaking
 
 
 # ---------------------------------------------------------------------------
@@ -106,6 +107,9 @@ class Session:
         # Two small single-language Vosk models can't reliably auto-detect,
         # so the explicit modes are the dependable path.
         self.stt_lang: str = "auto"
+        # When Owner last asked for a new chat (/reset). Saved with the sticky
+        # modes so nothing older is reloaded by any process.
+        self.reset_at: float = 0.0
         # Facts the agent surfaced this turn (will be persisted at end of turn)
         self.turn_facts: list[dict[str, Any]] = []
         # Last error encountered, for the reprompt path
@@ -190,7 +194,26 @@ class Session:
         if not text:
             return
         self._turns.append(BufferedTurn(
-            user_text="", user_ts=0.0, assistant_text=text))
+            user_text="", user_ts=0.0, assistant_text=text,
+            assistant_ts=time.time()))
+
+    def start_over(self) -> None:
+        """Drop the working conversation. Sticky modes and settings stay."""
+        self._turns.clear()
+        self.task_sticky = 0
+
+    def mark_synthetic(self, prompt: str) -> None:
+        """The newest turn with this text was a made-up prompt, not something
+        Owner said. It stays in the buffer but never counts as him being
+        active. Matched by text: a real message handled while the prompt's
+        turn was running is appended after it and must not be flagged."""
+        for t in reversed(self._turns):
+            if t.user_text == prompt and not t.synthetic:
+                t.synthetic = True
+                return
+
+    def append_turns(self, turns: list[BufferedTurn]) -> None:
+        self._turns.extend(turns)
 
     def last_turn(self) -> Optional[BufferedTurn]:
         return self._turns[-1] if self._turns else None

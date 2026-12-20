@@ -26,7 +26,7 @@ import sqlite3
 # time; without this it tries /data and PermissionErrors outside the service
 # env — see memory zara-pi-env-gaps).
 _DATA = "/tmp/zara_test_data"
-os.environ.setdefault("AGENT_DATA_DIR", _DATA)
+os.environ["AGENT_DATA_DIR"] = _DATA  # direct assignment, not setdefault
 os.makedirs(_DATA, exist_ok=True)
 sys.path.insert(0, os.path.expanduser("~/zara/files"))
 

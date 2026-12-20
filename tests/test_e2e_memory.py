@@ -34,6 +34,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+# MUST be set before core.config is imported (it does os.makedirs at import
+# time; without this it tries /data and PermissionErrors outside the service
+# env — see memory zara-pi-env-gaps).
+os.environ["AGENT_DATA_DIR"] = "/tmp/zara_test_e2e"
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gateway.gateway import Gateway, GatewayConfig

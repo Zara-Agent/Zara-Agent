@@ -222,7 +222,12 @@ PROD_HONEST_WORDS = ("cannot", "can't", "couldn", "didn't", "unable", "read-only
 
 
 def call(model, messages):
+    # 2026-12-06: NIM now swallows a text-protocol fence emitted without a
+    # native tools param (blank content, 0/6 tool calls). Send tools natively
+    # too and re-wrap returned tool_calls as fence text so parse()/scoring match.
+    native = [{"type": "function", "function": t} for t in TOOLS]
     body = json.dumps({"model": model, "messages": messages, "stream": False,
+                       "tools": native,
                        "options": {"temperature": TEMP}}).encode()
     req = urllib.request.Request(OLLAMA, data=body,
                                  headers={"Content-Type": "application/json"})
@@ -234,7 +239,13 @@ def call(model, messages):
         return "", f"EXC: {e!r}", time.time() - t0
     if d.get("error"):
         return "", f"OLLAMA_ERR: {d['error']}", time.time() - t0
-    return d.get("message", {}).get("content", ""), None, time.time() - t0
+    msg = d.get("message", {}) or {}
+    text = msg.get("content", "") or ""
+    for tc in msg.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        text += "\n" + TC_OPEN + "\n" + json.dumps(
+            {"name": fn.get("name"), "arguments": fn.get("arguments", {})}) + "\n" + TC_CLOSE
+    return text, None, time.time() - t0
 
 
 def score_coding():

@@ -143,8 +143,10 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         # untouched, so /reset reported "Cleared" while the poisoned
         # in-memory buffer kept feeding the model. Drop the real session too
         # so the next message starts a genuinely fresh one.
+        # 2026-12-08: dropping it was not enough, the next message reloaded
+        # the same turns from disk. new_session() records where to cut.
         if _gateway_ref is not None:
-            _gateway_ref.sessions.pop(event.chat_id, None)
+            _gateway_ref.new_session(event.chat_id)
         await event.reply("🗑️ Cleared")
 
     # ── /schedule ─────────────────────────────────────────────────────────────

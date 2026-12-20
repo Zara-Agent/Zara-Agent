@@ -24,6 +24,7 @@ import os
 from datetime import datetime
 
 import aiohttp
+from telethon.errors import TypeNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +42,14 @@ async def telegram_ok(client) -> bool:
             return False
         await asyncio.wait_for(client.get_me(), TELEGRAM_TIMEOUT_SECONDS)
         return True
+    except TypeNotFoundError as e:
+        # Server sent a TLObject with unknown constructor ID (API layer mismatch).
+        # This means Telegram IS responding - we just can't parse this specific type.
+        # Treat as success since the connection is alive and working.
+        logger.debug("cloud heartbeat: telegram responded with unknown type (layer mismatch): %s", e)
+        return True
     except Exception as e:                                     # noqa: BLE001
-        logger.warning("cloud heartbeat: telegram check failed: %s", e)
+        logger.warning("cloud heartbeat: telegram check failed: %s: %s", type(e).__name__, e)
         return False
 
 
@@ -57,7 +64,7 @@ async def send_beat(session, url: str, secret: str, tg_ok: bool) -> bool:
                 logger.warning("cloud heartbeat: HTTP %s", resp.status)
             return resp.status == 200
     except Exception as e:                                     # noqa: BLE001
-        logger.warning("cloud heartbeat: send failed: %s", e)
+        logger.warning("cloud heartbeat: send failed: %s: %s", type(e).__name__, e)
         return False
 
 
@@ -98,7 +105,7 @@ async def fold_cloud_chat(session, url: str, secret: str, store) -> int:
         logger.info("cloud journal: folded %d turn(s) into memory", len(turns))
         return len(turns)
     except Exception as e:                                     # noqa: BLE001
-        logger.warning("cloud journal: fold failed: %s", e)
+        logger.warning("cloud journal: fold failed: %s: %s", type(e).__name__, e)
         return 0
 
 

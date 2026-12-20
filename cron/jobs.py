@@ -255,6 +255,15 @@ async def tick_dreaming() -> str:
     return f"ok{note}"
 
 
+async def tick_session_summaries() -> str:
+    """Write notes on chat sessions that have gone quiet."""
+    if _gateway is None:
+        return "skipped (no gateway)"
+    loop = asyncio.get_event_loop()
+    n = await loop.run_in_executor(None, _gateway.summarise_closed_sessions)
+    return f"ok ({n} summarised)" if n else "ok"
+
+
 async def tick_routine_scheduler() -> str:
     """Poll user-defined schedules and fire any that are due."""
     if _routine_scheduler is None:
@@ -518,6 +527,15 @@ def default_jobs() -> list[Job]:
             retry=RetryPolicy(max_attempts=1),
             quiet=QuietHours(start_hour=8, end_hour=23),  # only fires at night
             tags=["memory", "dreaming", "background"],
+        ),
+        Job(
+            name="session_summaries",
+            schedule="@every 5m",
+            callable="cron.jobs:tick_session_summaries",
+            description="Notes on chat sessions that have gone quiet (memory_layer/sessions.py)",
+            timeout_seconds=300.0,
+            retry=RetryPolicy(max_attempts=1),
+            tags=["memory", "background"],
         ),
         Job(
             name="team_tasks",

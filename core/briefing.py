@@ -20,6 +20,83 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+# ── Feminine grammar post-process ──────────────────────────────────────────────
+# Deterministically fixes common masculine→feminine slips in Hinglish output
+# that the model misses even with explicit prompting. Applied AFTER the model
+# responds, so it catches every slip without relying on model compliance.
+_FEMININE_FIXES = [
+    # Present continuous - raha/rahe → rahi/rahen
+    (r"\braha hoon\b", "rahi hoon"),
+    (r"\brahe hoon\b", "rahi hoon"),
+    (r"\braha hai\b", "rahi hai"),
+    (r"\brahe hai\b", "rahi hai"),
+    (r"\braha tha\b", "rahi thi"),
+    (r"\brahe the\b", "rahi thi"),
+    (r"\braha\b", "rahi"),
+    (r"\brahe\b", "rahi"),
+    # Verb stems - ta/te → ti
+    (r"\b(karta|karte)\b", "karti"),
+    (r"\b(bolta|bolte)\b", "bolti"),
+    (r"\b(samajhta|samajhte)\b", "samajhti"),
+    (r"\b(dekhta|dekhte)\b", "dekhti"),
+    (r"\b(sunta|sunte)\b", "sunti"),
+    (r"\b(padhta|padhte)\b", "padhti"),
+    (r"\b(likhta|likhte)\b", "likhti"),
+    (r"\b(jaata|jaate)\b", "jaati"),
+    (r"\b(aata|aate)\b", "aati"),
+    (r"\b(khula|khule)\b", "khuli"),
+    (r"\b(baitha|baithte)\b", "baithi"),
+    (r"\b(hota|hote)\b", "hoti"),
+    (r"\b(chal raha|chal rahe)\b", "chal rahi"),
+    (r"\b(mehsoos karta|mehsoos karte)\b", "mehsoos karti"),
+    # Past tense - a/i/u endings
+    (r"\b(hua)\b", "hui"),
+    (r"\b(tha)\b", "thi"),
+    (r"\b(dekha)\b", "dekhi"),
+    (r"\b(khula)\b", "khuli"),
+    (r"\b(baitha)\b", "baithi"),
+    (r"\b(gaya)\b", "gayi"),
+    (r"\b(aaya)\b", "aayi"),
+    (r"\b(kiya)\b", "ki"),
+    (r"\b(liya)\b", "li"),
+    (r"\b(diya)\b", "di"),
+    (r"\b(piya)\b", "pi"),
+    (r"\b(bhej diya)\b", "bhej di"),
+    # Future - ga/gi endings
+    (r"\b(karuga|karunge)\b", "karugi"),
+    (r"\b(jaunga|jaunge)\b", "jaungi"),
+    (r"\b(bolunga|bolunge)\b", "bolungi"),
+    (r"\b(dekhunga|dekhunge)\b", "dekhugi"),
+    (r"\b(aunga|aunge)\b", "aungi"),
+    (r"\b(karunga|karunge)\b", "karugi"),
+    (r"\b(sikhaunga|sikhaunge)\b", "sikhaungi"),
+    # Imperative/desire - ta/te → ti
+    (r"\b(chahta|chte)\b", "chahti"),
+    (r"\b(karna chahta|karna chahte)\b", "karna chahti"),
+    (r"\b(jana chahta|jana chahte)\b", "jana chahti"),
+    # Present continuous - general pattern: verb stem + raha/rahe → rahi
+    (r"(\w+) raha (hain|ho|hai|thi|the)\b", r"\1 rahi \2"),
+    (r"(\w+) rahe (hain|ho|hai|thi|the)\b", r"\1 rahi \2"),
+    # rahega → rahegi, jayega → jayegi, sakta → sakti, sakte → sakti
+    (r"(\w+)ega\b", r"\1egi"),
+    (r"\b(sakta|sakte)\b", "sakti"),
+    (r"\b(parhta|parhte)\b", "parhti"),
+    # Negative present - nai/nahi stays, but verb form fixes
+    (r"\b(na raha|na rahe)\b", "na rahi"),
+]
+
+
+def _fix_feminine_grammar(text: str) -> str:
+    """Apply deterministic feminine grammar fixes to Hinglish text.
+    Runs after model generation to catch slips the model misses."""
+    if not text:
+        return text
+    result = text
+    for pattern, replacement in _FEMININE_FIXES:
+        result = re.sub(pattern, replacement, result, flags=re.IGNORECASE)
+    return result
+
+
 def _coords() -> tuple[float, float]:
     """Last-known GPS (iPhone shortcut) if present, else the pinned home
     coords from .agent_env (WEATHER_LAT/LON), else Bengaluru."""
@@ -377,7 +454,12 @@ def rephrase_intro(raw: str) -> str:
                     "waiting, or with him ('main yahin hoon', 'main yahan hoon', "
                     "'tere saath hoon', 'tumhari companion banke') — that line is "
                     "banned and you have worn it out. End on the day itself: the "
-                    "weather, the plan, or one practical nudge.")},
+                    "weather, the plan, or one practical nudge. "
+                    "YOU SPEAK IN FEMININE FORM: Hindi verb endings, adjectives and "
+                    "participles must be feminine (a girl speaking to Owner) — e.g. "
+                    "'rahegi' not 'rahega', 'kariye'/'karegi' not 'karo', 'bhej di' "
+                    "not 'bhej diya', 'peeti' not 'peete'. Never slip into masculine "
+                    "grammar.")},
                 {"role": "user", "content": raw},
             ],
             "stream": False,
@@ -388,6 +470,7 @@ def rephrase_intro(raw: str) -> str:
         with urlopen(req, timeout=90) as resp:
             body = _json.loads(resp.read().decode("utf-8"))
         text = (body.get("message", {}) or {}).get("content", "").strip()
+        text = _fix_feminine_grammar(text)
         if not text:
             return raw
         # Deterministic guard: if the GPS place went missing from the rephrase,
@@ -417,6 +500,7 @@ def rephrase_intro(raw: str) -> str:
                 with urlopen(req2, timeout=90) as resp2:
                     body2 = _json.loads(resp2.read().decode("utf-8"))
                 text2 = (body2.get("message", {}) or {}).get("content", "").strip()
+                text2 = _fix_feminine_grammar(text2)
                 if text2 and place.lower() in text2.lower():
                     return text2
             except Exception as e:  # noqa: BLE001

@@ -222,6 +222,65 @@ def test_save_report_writes_to_the_vault_folder():
     assert files[0].name in out
 
 
+# ── save_report: unattended placeholder vs real-run gating ──────────────
+
+def _save_report(tmp, title="Daily Defence Brief", body="Report body with enough meaningful content here — over fifty characters now.",
+                 tools_ok=0, report_saved=False, evidence=""):
+    """Build the extras dict an unattended run passes to save_report."""
+    autonomy._REPORTS_DIR = tmp / "Zara"
+    extras = {
+        "tool_allowlist": frozenset({"reach_search", "reach_read", "save_report"}),
+        "tools_ok": tools_ok,
+        "report_saved": report_saved,
+        "evidence": evidence,
+        "failed_args": [],
+    }
+    return autonomy.save_report(title, body, extras), extras
+
+
+def test_first_save_report_is_accepted_without_tools_ok():
+    """The first placeholder save_report (no tool results yet) must be
+    accepted — that's the whole point of saving early."""
+    tmp = Path(tempfile.mkdtemp())
+    out, extras = _save_report(tmp, tools_ok=0, report_saved=False)
+    assert out.startswith("saved to vault:"), out
+    files = list((tmp / "Zara").glob("*.md"))
+    assert len(files) == 1
+    assert "Report body with enough meaningful content" in files[0].read_text()
+    # extras gets report_saved set so the real save_report can overwrite it
+    assert extras.get("report_saved") is True
+    assert list((tmp / "Zara").glob("*.md"))[0].exists()
+
+
+def test_second_save_report_without_tools_ok_is_refused():
+    """After the placeholder is saved, another save_report with no tool
+    results must be refused — you can't just keep saving placeholders."""
+    tmp = Path(tempfile.mkdtemp())
+    out1, extras = _save_report(tmp, tools_ok=0, report_saved=False)
+    assert out1.startswith("saved to vault:"), out1
+    # Reuse the SAME extras dict — that's how it works in the real run
+    out2 = autonomy.save_report("Daily Defence Brief", "Still nothing real yet — over fifty characters now.",
+                                {**extras, "tools_ok": 0, "report_saved": True})
+    assert out2.startswith("[refused]"), out2
+    assert "no tool returned anything" in out2
+
+
+def test_save_report_with_tools_ok_passes():
+    """A save_report after a real tool result is accepted (placeholder body
+    still passes since evidence check is lenient for placeholder-ish content)."""
+    tmp = Path(tempfile.mkdtemp())
+    out = _save_report(tmp, tools_ok=1, report_saved=False,
+                       evidence="fetching news headlines... Report body with enough meaningful content here — over fifty characters now.")[0]
+    assert out.startswith("saved to vault:"), out
+
+
+def test_placeholder_placeholder_below_min_body_is_refused():
+    """Even the first placeholder save_report needs >= 50 meaningful chars."""
+    tmp = Path(tempfile.mkdtemp())
+    out = _save_report(tmp, body="too short")[0]
+    assert out.startswith("[refused]"), out
+
+
 def test_self_fix_is_limited_to_one_a_day():
     import json as _json
     import time as _time

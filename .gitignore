@@ -1,0 +1,127 @@
+# Sensitive / per-machine state
+.agent_data/
+.agent_env
+.bash_history
+.config/
+.env_friday
+.nightly_applier_state.json
+.ssh/
+.termux/
+.termux_authinfo
+.wget-hsts
+.zara_agent_data/
+~/
+*.pem
+*.json.lock
+ollama_nohup.log
+*.db
+*.db-shm
+*.db-wal
+
+# Memory layer (Phase 3+) — local markdown store + index. Never tracked.
+.memory/
+
+# Local caches and build outputs
+__pycache__/
+*.pyc
+node_modules/
+.cache/
+.cargo/
+.npm/
+.expo/
+.cloudflared/
+.storage/
+
+# Vendored / oversized media
+*.zip
+*.whl
+*.aar
+*.mp3
+*.wav
+*.ogg
+*.png
+
+# Archives and snapshots
+ECC.zip
+ECC/
+agent.zip
+all_py_files.zip
+remaining_py_files.zip
+zara_py_files_only.zip
+zara_source_code.zip
+
+# Backup / dup files (older branches)
+agent 2.py
+main 2.py
+tool_engine 2.py
+webhook.py.bak
+
+# Broken / unused files
+pypdf_temp.whl
+ziZ5FuGm
+
+# Staging / patches / temp
+.b64stage/
+.backups/
+*.patch
+tmp_*.py
+tmp_check*.py
+tmp_verify*.py
+tmp_inspect.py
+zara_logs.txt
+zara_server_error.log
+ai_ml_playlists.pdf
+
+# Runtime data directories
+bot_data/
+
+# Experimental / unused dirs
+friday-demo/
+# protocol/ was ignored wholesale, which meant the entire tool-call
+# protocol package -- parse.py, messages.py, validator.py, serialize.py,
+# tools_schema.py -- was core source with no backup anywhere. Ignore only
+# the editor/backup noise inside it instead. (2026-07-30)
+protocol/*.bak*
+protocol/__pycache__/
+jni/
+
+# Nested duplicate
+files/
+
+# Misc
+sticker_base64.txt
+diag_*.py
+diag_test_temp.txt
+
+# pre-merge snapshot hygiene
+*.bak
+*.bak.*
+*.bak*
+*.log
+.claude/
+.bashrc
+*.whl
+downloads/
+zara_repo.tar.gz
+
+# secrets - never track (added 2026-07-13)
+friday/.env
+*.env
+
+# Agent scratch outputs (per-temp run results)
+agent_workspaces/
+
+# Backup / dup / variant env files (broad deny)
+.agent_env.*
+*.env.*
+friday/.env.*
+_coder_eval/
+
+# zara-sentinel runtime ledger (local change log, never tracked)
+.runtime/
+.venv/
+.env
+.env.*
+!.env.example
+*.sqlite*
+.pytest_cache/

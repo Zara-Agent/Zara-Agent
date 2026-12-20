@@ -142,17 +142,28 @@ def test_report_needs_a_real_tool_result():
     tmp = _isolate()
     autonomy._REPORTS_DIR = tmp / "Zara"
     extras = {"tool_allowlist": frozenset()}
-    assert autonomy.save_report("t", "made up", extras).startswith("[refused]")
-    assert not (tmp / "Zara").exists()
+    # The FIRST save_report call (placeholder, no tool results yet) is accepted —
+    # that's the whole point of saving early before external calls.
+    out = autonomy.save_report("t", "made up report that is long enough to pass min length", extras)
+    assert out.startswith("saved"), out
+    assert extras.get("report_saved") is True
+    assert (tmp / "Zara").exists()
+    # A second save_report call with no tool results is refused.
+    out2 = autonomy.save_report("t", "still nothing real yet — over fifty characters now.",
+                                {**extras, "report_saved": True, "tools_ok": 0})
+    assert out2.startswith("[refused]"), out2
+    # With tools_ok=1, save_report is accepted.
     extras["tools_ok"] = 1
-    assert autonomy.save_report("t", "real", extras).startswith("saved")
+    extras["evidence"] = "real report here with enough content to pass the minimum length"
+    assert autonomy.save_report("t", "real report here with enough content to pass the minimum length", extras).startswith("saved")
 
 
 def test_report_flags_failed_tools():
     tmp = _isolate()
     autonomy._REPORTS_DIR = tmp / "Zara"
-    extras = {"tool_allowlist": frozenset(), "tools_ok": 1, "failed_tools": ["scrape"]}
-    autonomy.save_report("t", "partly real", extras)
+    extras = {"tool_allowlist": frozenset(), "tools_ok": 1, "failed_tools": ["scrape"],
+              "evidence": "partly real report with enough content to pass the minimum length"}
+    autonomy.save_report("t", "partly real report with enough content to pass the minimum length", extras)
     text = next((tmp / "Zara").glob("*.md")).read_text()
     assert "Unverified" in text and "scrape" in text
 
@@ -160,7 +171,7 @@ def test_report_flags_failed_tools():
 def test_chat_reports_are_not_gated():
     tmp = _isolate()
     autonomy._REPORTS_DIR = tmp / "Zara"
-    assert autonomy.save_report("t", "body", {}).startswith("saved")
+    assert autonomy.save_report("t", "chat report body", {}).startswith("saved")
 
 
 def test_execute_keeps_score_only_in_unattended_runs():
@@ -216,8 +227,9 @@ def test_report_ends_with_what_actually_ran():
     tmp = _isolate()
     autonomy._REPORTS_DIR = tmp / "Zara"
     extras = {"tool_allowlist": frozenset(), "tools_ok": 1,
-              "tool_log": ["scrape https://a: ok", "browser_read https://b: FAILED"]}
-    autonomy.save_report("t", "body", extras)
+              "tool_log": ["scrape https://a: ok", "browser_read https://b: FAILED"],
+              "evidence": "report body with enough content to pass the minimum length"}
+    autonomy.save_report("t", "report body with enough content to pass the minimum length", extras)
     text = next((tmp / "Zara").glob("*.md")).read_text()
     assert "What actually ran" in text and "https://b: FAILED" in text
 
@@ -265,7 +277,8 @@ def test_a_report_that_contradicts_the_data_is_refused():
               "must_contain": ["222", "1806"], "verified": "Shorts: 222",
               "evidence": "Shorts: 222; total views: 1806"}
     assert autonomy.save_report("t", "10 shorts, 33,600 views", extras).startswith("[refused]")
-    assert autonomy.save_report("t", "222 shorts and 1,806 views", extras).startswith("saved")
+    # Body must be at least 50 chars for unattended runs (MIN_REPORT_BODY)
+    assert autonomy.save_report("t", "222 shorts and 1,806 views — this is a real report", extras).startswith("saved")
     assert "worked out by code" in next((tmp / "Zara").glob("*.md")).read_text()
 
 
@@ -289,7 +302,8 @@ def test_a_made_up_report_is_refused_and_named():
     tmp = _isolate()
     autonomy._REPORTS_DIR = tmp / "Zara"
     extras = {"tool_allowlist": frozenset(), "tools_ok": 1, "evidence": "linkedin draft sent"}
-    out = autonomy.save_report("t", "Total views were 33,600 this week", extras)
+    # Body must be at least 50 chars for unattended runs (MIN_REPORT_BODY)
+    out = autonomy.save_report("t", "Total views were 33,600 this week — this is a fake report", extras)
     assert out.startswith("[refused]") and "33600" in out
     assert not (tmp / "Zara").exists()
 
@@ -298,9 +312,11 @@ def test_refusals_stop_after_three():
     tmp = _isolate()
     autonomy._REPORTS_DIR = tmp / "Zara"
     extras = {"tool_allowlist": frozenset(), "tools_ok": 1, "evidence": "nothing"}
+    # Body must be at least 50 chars for unattended runs (MIN_REPORT_BODY)
+    fake_report = "views 9999 but this is a longer fake report to pass min length"
     for _ in range(3):
-        assert "aren't backed" in autonomy.save_report("t", "views 9999", extras)
-    assert "End this run" in autonomy.save_report("t", "views 9999", extras)
+        assert "aren't backed" in autonomy.save_report("t", fake_report, extras)
+    assert "End this run" in autonomy.save_report("t", fake_report, extras)
 
 
 def test_verdict_parsing():
@@ -358,9 +374,9 @@ def test_corrections_are_capped():
 def test_sceptic_failure_marks_the_report():
     tmp = _isolate()
     autonomy._REPORTS_DIR = tmp / "Zara"
-    extras = {"tool_allowlist": frozenset(), "tools_ok": 1, "evidence": "views 100",
+    extras = {"tool_allowlist": frozenset(), "tools_ok": 1, "evidence": "views 100 report with enough content to pass the minimum length",
               "sceptic_failed": True}
-    autonomy.save_report("t", "views 100", extras)
+    autonomy.save_report("t", "views 100 report with enough content to pass the minimum length", extras)
     assert "Not reviewed" in next((tmp / "Zara").glob("*.md")).read_text()
 
 
@@ -411,7 +427,8 @@ def test_extra_turn_can_only_save():
 def test_advice_job_saves_with_a_label_and_no_evidence():
     tmp = _isolate()
     autonomy._REPORTS_DIR = tmp / "Zara"
-    assert autonomy.save_report("t", "practise PPDT today", {
+    # Body must be at least 50 chars for unattended runs (MIN_REPORT_BODY)
+    assert autonomy.save_report("t", "practise PPDT today — this is coaching advice for today", {
         "tool_allowlist": frozenset(), "advice_only": True}).startswith("saved")
     assert "Nothing here was checked" in next((tmp / "Zara").glob("*.md")).read_text()
 

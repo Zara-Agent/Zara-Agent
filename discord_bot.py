@@ -693,7 +693,8 @@ def _active_channel():
 
 async def _recent_history(channel, limit: int = 8, exclude_id=None) -> str:
     """Last few human/bot messages in a channel, oldest-first — used to give a
-    sub-agent continuity (its 'previous messages') when it answers."""
+    sub-agent continuity (its 'previous messages') when it answers. Only the
+    sitting still going on: same long-silence cut as the main chat."""
     rows = []
     try:
         async for m in channel.history(limit=limit + 1):
@@ -703,13 +704,18 @@ async def _recent_history(channel, limit: int = 8, exclude_id=None) -> str:
             if not content:
                 continue
             who = "you" if m.author.bot else (m.author.display_name or "Owner")
-            rows.append(f"{who}: {content}")
+            rows.append(("assistant" if m.author.bot else "user",
+                         f"{who}: {content}", m.created_at.timestamp()))
             if len(rows) >= limit:
                 break
+        rows.reverse()
+        from core.config import ZARA_SESSION_GAP_HOURS
+        from memory_layer.sessions import live_rows
+        rows = live_rows(rows, now=time.time(),
+                         gap_s=ZARA_SESSION_GAP_HOURS * 3600)
     except Exception:  # noqa: BLE001
         return ""
-    rows.reverse()
-    return "\n".join(rows)
+    return "\n".join(text for _, text, _ in rows)
 
 
 def _register_discord_native(gw):
@@ -1021,7 +1027,26 @@ async def _send_as_persona(channel, reply: str) -> None:
 
 _ZARA_CARD = ("# YOU ARE ZARA\nThe lead of the crew: warm, soft, lightly teasing, the one "
               "who runs things. Hinglish when he uses it, never say 'baba'.")
-_round_lock = None
+_round_locks: dict = {}   # channel id -> lock: a round in one channel never queues behind another's
+_round_latest: dict = {}  # channel id -> epoch of the newest message there
+# 2026-12-06: every message from Owner bumps this. A queued burst or follow-up
+# round that was started for an OLDER message stops before its next girl, so a
+# new message never waits behind up to 11 sequential model calls.
+_round_epoch = 0
+# rounds still waiting to post their first reply: if a newer message preempts one,
+# its text is folded into the new round so nothing Owner wrote goes unanswered
+_round_open: dict = {}
+
+
+# persona rounds do deliver a girl's own message as a DM when Owner asks (see dm_set in _maybe_girl_round)
+_DM_NOTE = ('Your own message IS delivered for you wherever he asked (this channel, or a DM when he '
+            'says "dm me").')
+
+
+def _round_carry(ch) -> list:
+    """Unanswered earlier texts of THIS channel only: the epoch is global, but a note written in
+    a DM (or another channel) must never be answered in this one."""
+    return [v["t"] for v in _round_open.values() if not v["replied"] and v.get("ch") == ch]
 
 
 def _notes_load(girl: str, n: int = 25) -> str:
@@ -1179,11 +1204,11 @@ async def _girl_reply(girl: str, channel, owner_text: str, nudge: str = "") -> s
     return _r
 
 
-def _get_round_lock():
-    global _round_lock
-    if _round_lock is None:
-        _round_lock = asyncio.Lock()
-    return _round_lock
+def _get_round_lock(ch):
+    lock = _round_locks.get(ch)
+    if lock is None:
+        lock = _round_locks[ch] = asyncio.Lock()
+    return lock
 
 
 async def _idle_burst(channel) -> None:
@@ -2281,7 +2306,10 @@ async def _proactive():
         prompt = ("(Proactive check-in: reach out to Owner unprompted in 1–2 "
                   "warm, specific sentences — reference recent context or nudge "
                   "something useful. Not generic, no 'how can I help'.)")
-        res = await _gw.loop.run_turn(sess, prompt, ctx=ctx)
+        try:
+            res = await _gw.loop.run_turn(sess, prompt, ctx=ctx)
+        finally:
+            sess.mark_synthetic(prompt)
         import re
         txt = re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "",
                      res.assistant_text or "", flags=re.IGNORECASE)
@@ -2299,7 +2327,10 @@ async def _zara_say(prompt: str) -> str:
     import re
     sess = _gw.session_for(DISCORD_CHAT_ID)
     ctx = CallContext(gateway=_gw, session=sess, chat_id=DISCORD_CHAT_ID)
-    res = await _gw.loop.run_turn(sess, prompt, ctx=ctx)
+    try:
+        res = await _gw.loop.run_turn(sess, prompt, ctx=ctx)
+    finally:
+        sess.mark_synthetic(prompt)
     return re.sub(r"^\[TONE:\s*[a-zA-Z]+\]\s*", "",
                   res.assistant_text or "", flags=re.IGNORECASE).strip()
 
@@ -2801,6 +2832,9 @@ def _make_client(pet: str, canonical):
                                  "(oldest first):\n" + history)
                     task += f"\n\nOwner now says:\n{text}"
                     import agents.subagent_base as sab
+                    # 2026-12-20 (Owner): agents get Zara's chat, and write into her
+                    # memory, only when Zara hands them a task. Talking to one
+                    # directly keeps both out.
                     res = await sab.SubAgentRunner.run(
                         canonical, task, {"gateway": _gw, "no_chat_context": True}, None)
                     await _send(message.channel, res.output or "(no output)",

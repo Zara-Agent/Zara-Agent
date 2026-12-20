@@ -33,8 +33,8 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-NAV_TIMEOUT_S = int(os.environ.get("ZARA_BROWSER_TIMEOUT", "45"))
-SETTLE_S = float(os.environ.get("ZARA_BROWSER_SETTLE", "1.5"))
+NAV_TIMEOUT_S = int(os.environ.get("ZARA_BROWSER_TIMEOUT", "90"))
+SETTLE_S = float(os.environ.get("ZARA_BROWSER_SETTLE", "2.5"))
 MAX_TEXT = 20000
 VIEWPORT = (1280, 900)
 
@@ -46,6 +46,11 @@ _ALLOWED_SCHEMES = ("http://", "https://", "file://")
 
 
 def available() -> bool:
+    """Check if browser tools can run (firefox, geckodriver, selenium)."""
+    try:
+        import selenium  # noqa: F401
+    except ImportError:
+        return False
     from core import render_check
     return render_check.available()
 
@@ -101,7 +106,11 @@ def browser_read_fn(args, *, ctx=None) -> str:
         return (f"# {title}\n{d.current_url}\n\n{text[:MAX_TEXT]}"
                 + ("\n\n…[truncated]" if clipped else ""))
     except Exception as e:  # noqa: BLE001
-        return f"❌ could not read {url}: {type(e).__name__}: {e}"
+        err = f"❌ could not read {url}: {type(e).__name__}: {e}"
+        # Hint at fallback for common timeout cases on slow gov sites
+        if "timeout" in str(e).lower() or "timed out" in str(e).lower():
+            err += "\n💡 This site may be too slow for browser_read. Try 'scrape' or 'web_fetch' for static content instead."
+        return err
     finally:
         if d is not None:
             try:
@@ -134,7 +143,10 @@ def browser_query_fn(args, *, ctx=None) -> str:
             return f"no elements matched {sel!r} on {url}"
         return "\n".join(f"{i+1}. {r[:400]}" for i, r in enumerate(rows))
     except Exception as e:  # noqa: BLE001
-        return f"❌ query failed on {url}: {type(e).__name__}: {e}"
+        err = f"❌ query failed on {url}: {type(e).__name__}: {e}"
+        if "timeout" in str(e).lower() or "timed out" in str(e).lower():
+            err += "\n💡 This site may be too slow for browser_query. Try 'scrape' or 'web_fetch' for static content instead."
+        return err
     finally:
         if d is not None:
             try:
@@ -181,7 +193,10 @@ def browser_screenshot_fn(args, *, ctx=None) -> str:
         return (f"📸 {d.title or url} ({size // 1024} KB)\n"
                 + (f"▶️ {link}" if link else f"saved to {png}"))
     except Exception as e:  # noqa: BLE001
-        return f"❌ screenshot failed for {url}: {type(e).__name__}: {e}"
+        err = f"❌ screenshot failed for {url}: {type(e).__name__}: {e}"
+        if "timeout" in str(e).lower() or "timed out" in str(e).lower():
+            err += "\n💡 This site may be too slow for browser_screenshot. Try 'scrape' or 'web_fetch' for static content instead."
+        return err
     finally:
         if d is not None:
             try:

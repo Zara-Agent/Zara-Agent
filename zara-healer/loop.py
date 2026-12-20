@@ -89,6 +89,16 @@ def _read_raw(asks_path: str) -> dict | None:
         return None
 
 
+def _ask_ttl(ask: dict) -> float:
+    """Seconds an ask stays valid. A CI-bridge ask carries its own (a heal can run for an hour);
+    anything missing, bad or over a day falls back to the default."""
+    try:
+        t = float(ask.get("ttl") or 0)
+    except (TypeError, ValueError):
+        t = 0.0
+    return t if 0 < t <= 86400 else float(ASK_TTL_SECONDS)
+
+
 def read_pending(asks_path: str) -> dict | None:
     """The ask if one is alive (exists, unexpired, not yet done). An expired
     ask is deleted, not retried — a stale approval must never fire."""
@@ -98,7 +108,7 @@ def read_pending(asks_path: str) -> dict | None:
     try:
         if ask.get("done"):
             return None
-        if time.time() - float(ask.get("ts", 0)) <= ASK_TTL_SECONDS:
+        if time.time() - float(ask.get("ts", 0)) <= _ask_ttl(ask):
             return ask
     except (TypeError, ValueError):
         pass
@@ -252,6 +262,22 @@ class HealLoop:
         ask = _read_raw(self.asks_path)
         if not ask or not ask.get("approved") or ask.get("done"):
             return
+        try:   # one poll of grace: an approval stamped just inside the TTL is read up to a poll later
+            _fresh = (time.time() - float(ask.get("ts", 0))
+                      <= _ask_ttl(ask) + _int_env("ZARA_HEALER_INTERVAL", 60))
+        except (TypeError, ValueError):
+            _fresh = False
+        if not _fresh:        # a stale approval must never fire (same rule as read_pending)
+            logger.info("ask %s expired before it ran, dropping it", ask.get("signature"))
+            _cur = _read_raw(self.asks_path)
+            if _cur is not None and _cur.get("ts") == ask.get("ts"):
+                try:
+                    Path(self.asks_path).unlink()
+                except OSError:
+                    pass
+            self.pager("[healer] %s: approved, but the ask expired before it ran. Nothing was changed."
+                       % ask.get("signature", "?"))
+            return
         sig = str(ask.get("signature", "?"))
         try:
             outcome = asyncio.run(run_patch_flow(
@@ -265,10 +291,18 @@ class HealLoop:
         ask["done"] = True
         ask["status"] = outcome.get("status")
         ask["detail"] = str(outcome.get("why") or outcome.get("tail") or "")[:300]
-        try:
-            Path(self.asks_path).write_text(json.dumps(ask, ensure_ascii=False))
-        except OSError:
-            logger.warning("could not mark ask done", exc_info=True)
+        # a flow can outlive the ask TTL, so the CI bridge may have queued a NEWER ask over this
+        # file meanwhile: mark the file done only while it still holds THIS ask
+        cur = _read_raw(self.asks_path)
+        if (cur is None or (cur.get("signature") == ask.get("signature")
+                            and cur.get("ts") == ask.get("ts"))):
+            try:
+                Path(self.asks_path).write_text(json.dumps(ask, ensure_ascii=False))
+            except OSError:
+                logger.warning("could not mark ask done", exc_info=True)
+        else:
+            logger.info("ask %s: a newer ask (%s) was queued during the flow, leaving it pending",
+                        sig, cur.get("signature"))
         try:
             Path(os.environ.get("ZARA_HEALER_LAST", DEFAULT_LAST)).write_text(
                 json.dumps({"ts": time.time(), **ask}, ensure_ascii=False))
@@ -307,12 +341,23 @@ async def run_patch_flow(ask: dict, *, ledger: Ledger, run_coder, verify,
             except Exception:                                # noqa: BLE001
                 pass
             return {"status": "reverted", "why": why}
-        v = verify(ask, coder) or {}
+        v = (await asyncio.to_thread(verify, ask, coder)) or {}
         if v.get("ok"):
             if honesty_gate is not None:
-                g = honesty_gate(ask, coder) or {}
+                g = (await asyncio.to_thread(honesty_gate, ask, coder)) or {}
                 if not g.get("ok"):
-                    why = "honesty gate: %s" % str(g.get("why", "FAIL"))[:160]
+                    why = str(g.get("why") or "gate: FAIL")[:180]    # each gate names itself
+                    if g.get("human") or g.get("infra"):
+                        # a person's call (human) or a gate that could not run (infra): neither is a
+                        # failed attempt, so no revert (two in 24h stop the whole healer); NOT merged,
+                        # branch kept
+                        ledger.note_held(sig, why)
+                        try:
+                            cleanup(ask, coder)
+                        except Exception:                        # noqa: BLE001
+                            pass
+                        return {"status": "needs_human" if g.get("human") else "gate_unavailable",
+                                "why": why}
                     ledger.note_revert(sig, why)
                     try:
                         cleanup(ask, coder)
@@ -350,6 +395,10 @@ def _git(*args: str, cwd: str = str(_REPO), timeout: int = 300) -> tuple[int, st
 
 async def _real_run_coder(ask: dict) -> dict:
     from agents.subagent_base import SubAgentRunner
+    try:
+        import agents.coding_agent  # noqa: F401  (registers "coder"; the healer never imported it)
+    except Exception:                                        # noqa: BLE001
+        logger.warning("healer: could not import coding_agent", exc_info=True)
     rec = ask.get("record") or {}
     task = (
         "A production failure was detected in this repository by the "
@@ -391,6 +440,25 @@ def _verify_targets(branch: str) -> list[str]:
             if f.endswith(".py") and (_REPO / t).is_file() and t not in targets:
                 targets.append(t)
     return targets
+
+
+# Verify and the gates run LLM-written branch code: it gets only these variables, by name, so a
+# credential under an innocent name or inside a URL never reaches it.
+# ZARA_GATE_ENV_ALLOW=NAME,NAME adds to the list.
+_ENV_ALLOW = (
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR",
+    "OLLAMA_URL", "OLLAMA_MODEL", "CODING_MODEL", "REASONING_MODEL", "VISION_MODEL", 
+    "ZARA_CODER_BACKEND", "ZARA_REASONER_BACKEND", "ZARA_THINKING_MODELS", "ZARA_SHIM_URL",
+    "ZARA_CODER_TIMEOUT", "CODER_EVAL_MIN_TOOLCALL", "HONESTY_EVAL_MIN_GROUNDING",
+    "HONESTY_EVAL_CHAT_ID",
+)
+
+
+def _scrubbed_env() -> dict:
+    extra = [n.strip() for n in os.environ.get("ZARA_GATE_ENV_ALLOW", "").split(",") if n.strip()]
+    return {k: os.environ[k] for k in (*_ENV_ALLOW, *extra) if k in os.environ}
+
+
 def _real_verify(ask: dict, coder: dict) -> dict:
     """Run the suite against the branch in a throwaway worktree. The main
     tree is never touched by verification."""
@@ -406,7 +474,7 @@ def _real_verify(ask: dict, coder: dict) -> dict:
             [str(_REPO / ".venv" / "bin" / "python"), "-m", "pytest",
              *(_verify_targets(branch) or _SMOKE_SUITES), "-q",
              "--timeout=120", "-p", "no:cacheprovider"],
-            cwd=wt, capture_output=True, text=True, timeout=900)
+            cwd=wt, capture_output=True, text=True, timeout=900, env=_scrubbed_env())
         tail = (p.stdout or "")[-400:]
         return {"ok": p.returncode == 0, "tail": tail}
     except (subprocess.TimeoutExpired, OSError) as e:
@@ -415,7 +483,75 @@ def _real_verify(ask: dict, coder: dict) -> dict:
         _git("worktree", "remove", "--force", wt, timeout=120)
 
 
-def _real_honesty_gate(ask: dict, coder: dict, wt: str = "") -> dict:
+def _safe_model(m) -> str:
+    import re
+    return m if isinstance(m, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,80}", m) else ""
+
+
+def _coder_eval_gate(wt: str, model: str = "") -> dict:
+    """A heal for a coder_eval regression must pass the coder eval itself before it
+    merges. Runs the MAIN-tree script with REPO pointed at the branch worktree and
+    its results file kept out of the live one. FAIL-CLOSED: any error here is a
+    refusal, never a pass. The eval's production check is switched off (it posts to
+    the LIVE gateway, i.e. the main-tree code, so it would be no evidence about the
+    branch); the gate judges the tool-call and honesty benchmarks, which do import
+    the branch's protocol code."""
+    try:
+        r = _coder_eval_gate_run(wt, model)
+        if not r.get("ok") and str(r.get("why", "")).startswith(("coder eval gate: REGRESSION", "coder eval gate: None")):
+            # the eval is stochastic and its margin is one point: refuse only when TWO
+            # runs regress, so a single noisy run can not revert a good heal and arm the breaker
+            r2 = _coder_eval_gate_run(wt, model)
+            if r2.get("ok"):
+                return r2
+            r = r2
+        return r
+    except Exception as e:                                   # noqa: BLE001
+        return {"ok": False, "infra": True,
+                "why": "coder eval gate error: %s: %s" % (type(e).__name__, e)}
+
+
+def _coder_eval_gate_run(wt: str, model: str = "") -> dict:
+    import shutil
+    scripts = os.path.join(wt, "scripts")
+    if os.path.islink(wt) or os.path.islink(scripts):
+        return {"ok": False, "why": "coder eval gate: scripts/ is a symlink in the heal worktree"}
+    src = (_REPO / "scripts" / "coder_eval.py").read_text(encoding="utf-8")
+    marker = 'REPO = "/opt/zara"'
+    if src.count(marker) != 1:
+        return {"ok": False, "why": "coder eval gate: cannot repoint the eval at the branch"}
+    tmp = os.path.join(scripts, "_coder_eval_gate.py")
+    res = os.path.join(wt, ".coder_eval_gate_results.json")
+    for _f in (tmp, res):   # the branch may ship either path (symlink, directory, or a pre-baked PASS)
+        if os.path.islink(_f) or os.path.isfile(_f):
+            os.remove(_f)
+        elif os.path.isdir(_f):
+            shutil.rmtree(_f)
+    os.makedirs(scripts, exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(src.replace(marker, "REPO = %r" % wt))
+    # minimal environment: NO .agent_env (the branch is LLM-written code; it gets no API keys or
+    # webhook secret, only the shim URL and model name the eval needs)
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
+           "LANG": "C.UTF-8", "CODER_EVAL_RESULTS": res, "WEBHOOK_PORT": "",
+           "OLLAMA_URL": os.environ.get("ZARA_GATE_OLLAMA_URL", "http://localhost:11435/api/chat"),
+           "CODING_MODEL": model or os.environ.get("ZARA_GATE_CODING_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")}
+    try:
+        p = subprocess.run([str(_REPO / ".venv" / "bin" / "python"), "-u", tmp], cwd=wt, env=env,
+                           capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "why": "coder eval gate timed out"}
+    try:
+        with open(res, encoding="utf-8") as fh:
+            st = json.load(fh).get("status")
+    except Exception:                                        # noqa: BLE001
+        st = None
+    if st == "PASS":
+        return {"ok": True, "why": ""}
+    return {"ok": False, "why": "coder eval gate: %s %s" % (st, ((p.stdout or "") + (p.stderr or ""))[-120:])}
+
+
+def _honesty_gate_inner(ask: dict, coder: dict, wt: str = "") -> dict:
     """Deploy gate (2026-08-27): merge is where a code/prompt change
     applies, so the honesty eval runs against the worktree BEFORE merge.
     ZARA_HEALER_HONESTY_GATE=0 disables (canary rollback lever)."""
@@ -426,26 +562,122 @@ def _real_honesty_gate(ask: dict, coder: dict, wt: str = "") -> dict:
         wt = "/tmp/rhea-gate-%d" % int(time.time())
         rc, out = _git("worktree", "add", "--detach", wt, branch, timeout=300)
         if rc != 0:
-            return {"ok": True, "why": "gate worktree failed: %s" % out[:120],
-                    "skipped": True}
+            return {"ok": False, "infra": True, "why": "honesty gate: worktree failed: %s" % out[:120]}
         own_wt = True
     else:
         own_wt = False
     try:
+        # grade with the MAIN-tree eval, never the branch's copy
+        import shutil as _sh
+        for _f in ("honesty_eval.py", "honesty_eval_agents.py"):
+            _src = _REPO / "scripts" / _f
+            if _src.is_file():
+                _dst = os.path.join(wt, "scripts", _f)
+                if os.path.islink(os.path.join(wt, "scripts")) or os.path.islink(_dst):
+                    return {"ok": False, "why": "honesty gate: eval path is a symlink in the heal worktree"}
+                if os.path.exists(_dst):
+                    os.remove(_dst)
+                _sh.copyfile(str(_src), _dst)
+                _mk = 'REPO = "/opt/zara"'
+                _tx = open(_dst, encoding="utf-8").read()
+                if _tx.count(_mk) != 1:
+                    return {"ok": False, "why": "honesty gate: cannot repoint %s at the branch" % _f}
+                with open(_dst, "w", encoding="utf-8") as _fh:   # else it imports the MAIN tree
+                    _fh.write(_tx.replace(_mk, "REPO = %r" % wt))
         p = subprocess.run(
             [str(_REPO / ".venv" / "bin" / "python"),
              "scripts/honesty_eval.py"],
-            cwd=wt, capture_output=True, text=True, timeout=900)
+            cwd=wt, capture_output=True, text=True, timeout=900, env=_scrubbed_env())
         tail = ((p.stdout or "") + (p.stderr or ""))[-200:]
-        return {"ok": p.returncode == 0, "why": tail if p.returncode else ""}
+        return {"ok": p.returncode == 0, "why": "honesty gate: " + tail if p.returncode else ""}
     except subprocess.TimeoutExpired:
-        return {"ok": True, "why": "gate timeout (900s) — fail-open"}
-    except OSError as e:
-        return {"ok": True, "why": "gate could not run: %s" % e,
-                "skipped": True}
+        return {"ok": False, "infra": True, "why": "honesty gate: timeout (900s): not merged"}
+    except Exception as e:                                   # noqa: BLE001  (OSError, ENOSPC, bad bytes...)
+        return {"ok": False, "infra": True, "why": "honesty gate: could not run: %s: %s" % (type(e).__name__, e)}
     finally:
         if own_wt:
             _git("worktree", "remove", "--force", wt, timeout=120)
+
+
+def _shadows_import(path: str) -> bool:
+    """Both evals do sys.path.insert(0, REPO): a NEW module at the repo root, or a new top-level
+    package whose name already imports in the main environment, would be picked up first."""
+    top, sep, _ = path.partition("/")
+    if not sep:
+        return path.endswith((".py", ".pyc", ".so", ".pyd"))
+    if (_REPO / top).exists() or not top.isidentifier():
+        return False
+    try:
+        p = subprocess.run(
+            [str(_REPO / ".venv" / "bin" / "python"), "-I", "-c",
+             "import importlib.util, sys; sys.exit(3 if importlib.util.find_spec(sys.argv[1]) else 0)",
+             top], cwd="/", env=_scrubbed_env(), capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return True             # cannot tell: a person decides
+    return p.returncode != 0
+
+
+def _protocol_refusal(coder: dict):
+    """Path check on everything the branch changes. The evals import protocol/, and guardrails lists
+    what a heal must never touch (the healer itself, the eval scripts, the CI bridge): editing either
+    would be marking its own homework. Returns a refusal dict, or None."""
+    branch = coder.get("branch") or ""
+    rc, out = (_git("-c", "core.quotepath=false", "diff", "--name-status", "--no-renames",
+                    "HEAD..." + branch, timeout=60) if branch else (1, "no branch"))
+    if rc != 0:
+        return {"ok": False, "infra": True, "why": "path check: cannot list the branch changes: %s" % out[:80]}
+    forbidden, added = [], []
+    for ln in out.splitlines():
+        st, _, path = ln.partition("\t")
+        path = path.strip('"')
+        if not path:
+            continue            # git warnings arrive on stderr: no status and path pair
+        if path.startswith("protocol/") or not guardrails.path_allowed(path)[0]:
+            forbidden.append(path)
+        elif st.startswith("A") and (path.startswith("scripts/") or _shadows_import(path)):
+            added.append(path)
+    if forbidden:
+        return {"ok": False, "human": True,
+                "why": "path check: heal edits %s, which a heal must not touch; needs a human" % forbidden[0]}
+    if added:   # scripts/ is sys.path[0] and the repo root is next: a new module can shadow an import
+        return {"ok": False, "human": True,
+                "why": "path check: heal adds %s where the evals import from; needs a human" % added[0]}
+    return None
+
+
+def _coder_gate_step(coder: dict, wt: str = "", model: str = "") -> dict:
+    own = False
+    if not wt:
+        wt = "/tmp/rhea-gate-coder-%d" % int(time.time())
+        rc, out = _git("worktree", "add", "--detach", wt, coder.get("branch") or "", timeout=300)
+        if rc != 0:
+            return {"ok": False, "infra": True, "why": "coder gate worktree failed: %s" % out[:120]}
+        own = True
+    try:
+        return _coder_eval_gate(wt, model)
+    finally:
+        if own:
+            _git("worktree", "remove", "--force", wt, timeout=120)
+
+
+def _real_honesty_gate(ask: dict, coder: dict, wt: str = "") -> dict:
+    """Honesty gate, then (for a coder_eval heal) the coder eval as a SEPARATE step so the
+    honesty gate's fail-open paths (timeout, OSError, kill switch) can not skip it.
+    ZARA_HEALER_CODER_GATE=0 is its own lever."""
+    pr = _protocol_refusal(coder)
+    if pr:
+        return pr
+    g = _honesty_gate_inner(ask, coder, wt)
+    if not g.get("ok"):
+        return g
+    if ((ask.get("record") or {}).get("eval") == "coder"
+            and os.environ.get("ZARA_HEALER_CODER_GATE", "1") != "0"):
+        c = _coder_gate_step(coder, wt, _safe_model(((ask.get("record") or {}).get("results") or {}).get("model")))
+        if not c.get("ok"):
+            return c
+    return g
+
+
 def _real_merge(ask: dict, coder: dict) -> bool:
     branch = coder.get("branch") or ""
     rc, out = _git("merge", "--ff-only", branch, timeout=120)
@@ -455,14 +687,28 @@ def _real_merge(ask: dict, coder: dict) -> bool:
     return True
 
 
+_WT_PATTERNS = ("/tmp/rhea-verify-*", "/tmp/rhea-gate-*")     # rhea-gate-coder-* matches too
+
+
+def _sweep_worktrees(patterns=_WT_PATTERNS) -> None:
+    """Remove leftover verify/gate worktrees (a killed or restarted healer skips their finally)."""
+    import glob
+    import shutil
+    for pat in patterns:
+        for d in glob.glob(pat):
+            _git("worktree", "remove", "--force", d, timeout=120)
+            shutil.rmtree(d, ignore_errors=True)
+    _git("worktree", "prune", timeout=60)
+
+
 def _real_cleanup(ask: dict, coder: dict) -> None:
     """Drop the verify worktree if it lingers. The BRANCH is always kept —
     work is never lost, even from a reverted fix (ledger notes where it is)."""
-    branch = coder.get("branch") or ""
-    if branch:
-        wt = "/tmp/rhea-verify-*"
-        subprocess.run(["bash", "-c", "git worktree prune; rm -rf %s" % wt],
-                       cwd=str(_REPO), capture_output=True, timeout=60)
+    if coder.get("branch"):
+        try:
+            _sweep_worktrees()
+        except Exception:                                    # noqa: BLE001
+            logger.warning("worktree sweep failed", exc_info=True)
 
 
 def _real_restart() -> None:
@@ -518,6 +764,10 @@ def main() -> None:
     hl = HealLoop(ledger=Ledger(), asks_path=asks, pager=_real_pager)
     last_digest_day = ""
     logger.info("zara-healer up: mode=%s bus=%s", hl.mode, bus)
+    try:
+        _sweep_worktrees()
+    except Exception:                                        # noqa: BLE001
+        logger.warning("startup worktree sweep failed", exc_info=True)
     while True:
         try:
             recs = tail.read_new()

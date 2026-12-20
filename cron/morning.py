@@ -18,6 +18,8 @@ within the window without spamming every tick.
 """
 from __future__ import annotations
 
+from core.briefing import _fix_feminine_grammar
+
 import asyncio
 import json
 import logging
@@ -168,7 +170,12 @@ def _rephrase_blocking(raw: str) -> str:
                     "are present, waiting, or with him ('main yahin hoon', 'main "
                     "yahan hoon', 'tere saath hoon', 'tumhari companion banke') — "
                     "that line is banned and you have worn it out. End on the day "
-                    "itself: the weather, the plan, or one practical nudge.")},
+                    "itself: the weather, the plan, or one practical nudge. "
+                    "YOU SPEAK IN FEMININE FORM: Hindi verb endings, adjectives and "
+                    "participles must be feminine (a girl speaking to Owner) — e.g. "
+                    "'rahegi' not 'rahega', 'kariye'/'karegi' not 'karo', 'bhej di' "
+                    "not 'bhej diya', 'peeti' not 'peete'. Never slip into masculine "
+                    "grammar.")},
                 {"role": "user", "content": raw},
             ],
             "stream": False,
@@ -179,6 +186,7 @@ def _rephrase_blocking(raw: str) -> str:
         with urlopen(req, timeout=90) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         text = (body.get("message", {}) or {}).get("content", "").strip()
+        text = _fix_feminine_grammar(text)
         return text or raw
     except Exception as e:
         logger.warning(f"morning: rephrase failed, sending raw: {e}")

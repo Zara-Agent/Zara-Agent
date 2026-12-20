@@ -100,28 +100,49 @@ def test_parse_env_file_bad_lines_skipped():
 
 def test_load_pat_returns_value():
     p = _write_agent_env(f"GITHUB_MEMORY_TOKEN={TEST_PAT}\n")
-    val = load_pat(pat_path=p)
-    assert val == TEST_PAT
+    # Ensure env var doesn't interfere - test should read from file
+    import os
+    old_val = os.environ.pop("GITHUB_MEMORY_TOKEN", None)
+    try:
+        val = load_pat(pat_path=p)
+        assert val == TEST_PAT
+    finally:
+        if old_val is not None:
+            os.environ["GITHUB_MEMORY_TOKEN"] = old_val
 
 
 def test_load_pat_raises_when_missing():
     p = _write_agent_env("FOO=bar\n")
+    # Clear env var so it reads from file
+    import os
+    old_val = os.environ.pop("GITHUB_MEMORY_TOKEN", None)
     try:
-        load_pat(pat_path=p)
-    except KeyError as e:
-        assert "GITHUB_MEMORY_TOKEN" in str(e)
-    else:
-        raise AssertionError("load_pat should have raised KeyError")
+        try:
+            load_pat(pat_path=p)
+        except KeyError as e:
+            assert "GITHUB_MEMORY_TOKEN" in str(e)
+        else:
+            raise AssertionError("load_pat should have raised KeyError")
+    finally:
+        if old_val is not None:
+            os.environ["GITHUB_MEMORY_TOKEN"] = old_val
 
 
 def test_load_pat_raises_when_file_missing():
     bogus = Path(tempfile.mkdtemp()) / "nope"
+    # Clear env var so it tries to read from file
+    import os
+    old_val = os.environ.pop("GITHUB_MEMORY_TOKEN", None)
     try:
-        load_pat(pat_path=bogus)
-    except FileNotFoundError:
-        pass
-    else:
-        raise AssertionError("load_pat should have raised FileNotFoundError")
+        try:
+            load_pat(pat_path=bogus)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("load_pat should have raised FileNotFoundError")
+    finally:
+        if old_val is not None:
+            os.environ["GITHUB_MEMORY_TOKEN"] = old_val
 
 
 def test_load_pat_uses_os_environ_first(monkeypatch=None):

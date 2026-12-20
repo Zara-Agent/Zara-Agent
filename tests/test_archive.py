@@ -180,15 +180,19 @@ def test_archive_dry_run_does_not_push():
         store, pat="test-pat", repo=remote_url, clone_dir=clone,
         prune_after_push=False, dry_run=True,
     )
-    assert res.committed
+    # dry_run should NOT commit (new behavior - it used to commit but not push,
+    # but that left a stray commit. Now dry_run just reports what WOULD commit)
+    assert not res.committed
     assert not res.pushed
-    # the commit is in the clone's local history
+    assert res.would_commit == 1
+    assert res.error is None
+    # the clone's log only has the initial commit
     log = subprocess.run(
         ["git", "-C", str(clone), "log", "-1", "--pretty=%s"],
         capture_output=True, text=True, check=True,
     ).stdout.strip()
-    assert log.startswith("[agent] archive")
-    # but the remote's log only has the initial commit
+    assert log == "init"
+    # remote's log only has the initial commit
     remote_log = subprocess.run(
         ["git", "-C", str(remote), "log", "--all", "--oneline"],
         capture_output=True, text=True, check=True,

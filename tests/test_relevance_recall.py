@@ -103,6 +103,50 @@ def test_self_reference_high_similarity_substring_filtered():
         assert rr.entries == [], f"Expected empty entries, got: {rr.entries}"
 
 
+def test_self_reference_low_ratio_substring_filtered():
+    # A short stored turn that is a substring of a much longer query must be
+    # filtered out too. The old code required ratio > 0.8, which missed cases
+    # where a brief stored turn sits inside a long query (low ratio).
+    stored_turn = "hello"
+    query = "hello there how are you doing today this is a long message about everything"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        s = Store(base_dir=Path(tmp))
+        s.append_turn("2026-08-27", "2026-08-27T10:00:00", "user", stored_turn)
+        rr = recall_for_turn(s, query, ollama_url="")
+        assert rr.prompt_block == "", f"Expected empty prompt block, got: {rr.prompt_block!r}"
+        assert rr.entries == [], f"Expected empty entries, got: {rr.entries}"
+
+
+def test_self_reference_short_query_long_stored_turn_filtered():
+    # The bug: a short query like "hello" matching a long stored turn
+    # "hello world how are you today this is a long message" was NOT filtered
+    # because the old code only checked `len(q) > 12 and q in c`.
+    # This test verifies the fix: short query that's a prefix of a substantially
+    # longer stored turn should be filtered as self-reference.
+    stored_turn = "hello world how are you today this is a long message about nothing"
+    query = "hello"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        s = Store(base_dir=Path(tmp))
+        s.append_turn("2026-08-27", "2026-08-27T10:00:00", "user", stored_turn)
+        rr = recall_for_turn(s, query, ollama_url="")
+        assert rr.prompt_block == "", f"Expected empty prompt block, got: {rr.prompt_block!r}"
+        assert rr.entries == [], f"Expected empty entries, got: {rr.entries}"
+
+
+def test_normal_follow_up_not_filtered():
+    # Normal follow-ups like "hello" -> "hello there" should NOT be filtered.
+    # The content is not substantially longer than the query.
+    # Using "hello" (5 chars) which produces keywords with min_len=3.
+    stored_turn = "hello there how are you"
+    query = "hello"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        s = Store(base_dir=Path(tmp))
+        s.append_turn("2026-08-27", "2026-08-27T10:00:00", "user", stored_turn)
+        rr = recall_for_turn(s, query, ollama_url="")
+        assert rr.prompt_block != "", f"Expected non-empty prompt block, got empty"
+        assert rr.entries, f"Expected entries, got empty"
+
+
 def _run_all() -> None:
     tests = sorted(
         (name, fn)

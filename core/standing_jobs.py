@@ -72,6 +72,8 @@ def _job_tools() -> frozenset:
         "scrape", "browser_read", "browser_query", "job_search", "jobs_remote",
         "news_api", "hn", "read_pdf", "wiki", "shorts_channel_report", "factory_log",
         "read_file",  # confined to read_roots, see run_job
+        "reach_search", "reach_read", "reach_trending",
+        "shorts_status", "linkedin_status",
     }
 
 
@@ -372,6 +374,51 @@ async def _send_to_owner(text: str) -> None:
     await agent_mod.telethon_client.send_message(ALLOWED_CHAT_IDS[0], text)
 
 
+# Validation constants for pre-save report checks
+_MAX_REPORT_SIZE = 50000  # 50 KB max body size
+_MIN_REPORT_SIZE = 50     # minimum meaningful report
+
+
+def _validate_report_for_save(title: str, body: str, evidence: str) -> Optional[str]:
+    """Pre-validate a report before calling save_report.
+
+    Returns an error string if validation fails, None if OK.
+    This prevents the model from generating reports that will be refused.
+    """
+    if not title or not title.strip():
+        return "[error] report needs a non-empty title"
+    if not body or not body.strip():
+        return "[error] report body is empty"
+
+    body_stripped = body.strip()
+
+    # Check size limits
+    if len(body_stripped) > _MAX_REPORT_SIZE:
+        return f"[error] report body too large ({len(body_stripped)} chars > {_MAX_REPORT_SIZE}). Summarize instead."
+    if len(body_stripped) < _MIN_REPORT_SIZE:
+        return f"[error] report body too short ({len(body_stripped)} chars < {_MIN_REPORT_SIZE}). Add more detail."
+
+    # Check for valid markdown structure (basic)
+    # Count code fences - must be balanced
+    open_fences = body_stripped.count("```")
+    if open_fences % 2:
+        return "[error] unbalanced code fences in report (odd number of ```)"
+
+    # Check that report doesn't just say "I couldn't check" or similar
+    # but actually has substantive content
+    failed_phrases = ["couldn't check", "could not check", "unable to check",
+                      "no data", "no results", "failed to", "timed out"]
+    body_lower = body_stripped.lower()
+    if any(phrase in body_lower for phrase in failed_phrases):
+        # If the report is mostly failure messages, it's not a real report
+        word_count = len(body_stripped.split())
+        failure_word_count = sum(body_lower.count(phrase.split()[0]) for phrase in failed_phrases)
+        if failure_word_count > word_count * 0.5:
+            return "[error] report appears to be mostly failure messages; summarize what you DID find instead"
+
+    return None
+
+
 async def run_job(gateway, job: dict) -> str:
     """Run one job to the end. Never raises into the cron tick."""
     from core.config import ALLOWED_CHAT_IDS
@@ -388,7 +435,7 @@ async def run_job(gateway, job: dict) -> str:
     try:
         session = Session(ALLOWED_CHAT_IDS[0])
         session.tool_allowlist = _job_tools()
-        session.model_override = os.environ.get("REASONING_MODEL") or None
+        session.model_override = os.environ.get("JOB_MODEL") or "nvidia/nemotron-3.5-super-vl-120b-a12b"
         session.set_extra("standing_job", _JOB_SYSTEM)
         ctx = CallContext(gateway=gateway, session=session, chat_id=ALLOWED_CHAT_IDS[0],
                           extras={"tool_allowlist": session.tool_allowlist,
@@ -413,6 +460,19 @@ async def run_job(gateway, job: dict) -> str:
                          "the tools it needs, then save_report if it asks for a report.",
                 ctx=ctx), JOB_TIMEOUT_SECONDS)
             calls += list(getattr(result, "tool_calls", []) or [])
+        if job.get("must_report") and not ctx.extras.get("tools_ok") and not ctx.extras.get("report_saved"):
+            # The reasoning model often replies blank or calls no usable tool.
+            retry_model = os.environ.get("JOB_RETRY_MODEL") or "nvidia/nemotron-3-ultra-550b-a55b"
+            logger.info("standing job %s: no tool result, retrying with %s", name, retry_model)
+            session = Session(ALLOWED_CHAT_IDS[0])
+            session.tool_allowlist = _job_tools()
+            session.model_override = retry_model
+            session.set_extra("standing_job", _JOB_SYSTEM)
+            ctx.session = session
+            ctx.extras["tool_allowlist"] = session.tool_allowlist
+            result = await asyncio.wait_for(
+                gateway.loop.run_turn(session, text, ctx=ctx), JOB_TIMEOUT_SECONDS)
+            calls += list(getattr(result, "tool_calls", []) or [])
         if job.get("must_report") and ctx.extras.get("tools_ok") and not ctx.extras.get("report_saved"):
             # Only save_report on the extra turn, so it can't wander off researching again.
             # The tool results ride in the prompt: after a long run they are buried in
@@ -421,12 +481,25 @@ async def run_job(gateway, job: dict) -> str:
             ctx.extras["tool_allowlist"] = SAVE_ONLY
             digest = str(ctx.extras.get("evidence", ""))[-SAVE_DIGEST_CHARS:]
             for attempt in range(SAVE_ATTEMPTS):
-                ask = ("You finished without saving. Call save_report now with the "
-                       "full report, using only the tool results below. Do not call "
-                       "any other tool.\n\nTool results from this run:\n" + digest)
-                if attempt:
+                # Pre-validate on the first attempt to catch obvious issues
+                if attempt == 0:
+                    # Ask model to produce a report, then we'll validate before save_report
+                    ask = ("You finished without saving. Call save_report now with the "
+                           "full report, using only the tool results below. Do not call "
+                           "any other tool.\n\n"
+                           "VALIDATION RULES (your report will be checked before saving):\n"
+                           f"- Body must be {_MIN_REPORT_SIZE}-{_MAX_REPORT_SIZE} chars\n"
+                           "- Every number/link/claim must appear in the tool results\n"
+                           "- Code fences (```) must be balanced\n"
+                           "- Your own opinions go under '## My suggestions'\n"
+                           "- If you couldn't check something, say so honestly\n\n"
+                           "Tool results from this run:\n" + digest)
+                else:
                     ask = ("save_report was not called. Call it now, with a title and "
-                           "a short body of what the tool results show.\n\n" + digest)
+                           "a short body of what the tool results show.\n\n"
+                           f"VALIDATION RULES: {_MIN_REPORT_SIZE}-{_MAX_REPORT_SIZE} chars, "
+                           "claims must match tool results, balanced fences, "
+                           "own views under '## My suggestions'.\n\n" + digest)
                 result = await asyncio.wait_for(
                     gateway.loop.run_turn(session, ask, ctx=ctx), JOB_TIMEOUT_SECONDS)
                 calls += list(getattr(result, "tool_calls", []) or [])

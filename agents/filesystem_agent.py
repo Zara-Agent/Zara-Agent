@@ -202,8 +202,11 @@ class FilesystemAgent(BaseSubAgent):
         # Intent: zip and send
         if any(k in task_lower for k in [" zip ", " compress ", " archive ", " send folder "]):
             path = ctx.get("path", "")
-            if not path or not is_path_safe(path):
+            if not path:
                 return SubAgentResult(status="error", output="❌ Specify a valid path")
+            path = os.path.expanduser(path)
+            if not is_path_safe(path):
+                return SubAgentResult(status="error", output="❌ Path not allowed")
             zip_path = await asyncio.get_event_loop().run_in_executor(
                 None, zip_directory, path
             )
@@ -219,6 +222,9 @@ class FilesystemAgent(BaseSubAgent):
         # Intent: send file
         if any(k in task_lower for k in ["send", "upload"]):
             path = ctx.get("path", "")
+            if not path:
+                return SubAgentResult(status="error", output="❌ No path provided")
+            path = os.path.expanduser(path)
             if path and chat_id and is_path_safe(path) and os.path.exists(path):
                 await self.send_file_to_telegram(chat_id, path)
                 files_sent.append(path)
@@ -317,8 +323,11 @@ async def tool_zip_and_send(params: Dict, chat_id: int, telethon_client) -> str:
     path    = str(params.get("path", "")).strip()
     caption = str(params.get("caption", ""))
 
-    if not path or not is_path_safe(path):
-        return "❌ Invalid path"
+    if not path:
+        return "❌ No path provided"
+    path = os.path.expanduser(path)
+    if not is_path_safe(path):
+        return "❌ Path not in allowed directories"
     if not os.path.isdir(path):
         return f"❌ Not a directory: {path}"
 
@@ -341,6 +350,7 @@ async def tool_file_tree(params: Dict) -> str:
     params: path? (str), depth? (int)
     """
     path  = str(params.get("path", os.path.expanduser("~"))).strip()
+    path = os.path.expanduser(path)
     depth = int(params.get("depth", 3))
 
     if not is_path_safe(path):
@@ -361,6 +371,7 @@ async def tool_find_files(params: Dict) -> str:
     import fnmatch
 
     root    = str(params.get("path", os.path.expanduser("~"))).strip()
+    root = os.path.expanduser(root)
     pattern = str(params.get("pattern", "*")).strip()
     limit   = int(params.get("max_results", 50))
 

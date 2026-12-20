@@ -127,6 +127,13 @@ class Ledger:
             {"ts": _now(), "signature": signature, "why": why})
         self.save()
 
+    def note_held(self, signature: str, why: str) -> None:
+        """Not merged, and not a failed attempt (needs a person, or the gate could not run). Never
+        counts towards the breaker; the CI bridge reads it and does not re-queue for 24h."""
+        self._state.setdefault("held", []).append(
+            {"ts": _now(), "signature": signature, "why": why})
+        self.save()
+
     def applies_today(self) -> int:
         return len(self._recent("applies"))
 
@@ -152,6 +159,8 @@ class Ledger:
             lines.append(f"  ✔ {e.get('signature')} → {e.get('branch')}")
         for e in reverts:
             lines.append(f"  ✖ {e.get('signature')} reverted: {e.get('why')}")
+        for e in self._recent("held"):
+            lines.append(f"  ⏸ {e.get('signature')} held, not merged: {e.get('why')}")
         if self.tripped():
             lines.append("  ⛔ circuit breaker TRIPPED — healer is not applying")
         seen = sorted(self._state.get("signatures", {}).items(),

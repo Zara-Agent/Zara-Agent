@@ -59,16 +59,20 @@ from gateway import agent_loop as AL
     "Let me check that for you",
 ])
 def test_unfinished_replies_are_detected(text):
-    assert AL._unfinished_reason(text)
+    # No tool calls = should be flagged as unfinished
+    assert AL._unfinished_reason(text, [])
 
 
-@pytest.mark.parametrize("text", [
-    "Done. Manga bhej diya, 3 pages.",
-    "jab tu file bhejega tab main kar deti hoon",
-    "I'll do it when you send the file.",
+@pytest.mark.parametrize("text,tool_calls", [
+    ("Done. Manga bhej diya, 3 pages.", []),
+    ("jab tu file bhejega tab main kar deti hoon", []),
+    ("I'll do it when you send the file.", []),
+    ("Let me check that for you", [{"status": "ok", "name": "read_file"}]),
+    ("on it", [{"status": "ok", "name": "send_file"}]),
+    ("checking...", [{"status": "ok", "name": "grep"}]),
 ])
-def test_finished_or_waiting_on_user_is_not_flagged(text):
-    assert not AL._unfinished_reason(text)
+def test_finished_or_waiting_on_user_is_not_flagged(text, tool_calls):
+    assert not AL._unfinished_reason(text, tool_calls)
 
 
 # --- nim_shim: streamed tool-call fragments are merged ---------------------------

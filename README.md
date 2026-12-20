@@ -1,143 +1,186 @@
-# Agent Modules — File Structure
+<div align="center">
 
-Split from the original monolithic `agent.py`.
+# 🌙 Zara
 
+**A personal AI agent that lives in your chats.**<br>
+Telegram · Discord · tools · memory · a crew of sub-agents · guarded autonomy
+
+![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
+![Telegram](https://img.shields.io/badge/Telegram-bot-26A5E4?logo=telegram&logoColor=white)
+![Discord](https://img.shields.io/badge/Discord-multi--bot-5865F2?logo=discord&logoColor=white)
+![Runs on](https://img.shields.io/badge/runs%20on-Raspberry%20Pi%205-C51A4A?logo=raspberrypi&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-green)
+
+[What she does](#-what-she-does) · [The crew](#-the-crew) · [How it works](#-how-it-works) · [Quick start](#-quick-start) · [Config](#-configuration) · [Projects](#-the-zara-family) · [Security](#-security--privacy)
+
+</div>
+
+---
+
+Zara talks to you on **Telegram** and **Discord**, remembers what matters, uses real tools, hands bigger jobs to specialist sub-agents and can keep working on her own. She is built to run 24/7 on a small always-on box such as a Raspberry Pi 5, with the language model served by a local [Ollama](https://ollama.com) or by [NVIDIA NIM](https://build.nvidia.com) through a small compatibility shim.
+
+> A personal project shared as-is: no hosted service and no support promise. Read [Security & privacy](#-security--privacy) before you connect real accounts.
+
+## ✨ What she does
+
+| | |
+|---|---|
+| 💬 **Chats everywhere** | One gateway serves Telegram and Discord. Each persona can have her own Discord bot; in a private DM only the persona you are talking to answers. |
+| 🧠 **Memory that stays tidy** | A day-by-day markdown store with recall at answer time, session summaries, a PII write gate, fact correction and a deleted-facts list so removed things stay removed. |
+| 🛠️ **Real tools** | Telegram actions, web search and page fetch, PDF and OCR, YouTube download and transcripts, Notion, Gmail digests, GitHub, calendar, price watches, anime and manga alerts. |
+| ⏰ **Reminders and briefings** | Natural-language reminders (Hinglish too) and a daily morning briefing. |
+| 🎙️ **Voice** | Speech in with Vosk, speech out with edge-tts or Kokoro. |
+| 🤝 **Sub-agent team** | `coder`, `reasoner`, `researcher`, `gmail`, `filesystem`, `job_hunter`, `job_applier`, `ml_intern`, `integrationmaster` and more, with delegation briefs, timeouts and per-agent workspaces. |
+| 🤖 **Guarded autonomy** | A scheduled tick lets her pick up tasks, run allow-listed commands and sub-agents, then report back. Cooldown, command allow-list and a "no fake done" receipt check. |
+| 🩺 **Self-checks** | Honesty and coder evals, a silent-failure watchdog, a CI self-heal script and a log of tool receipts. |
+| 💼 **Job pipeline** | Ingest, de-duplicate and score postings, build tailored résumés (LaTeX → PDF) and feed a shortlist to the briefing. |
+
+## 👯 The crew
+
+Zara is the main voice. The others are separate characters, each with her own voice, memory notes and Discord account.
+
+| Persona | Vibe |
+|---|---|
+| **Zara** | Warm, soft Hinglish. The orchestrator. |
+| **Zoya** | Curious nerdy researcher; asks real follow-ups. |
+| **Myra** | Polished, confident recruiter with a teasing edge. |
+| **Sia** | Calm and deadpan; few words, dry humour. |
+| **Nova** | Bubbly geeky ML intern; caps, emoji, tech references. |
+| **Rhea** | Chaotic, sassy coder; slang, code jokes, comebacks. |
+
+
+## 🧩 How it works
+
+```mermaid
+flowchart LR
+    T[Telegram] --> G
+    D[Discord] --> G
+    W[Web / CLI] --> G
+    G[gateway<br/>sessions · personas · modes] --> L[agent loop]
+    L --> TO[tools]
+    L --> A[sub-agents]
+    L --> M[(memory layer)]
+    L --> C[core<br/>autonomy · safe_exec · briefing]
+    L -->|OLLAMA_URL| S[nim_shim.py]
+    S -->|chat| N[NVIDIA NIM]
+    S -->|embeddings · health| O[local Ollama]
 ```
-agent_modules/
-├── main.py            ← Entry point. Run this.
-├── config.py          ← All env vars and constants
-├── security.py        ← SingleInstance lock, sanitize_command, is_path_safe, validate_evolved_code
-├── memory.py          ← ConversationMemory (SQLite: messages, facts, summaries, reactions)
-├── hindsight.py       ← HindsightMemory (long-term: retain, recall, reflect)
-├── evolver.py         ← GeneticEvolver (self-modifying code evolution)
-├── web_utils.py       ← web_fetch, web_search, HTML→Markdown, Ollama summariser
-├── system_prompt.py   ← build_system_prompt() with Zara mode overlay + German tutor section
-├── stickers.py        ← StickerCache (lazy-load Telegram sticker packs)
-├── utils.py           ← strip_actions, send_email, TimerManager, VoiceHandler
-├── agent.py           ← AndroidAgent: tool definitions, native execution, process_message
-├── handlers.py        ← All Telethon event handlers and /commands
-├── proactive.py       ← ProactiveMessenger (random check-ins) + ChannelMonitor (@PythonHub)
-├── german_tutor.py    ← GermanTutor (daily tip scheduler, 5 rotating categories)
-├── webhook.py         ← aiohttp server: /morning/iphone, /sleep, /wakeup, /ubuntu/register
-│
-├── subagent_base.py   ← ★ NEW: BaseSubAgent class, registry, SubAgentRunner
-├── filesystem_agent.py← ★ NEW: File browser, Python code runner, file sender
-├── job_agent.py       ← ★ NEW: LinkedIn/Indeed/Naukri/Glassdoor scraper + resume generator
-└── gmail_agent.py     ← ★ NEW: Gmail IMAP reader + AI digest/summary
-```
 
-## How to run
+- **`gateway/`** is the orchestrator: sessions, persona and mode overlays, the turn loop, tool dispatch and a local fallback when the cloud model is down.
+- **`nim_shim.py`** speaks the Ollama protocol, sends **chat** to NVIDIA NIM with failover both ways and proxies everything else to real Ollama. See [docs/NIM_RUNBOOK.md](docs/NIM_RUNBOOK.md).
+- **`main_v2.py`** is the Telegram entry point; **`discord_bot.py`** runs every Discord bot in one process.
+
+<details>
+<summary><b>Repository layout</b></summary>
+
+| Path | What lives there |
+|---|---|
+| `main_v2.py`, `discord_bot.py`, `nim_shim.py` | Entry points: Telegram, Discord, the NIM shim |
+| `gateway/` | Orchestrator, sessions, personas, turn loop |
+| `agents/` | Sub-agents and their shared base class |
+| `core/` | Config, autonomy, briefing, `safe_exec`, résumé and job pipeline |
+| `tools/` | Tool implementations |
+| `memory_layer/` | Memory store, recall, PII gate, corrections, consolidation |
+| `cron/`, `scripts/` | Scheduled jobs, start scripts, evals, CI self-heal |
+| `protocol/`, `orchestrator/` | Message schema and validation; blackboard and state store |
+| `zara-healer/`, `aiaudit/` | Self-healing loop and a small Go audit module |
+| `agent_skills/` | Folder-based `SKILL.md` instruction packs |
+| `deploy/`, `docs/`, `tests/` | systemd examples, subsystem docs, test suite |
+
+</details>
+
+## 🚀 Quick start
+
+You need **Python 3.11+**, a **Telegram bot token** from [@BotFather](https://t.me/BotFather) and a language model: a reachable Ollama, an `NVIDIA_API_KEY` for NIM, or both.
 
 ```bash
-cd agent_modules
-python main.py
+git clone https://github.com/Zara-Agent/Zara-Agent.git
+cd Zara-Agent
+
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+cp .env.example .env          # fill in AGENT_TOKEN and ALLOWED_CHAT_IDS at least
+set -a; source .env; set +a
+
+python main_v2.py             # Telegram
 ```
 
-## New commands
+Message the bot from a chat whose ID is in `ALLOWED_CHAT_IDS` (find yours with [@userinfobot](https://t.me/userinfobot)). Every other chat is ignored.
 
-### Sub-agents
-| Command | Description |
-|---------|-------------|
-| `/agent <name> <task>` | Run any sub-agent directly |
-| `/agent job_hunter find Python jobs in Mumbai` | Job search |
-| `/agent gmail check unread emails` | Gmail check |
-| `/agent filesystem run python code to list files` | Filesystem ops |
+<details>
+<summary><b>Use NVIDIA NIM instead of local Ollama</b></summary>
 
-### Job hunting
-| Command | Description |
-|---------|-------------|
-| `/jobs <role> [location]` | Search all portals (LinkedIn, Indeed, Naukri, Glassdoor) |
-| `/jobs Python developer Mumbai resume` | Search + generate tailored resume |
-| `/jobs AI engineer remote all` | Search + resume + cover letter |
-| `/jobprofile` | View your job search profile |
-| `/jobprofile set title Senior Python Developer` | Update profile field |
-| `/jobprofile set skills Python, FastAPI, Docker, AI` | Update skills list |
-
-### Gmail
-| Command | Description |
-|---------|-------------|
-| `/gmail` | Smart summary of inbox (last 7 days) |
-| `/gmail unread` | Unread emails only |
-| `/gmail search naukri` | Search for keyword |
-| `/gmail from notifications@linkedin.com` | Filter by sender |
-
-### Filesystem & code
-| Command | Description |
-|---------|-------------|
-| `/run <python code>` | Execute Python directly |
-| `/sendfile /sdcard/Download/report.pdf` | Send any device file to chat |
-| `/filetree [path] [depth]` | Browse directory tree |
-
-### Natural language (through main agent)
-These work as natural conversation too:
-- "run this code: `print('hello')`"
-- "find Python developer jobs in Pune and generate a resume"
-- "check my emails and tell me if anything is urgent"
-- "send me the file at ~/report.pdf"
-- "show me what's in ~/projects"
-- "zip the ~/myapp folder and send it"
-
-## New environment variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| GMAIL_EMAIL | `owner@mail.test` | Gmail address |
-| GMAIL_APP_PASSWORD | — | Gmail app password (required for Gmail sub-agent) |
-
-### Setting up Gmail app password
-1. Go to https://myaccount.google.com/security
-2. Enable 2-Step Verification (required)
-3. Go to https://myaccount.google.com/apppasswords
-4. Create an app password for "Mail"
-5. Set `GMAIL_APP_PASSWORD=xxxx xxxx xxxx xxxx` in your environment
-
-## Job profile
-
-On first run, a default profile is created at `~/.agent_data/job_profile.json`.
-Edit it directly or via `/jobprofile set <field> <value>`.
-
-Fields: `name`, `title`, `experience`, `skills`, `education`, `location`,
-`email`, `phone`, `linkedin`, `github`, `summary`, `target_roles`,
-`target_locs`, `salary_range`, `work_type`
-
-## Sub-agent architecture
-
-```
-SubAgentRunner.run("job_hunter", task, context, chat_id)
-       │
-       ▼
-BaseSubAgent.run_task()
-  - uses self._llm() / self._llm_async() for Ollama calls
-  - uses self.send_to_telegram() for streaming updates
-  - uses self.send_file_to_telegram() for file delivery
-       │
-       ▼
-SubAgentResult { status, output, files, data }
+```bash
+export NVIDIA_API_KEY=...                        # from build.nvidia.com
+python nim_shim.py &                             # listens on :11435
+export OLLAMA_URL=http://localhost:11435/api/chat
+python main_v2.py
 ```
 
-To add a new sub-agent:
-```python
-# myagent.py
-from subagent_base import BaseSubAgent, SubAgentResult, register
+</details>
 
-class MyAgent(BaseSubAgent):
-    name = "my_agent"
-    description = "Does something cool"
-    system_prompt = "You are..."
+<details>
+<summary><b>Add Discord</b></summary>
 
-    async def run_task(self, task, context, chat_id) -> SubAgentResult:
-        result = await self._llm_async([...])
-        return SubAgentResult(output=result)
+Set `DISCORD_TOKEN_ZARA` (plus any persona tokens such as `DISCORD_TOKEN_MYRA`), `DISCORD_OWNER_ID` and `DISCORD_CHAT_ID`, then run `python discord_bot.py`.
 
-register(MyAgent())
+</details>
+
+For a long-running install, run `main_v2.py`, `discord_bot.py` and `nim_shim.py` as systemd services (`deploy/` has a unit-and-timer example) and keep the env file readable only by that user. A few scripts in `scripts/` assume the author's layout, so adjust their paths.
+
+## ⚙️ Configuration
+
+Everything comes from environment variables (see `core/config.py` and [`.env.example`](.env.example)).
+
+| Variable | Purpose |
+|---|---|
+| `AGENT_TOKEN` | Telegram bot token |
+| `ALLOWED_CHAT_IDS` | JSON list of chat IDs allowed to talk to her, e.g. `[123456789]` |
+| `OLLAMA_URL`, `OLLAMA_MODEL` | Chat endpoint and model (point `OLLAMA_URL` at the shim to use NIM) |
+| `NVIDIA_API_KEY`, `NIM_*` | Key and routing/breaker settings for `nim_shim.py` |
+| `AGENT_DATA_DIR`, `AGENT_MEMORY_DIR` | Where state and the memory store live |
+| `DISCORD_TOKEN_<NAME>`, `DISCORD_OWNER_ID`, `DISCORD_CHAT_ID` | Discord bots and the owner |
+| `NOTION_TOKEN`, `GMAIL_EMAIL`, `GMAIL_APP_PASSWORD`, `GITHUB_TOKEN`, `BRAVE_API_KEY`, `OCR_API_KEY` | Integrations |
+| `ZARA_AUTONOMY`, `ZARA_AUTONOMY_COOLDOWN_H` | Autonomy switch and cooldown |
+| `ZARA_SESSION_GAP_HOURS` | Silence after which a new session starts (default 4) |
+| `ZARA_EXEC_ALLOW_GIT_WRITE`, `ZARA_EXEC_ALLOW_INSTALL` | Let the sandboxed coder commit or install (off by default) |
+
+Never commit a real `.env`; it is in `.gitignore`.
+
+## 🧪 Tests
+
+```bash
+pip install pytest
+bash scripts/run_tests.sh      # file by file, with a per-file timeout
+pytest tests/test_pii.py       # or a single file
 ```
 
-Then `import myagent` in `main.py` — done.
+Run the suite **file by file**: one `pytest tests/` run can hang part-way because some files leave state behind, though every file passes on its own. A few tests need network, a real Ollama or a git worktree and will fail on a bare machine.
 
-## Dependencies
+## 📚 Docs
 
-```
-pip install telethon aiohttp requests
-# Optional:
-pip install vosk          # offline speech-to-text
-```
+Start at [docs/README.md](docs/README.md): [gateway](docs/gateway.md) · [agents](docs/agents.md) · [memory layer](docs/memory-layer.md) · [autonomy](docs/autonomy.md) · [watchdog](docs/watchdog.md) · [voice](docs/voice-pipeline.md) · [briefing](docs/briefing.md) · [reminders](docs/reminders.md) · [job pipeline](docs/job-pipeline.md) · [NIM runbook](docs/NIM_RUNBOOK.md). `ZARA_CAPABILITIES.md` lists what is wired.
+
+## 🌐 The Zara family
+
+| Repo | What it is |
+|---|---|
+| **[Zara-Agent](https://github.com/Zara-Agent/Zara-Agent)** | The brain: gateway, agents, memory, Telegram and Discord (this repo) |
+| **[Zara-Desktop](https://github.com/Zara-Agent/Zara-Desktop)** | Linux desktop companion: glowing orb, voice, screen awareness, desktop skills |
+| **[Zara-Code](https://github.com/Zara-Agent/Zara-Code)** | Local-first terminal coding agent (Ink TUI plus a Python engine) |
+| **[zara-os](https://github.com/Zara-Agent/zara-os)** | React PWA front end for Zara |
+| **[Zara-Craft](https://github.com/Zara-Agent/Zara-Craft)** | A small browser voxel game with Zara as your companion |
+| **[Zara-Watchdog](https://github.com/Zara-Agent/Zara-Watchdog)** | Off-box uptime monitor on GitHub Actions that alerts you on Telegram |
+
+## 🔒 Security & privacy
+
+- **Owner-only.** She answers only chat IDs in `ALLOWED_CHAT_IDS` and the Discord owner. Treat the bot token like a password; if it leaks, revoke it in BotFather.
+- **Narrow shell.** `core/safe_exec.py` runs an allow-list of commands without a shell, locks the working directory, scrubs secrets from the environment and blocks risky forms like `find -exec`. Git writes and installs stay off unless you enable them.
+- **Gated memory.** The PII write gate stops sensitive data from being stored by accident; removed facts go on a deleted list.
+- **Opt-in autonomy.** Rate-limited; read [docs/autonomy.md](docs/autonomy.md) before turning it on.
+- This public copy had personal data, tokens, chat logs and memory databases removed. If you spot something that should not be here, please open an issue.
+
+## 📄 License
+
+[MIT](LICENSE)

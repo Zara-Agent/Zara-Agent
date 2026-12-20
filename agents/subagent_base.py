@@ -694,6 +694,19 @@ def _recent_conversation(gateway, limit: int) -> str:
         # long, so a tight max_chars here truncates away the real message
         # before _clean_turn_text can recover it. Trim AFTER cleaning.
         pairs = store.recent_turn_pairs(max_days=3, limit=limit, max_chars=900)
+        # Only the session still going: nothing from before a long silence
+        # or a /reset, and nothing a stranger posted to the public game chat.
+        if hasattr(store, "recent_turn_triples"):
+            import time as _time
+            from core.config import ALLOWED_CHAT_IDS
+            from gateway.gateway import _load_session_modes, _session_gap_s
+            from memory_layer.sessions import drop_untrusted, live_rows
+            rows = store.recent_turn_triples(max_days=3, limit=limit, max_chars=900)
+            owner = str(ALLOWED_CHAT_IDS[0]) if ALLOWED_CHAT_IDS else ""
+            floor = float((_load_session_modes().get(owner) or {}).get("reset_at") or 0.0)
+            rows = live_rows(drop_untrusted(store, rows), now=_time.time(),
+                             gap_s=_session_gap_s(), floor=floor)
+            pairs = [(r[0], r[1]) for r in rows]
     except Exception as e:
         logger.warning("delegation brief: could not read recent turns: %s", e)
         return ""

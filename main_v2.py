@@ -637,7 +637,7 @@ async def run():
     client_kwargs = dict(
         api_id=TELETHON_API_ID,
         api_hash=TELETHON_API_HASH,
-        connection_retries=0,
+        connection_retries=5,
         retry_delay=10,
         timeout=30,
         connection=ConnectionTcpAbridged,

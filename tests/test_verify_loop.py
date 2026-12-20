@@ -12,8 +12,12 @@ Run:  python tests/test_verify_loop.py
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from pathlib import Path
+
+# Ensure the claude_code backend is not used during tests
+os.environ["ZARA_CODER_BACKEND"] = ""
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 

@@ -62,6 +62,7 @@ _COOLING_TAIL = 2      # how many cooling endpoints a request may still try as a
 _DEFAULT_MODEL_MAP = {
     "nvidia/nemotron-3-super-120b-a12b": "nemotron-3-super",
     "nvidia/nemotron-3-ultra-550b-a55b": "nemotron-3-ultra",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b": "nemotron-3.5-super-vl",
 }
 
 

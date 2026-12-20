@@ -3443,8 +3443,12 @@ async def api_zara_game(request: web.Request) -> web.Response:
                 # the content: it gets replayed as history and she parrots the
                 # tag into her replies (incl. on Discord). Her game awareness
                 # comes from the standing persona fact in build_system_prompt.
-                store.append_turn(day, ts, "user", msg)
-                store.append_turn(day, ts, "assistant", reply)
+                # Anyone who knows the public URL can send this, so both rows are
+                # marked untrusted: the session notes leave them out.
+                store.append_turn(day, ts, "user", msg,
+                                  source_class="external_tool")
+                store.append_turn(day, ts, "assistant", reply,
+                                  source_class="external_tool")
         except Exception:
             pass
 

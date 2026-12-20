@@ -45,6 +45,36 @@ _STAMP_PATH = Path.home() / ".agent_data" / "autonomy_last_action"
 _LOG_PATH = Path.home() / ".agent_data" / "autonomy_log.jsonl"
 _REPORTS_DIR = Path.home() / "storage" / "vault" / "Zara"
 
+# Report size limits and markdown validation
+_MAX_REPORT_BODY = 4096  # 4 KB — allows detailed reports; keeps vault files small
+_MIN_REPORT_BODY = 50    # must have meaningful content (prevents empty/minimal reports)
+
+
+def _truncate_and_validate_markdown(body: str, max_chars: int = _MAX_REPORT_BODY) -> str:
+    """Truncate body to max_chars and do light markdown validation.
+
+    - Truncates at last newline before max_chars, adds "..." if truncated.
+    - Ensures fenced code blocks are closed (``` count must be even).
+    - Warns on unbalanced brackets (links/images).
+    """
+    body = (body or "").strip()
+    if len(body) > max_chars:
+        # Leave room for "\n..." (4 chars) + possible fence closure
+        truncate_at = max_chars - 10
+        body = body[:truncate_at].rsplit("\n", 1)[0] + "\n..."
+    # Ensure fenced code blocks are closed
+    open_fences = body.count("```")
+    if open_fences % 2:
+        body += "\n```"
+    # Final safety truncate
+    if len(body) > max_chars:
+        body = body[:max_chars - 4] + "\n..."
+    # Warn on unbalanced brackets
+    if body.count("[") != body.count("]"):
+        logger.warning("markdown validation: unbalanced brackets in body (links/images may break)")
+    return body
+
+
 # With proactive off she still works, but only with these: reading, research
 # and her own notes. No tool here can message anyone or change anything else.
 QUIET_TOOLS = frozenset({
@@ -310,9 +340,17 @@ def save_report(title: str, body: str, extras: Optional[dict] = None) -> str:
     result behind it the report is refused, because anything in it was made up,
     and a run with failed tools says so at the top."""
     title = (title or "").strip()[:120]
-    body = (body or "").strip()
-    if not title or not body:
-        return "[error] a report needs a title and a body"
+    body = _truncate_and_validate_markdown(body)
+    if not title:
+        return "[error] a report needs a title"
+    if not body:
+        return "[error] a report needs a body"
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60] or "report"
+    # Min body length only enforced for unattended runs (with tool_allowlist).
+    # Chat reports and advice-only are not gated by this.
+    if extras and "tool_allowlist" in extras and len(body) < _MIN_REPORT_BODY:
+        return (f"[refused] report body is only {len(body)} character(s); it needs at least "
+                f"{_MIN_REPORT_BODY} meaningful characters before save_report will accept it.")
     if extras and extras.get("advice_only"):
         # Coaching has no facts to check, so it says so instead.
         body = f"> Coaching notes from Zara. Nothing here was checked.\n\n{body}"
@@ -324,9 +362,12 @@ def save_report(title: str, body: str, extras: Optional[dict] = None) -> str:
         if missing:
             return (f"[refused] the data says {', '.join(missing)} and your report "
                     "doesn't. Use only the numbers in the tool result.")
+        # No placeholders. A "Report in progress" note counted as the finished
+        # report, so a run that then returned nothing left an empty file and
+        # skipped the save retry (2026-12-07).
         if not extras.get("tools_ok"):
-            return ("[refused] no tool returned anything in this run, so there is "
-                    "nothing real to report. Say you couldn't check it, and stop.")
+            return ("[refused] no tool has returned anything yet in this run. Call "
+                    "your research tools first, then save the real report once.")
         from core.report_check import OWN_HEADING, check_report
         problems = check_report(body, extras.get("evidence", ""), extras.get("failed_args"))
         if problems:
@@ -349,7 +390,6 @@ def save_report(title: str, body: str, extras: Optional[dict] = None) -> str:
         body += f"\n\n---\nWhat actually ran:\n{ran}"
         if extras.get("verified"):
             body += f"\n\nFrom the data, worked out by code:\n{extras['verified']}"
-    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60] or "report"
     _REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     path = _REPORTS_DIR / f"{datetime.now():%Y-%m-%d-%H%M}-{slug}.md"
     path.write_text(f"# {title}\n\n{body}\n", encoding="utf-8")

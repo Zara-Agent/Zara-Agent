@@ -167,6 +167,28 @@ def test_empty_choices_does_not_crash():
     assert S.nim_to_ollama({}, "m", 0)["message"]["content"] == ""
 
 
+def test_reasoning_content_fallback_when_content_empty():
+    """Nemotron models sometimes put answer in reasoning_content, not content."""
+    data = {"choices": [{"message": {"content": "",
+                                     "reasoning_content": "Hey Owner!"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 3}}
+    out = S.nim_to_ollama(data, "nvidia/nemotron-3-ultra-550b-a55b", 5_000_000)
+    assert out["message"]["content"] == "Hey Owner!"
+    assert out["done"] is True
+
+
+def test_reasoning_fallback_when_reasoning_content_empty():
+    """Some models use 'reasoning' instead of 'reasoning_content'."""
+    data = {"choices": [{"message": {"content": "",
+                                     "reasoning": "Hey Owner!"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 3}}
+    out = S.nim_to_ollama(data, "nvidia/nemotron-3-ultra-550b-a55b", 5_000_000)
+    assert out["message"]["content"] == "Hey Owner!"
+    assert out["done"] is True
+
+
 # --- failover behaviour (mocked upstreams) ---------------------------------
 
 class _FakeRequest:

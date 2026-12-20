@@ -28,12 +28,13 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 from .registry import SkillRegistry
-from .session import Session
+from .session import Session, _drop_pet_names
 from .skill import Skill, CallContext
 from .mutation import MutationLog
 from .agent_loop import (
@@ -43,6 +44,78 @@ from .agent_loop import (
 
 
 logger = logging.getLogger(__name__)
+
+
+# --- save_report pre-save validation (module-level for testability) ---
+
+_MIN_MEANINGFUL_CHARS = 50
+_MAX_TITLE_LEN = 120
+_MAX_BODY_RAW = 50000
+_MAX_BODY_PREPARED = 4000
+
+
+def _meaningful_chars(text: str) -> str:
+    """Strip markdown/whitespace punctuation, keep alphanum."""
+    return re.sub(r"[#*_\-\[\]()>`\s]", "", text or "")
+
+
+def validate_report_title(title: str) -> tuple[str, str | None]:
+    """Validate/fix title. Returns (fixed_title, error_or_None)."""
+    title = (title or "").strip()
+    if not title:
+        return "", "report title is empty; provide a non-empty title"
+    if len(title) > _MAX_TITLE_LEN:
+        title = title[:117].rsplit(" ", 1)[0] + "..."
+        logger.warning("save_report_fn: title truncated to %d chars", _MAX_TITLE_LEN)
+    return title, None
+
+
+def validate_report_body(body: str) -> tuple[str, str | None]:
+    """Validate/fix body. Returns (fixed_body, error_or_None).
+    Fixes: truncates oversize, closes fences, balances brackets.
+    Refuses: empty, <50 meaningful chars, invalid UTF-8."""
+    body = body or ""
+    # Meaningful content check
+    meaningful = _meaningful_chars(body)
+    if len(meaningful) < _MIN_MEANINGFUL_CHARS:
+        return "", f"report body too short; need at least {_MIN_MEANINGFUL_CHARS} meaningful characters"
+    # Aggressive truncate if wildly oversized (before UTF-8 check)
+    if len(body) > _MAX_BODY_RAW:
+        logger.warning("save_report_fn: body exceeds %d chars (%d), truncating aggressively",
+                       _MAX_BODY_RAW, len(body))
+        body = body[:_MAX_BODY_PREPARED]
+    # UTF-8
+    try:
+        body.encode("utf-8")
+    except UnicodeEncodeError as e:
+        return "", f"report body contains invalid UTF-8; fix encoding before saving"
+    return body, None
+
+
+def prepare_report_body(body: str) -> str:
+    """Final preparation: truncate to 4000 at line boundary, close fences, balance brackets."""
+    body = (body or "").strip()
+    # Size: truncate at last complete line before 4000, append "..."
+    if len(body) > _MAX_BODY_PREPARED:
+        body = body[:3997].rsplit("\n", 1)[0] + "\n..."
+    # Markdown: ensure fenced code blocks closed (even count of ```)
+    open_fences = body.count("```")
+    if open_fences % 2:
+        body += "\n```"
+    # Brackets: balance [] for links/images
+    open_brackets = body.count("[")
+    close_brackets = body.count("]")
+    if open_brackets != close_brackets:
+        if open_brackets > close_brackets:
+            body += "]" * (open_brackets - close_brackets)
+        else:
+            # Remove trailing unmatched ]
+            while body.count("]") > body.count("["):
+                idx = body.rfind("]")
+                if idx == -1:
+                    break
+                body = body[:idx] + body[idx + 1:]
+    return body
 
 
 # Agent tokens the delegation guard can auto-fire when gemma claims a
@@ -456,12 +529,16 @@ def _thinking_models() -> set:
     models from returning an empty content field (2026-07-03). kimi-k3 is the
     exception because its tool calling collapses without it.
 
+    Nemotron models (nvidia/nemotron-*) on Ollama cloud ARE thinking models
+    and need think=true. The NIM endpoint (anthropic_shim) handles them
+    separately and does not use this function.
+
     Read from the env each call so it is tunable without a code edit:
     ZARA_THINKING_MODELS, comma-separated. Set it empty to restore the old
     global-False behaviour.
     """
     import os as _o
-    raw = _o.environ.get("ZARA_THINKING_MODELS", "moonshotai/kimi-k3")
+    raw = _o.environ.get("ZARA_THINKING_MODELS", "moonshotai/kimi-k3,nvidia/nemotron-3-ultra-550b-a55b,nvidia/nemotron-3-super-120b-a12b,nvidia/nemotron-3.5-super-vl-120b-a12b")
     return {m.strip() for m in raw.split(",") if m.strip()}
 
 
@@ -651,7 +728,8 @@ async def ollama_llm(url: str, *,
                                     raise aiohttp.ClientError(
                                         "ollama error body: " + _pool.redact(str(d["error"])))
                                 m = d.get("message") or {}
-                                c = m.get("content")
+                                # Handle both content and thinking fields for streaming
+                                c = m.get("content") or m.get("thinking") or m.get("reasoning_content")
                                 if c:
                                     acc.append(c)
                                     if cb is not None:
@@ -665,8 +743,13 @@ async def ollama_llm(url: str, *,
                                 break
                 if track:
                     _pool.ok(ep)
+                # Some thinking models (nemotron, etc.) put the answer in
+                # message.thinking and leave content empty when think=true.
+                # Fall back to thinking if content is empty.
+                final_msg = final.get("message", {}) or {}
+                content = "".join(acc) or final_msg.get("content", "") or final_msg.get("thinking", "") or final_msg.get("reasoning_content", "")
                 return {
-                    "message": {"content": "".join(acc), "tool_calls": tool_calls},
+                    "message": {"content": content, "tool_calls": tool_calls},
                     "prompt_eval_count": final.get("prompt_eval_count", 0),
                     "eval_count": final.get("eval_count", 0),
                     "total_duration": final.get("total_duration", 0),
@@ -785,8 +868,12 @@ async def ollama_llm(url: str, *,
                 data = await _post_stream(fallback_model, degraded, on_token, local_only=True)
                 used = fallback_model
             msg = data.get("message", {})
+            # Some thinking models (nemotron, etc.) put the answer in
+            # message.thinking and leave content empty when think=true.
+            # Fall back to thinking if content is empty.
+            content = msg.get("content", "") or msg.get("thinking", "") or msg.get("reasoning_content", "")
             return LLMResponse(
-                content=msg.get("content", ""),
+                content=content,
                 tool_calls_raw=msg.get("tool_calls", []) or [],
                 model=used,
                 prompt_tokens=data.get("prompt_eval_count", 0),
@@ -838,8 +925,12 @@ async def ollama_llm(url: str, *,
             data = await _post(fallback_model, degraded, local_only=True)
             used = fallback_model
         msg = data.get("message", {})
+        # Some thinking models (nemotron, etc.) put the answer in
+        # message.thinking and leave content empty when think=true.
+        # Fall back to thinking if content is empty.
+        content = msg.get("content", "") or msg.get("thinking", "") or msg.get("reasoning_content", "")
         return LLMResponse(
-            content=msg.get("content", ""),
+            content=content,
             tool_calls_raw=msg.get("tool_calls", []) or [],
             model=used,
             prompt_tokens=data.get("prompt_eval_count", 0),
@@ -2075,24 +2166,28 @@ def _builtin_skills() -> list[Skill]:
         from core.report_check import check_report, sceptic_check
         extras = ctx.extras if ctx else None
 
-        # Helper: truncate body to <= 4 KB and run a light markdown lint
-        def _prepare_body(body: str) -> str:
-            body = (body or "").strip()
-            if len(body) > 4096:
-                body = body[:4093].rsplit("\n", 1)[0] + "\n..."
-            # Light markdown validation: ensure no unclosed fences, balanced brackets
-            open_fences = body.count("```")
-            if open_fences % 2:
-                body += "\n```"  # close dangling fence
-            # Count [ and ] for links/images - if unbalanced, warn but don't block
-            if body.count("[") != body.count("]"):
-                logger.warning("save_report_fn: unbalanced brackets in body (links/images may break)")
-            return body
+        title_raw = (args.get("title", "") or "").strip()
+        body_raw = args.get("body", "") or ""
+
+        # --- PRE-SAVE VALIDATION (auto-fix where possible, refuse if unfixable) ---
+        # These mirror the prompt's PRE-SAVE VALIDATION section so jobs can't fail
+        # due to the model ignoring the instructions.
+        title_prepared, title_err = validate_report_title(title_raw)
+        if title_err:
+            logger.warning("save_report_fn: refused — %s", title_err)
+            return f"[refused] {title_err}"
+
+        body_validated, body_err = validate_report_body(body_raw)
+        if body_err:
+            logger.warning("save_report_fn: refused — %s", body_err)
+            return f"[refused] {body_err}"
+
+        body_prepared = prepare_report_body(body_validated)
 
         if extras and "tool_allowlist" in extras and ctx.gateway is not None:
             # The code check runs inside save_report; the sceptic costs a model
             # call, so only a report that would otherwise save gets one.
-            body = _prepare_body(args["body"])
+            body = body_prepared
             clean = not check_report(body, extras.get("evidence", ""),
                                      extras.get("failed_args"))
             if clean and extras.get("tools_ok") and not extras.get("refuse_report"):
@@ -2118,7 +2213,7 @@ def _builtin_skills() -> list[Skill]:
                             f"{listed}\nRemove these or quote what the tools actually returned.")
 
         # Try save_report first
-        result = save_report(args["title"], _prepare_body(args["body"]), extras)
+        result = save_report(title_prepared, body_prepared, extras)
 
         # If refused (and not an error), fall back to save_to_inbox (Notion)
         if result.startswith("[refused]") and ctx and ctx.gateway:
@@ -2127,8 +2222,8 @@ def _builtin_skills() -> list[Skill]:
                 skill = ctx.gateway.registry.get("save_to_inbox")
                 if skill:
                     fallback = await skill.call({
-                        "title": f"{args['title']} (fallback from vault refusal)",
-                        "content": f"> **Refused by save_report:** {result}\n\n{_prepare_body(args['body'])}",
+                        "title": f"{title_prepared} (fallback from vault refusal)",
+                        "content": f"> **Refused by save_report:** {result}\n\n{body_prepared}",
                     }, ctx=CallContext(gateway=ctx.gateway, session=ctx.session, chat_id=ctx.chat_id))
                     return f"[fallback to Notion] {fallback}"
             except Exception as e:
@@ -3295,7 +3390,24 @@ def _builtin_skills() -> list[Skill]:
 # _rehydrate_session; these three did not. Persist them alongside the agent
 # data so they survive too.
 
-_MODE_KEYS = ("persona_mode", "girl_chat", "voice_mode", "mode", "fast_mode", "active_persona")
+_MODE_KEYS = ("persona_mode", "girl_chat", "voice_mode", "mode", "fast_mode", "active_persona",
+              "reset_at")
+
+
+def _session_gap_s() -> float:
+    from core.config import ZARA_SESSION_GAP_HOURS
+    return ZARA_SESSION_GAP_HOURS * 3600.0
+
+
+def _is_owner_chat(chat_id) -> bool:
+    """Owner's own chat (the first allowed id; web, CLI, Discord and the game
+    all use it). The store has no per-chat column, so rolling a session over
+    and the session notes are for this chat only, never Sam or a group."""
+    try:
+        from core.config import ALLOWED_CHAT_IDS
+        return bool(ALLOWED_CHAT_IDS) and int(chat_id) == int(ALLOWED_CHAT_IDS[0])
+    except Exception:
+        return False
 
 
 def _mode_store_path() -> str:
@@ -3343,9 +3455,14 @@ def _save_session_modes(session) -> None:
         path = _mode_store_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         data = _load_session_modes()
-        data[str(session.chat_id)] = {
-            k: getattr(session, k, None) for k in _MODE_KEYS
-        }
+        entry = {k: getattr(session, k, None) for k in _MODE_KEYS}
+        # A reset recorded by another process must survive this save.
+        try:
+            prev = float((data.get(str(session.chat_id)) or {}).get("reset_at") or 0.0)
+            entry["reset_at"] = max(prev, float(entry.get("reset_at") or 0.0))
+        except (TypeError, ValueError):
+            pass
+        data[str(session.chat_id)] = entry
         tmp = path + ".tmp"
         with open(tmp, "w") as fh:
             json.dump(data, fh, indent=2)
@@ -3641,7 +3758,7 @@ class Gateway:
             for job in jobs:
                 registry.add(job)
             logger.info(f"start_cron: seeded {len(jobs)} default jobs into {path}")
-        else:
+        elif seed_defaults and len(registry) > 0:
             # additive: a code update may ship NEW default jobs; register
             # any whose name is missing, leave operator customisations alone
             existing = {j.name for j in registry.all()}
@@ -3662,6 +3779,9 @@ class Gateway:
             logger.info(
                 f"start_cron: using {len(registry)} existing job(s) from {path}"
             )
+        else:
+            # seed_defaults=False on an empty db: leave it empty, no seeding
+            logger.info(f"start_cron: seed_defaults=False and db empty, leaving registry empty")
 
         # Keep .memory/bootstrap/cronjobs.md honest. It is injected into Zara's
         # prompt, and hand-maintained it drifted for two months (3 invented jobs,
@@ -3766,7 +3886,21 @@ class Gateway:
         with raw user_text — the 2026-07-03 'teamwork didn't work' bug.)"""
         rows = []
         try:
-            if self.memory is not None and chat_id:
+            live = self.sessions.get(int(chat_id)) if chat_id else None
+            if live is not None:
+                # The live buffer already holds only the current session, and
+                # the message being delegated is its last turn: leave that out.
+                for t in live.recent_turns():
+                    if t.synthetic or t.girl_chat:
+                        continue
+                    if t.user_text == user_text and not t.assistant_text:
+                        continue
+                    if t.user_text:
+                        rows.append({"role": "user", "content": t.user_text})
+                    if t.assistant_text:
+                        rows.append({"role": "assistant", "content": t.assistant_text})
+                rows = rows[-8:]
+            elif self.memory is not None and chat_id:
                 rows = self.memory.get(int(chat_id), 8) or []
         except Exception:
             rows = []
@@ -3801,6 +3935,107 @@ class Gateway:
         # their next message instead of on their next restart.
         _apply_saved_modes(s)
         return s
+
+    def session_for_message(self, chat_id: int) -> Session:
+        """``session_for``, for a message that has just come in: first ends the
+        session if Owner has been silent past the gap, then attaches the notes
+        on finished sessions."""
+        s = self.session_for(chat_id)
+        if not _is_owner_chat(chat_id):
+            s.system_extras.pop("earlier_sessions", None)
+            return s
+        try:
+            tail, last_said = self._end_quiet_session(s)
+            note = ""
+            if self.memory_store is not None and not s.girl_chat:
+                from memory_layer.sessions import summary_note, is_covered
+                note = summary_note(self.memory_store.base_dir)
+                if tail and last_said and not is_covered(self.memory_store.base_dir, last_said):
+                    # No note yet (the job runs every 5 minutes, and short chats
+                    # get none): carry the last exchange so a reply to it makes sense.
+                    note = (note + "\n" if note else "") + (
+                        "The last exchange before the gap, not yet written up: " + tail)
+            if note:
+                s.set_extra("earlier_sessions", note)
+            else:
+                s.system_extras.pop("earlier_sessions", None)
+        except Exception:
+            logger.exception("session rollover failed for %s", chat_id)
+        return s
+
+    def _end_quiet_session(self, session: Session) -> tuple[str, float]:
+        """Empty a buffer that has gone stale and reload whatever is current,
+        which includes a conversation just held on another app. Returns the
+        last exchange of the session just ended and when Owner last spoke in
+        it, or ("", 0.0)."""
+        from memory_layer.sessions import REPLY_WINDOW_S
+        turns = session.recent_turns()
+        # Prompts the bot made up (Discord check-ins) are not him speaking.
+        said = [t.user_ts for t in turns if t.user_text and not t.synthetic]
+        last = max(said, default=0.0)
+        if said and not last:
+            return "", 0.0  # no timestamps to judge by
+        gap = _session_gap_s()
+        now = time.time()
+        quiet = bool(gap) and now - last > gap
+        reset = bool(session.reset_at) and last <= session.reset_at
+        if turns and not quiet and not reset:
+            return "", 0.0
+        tail = ""
+        if quiet and not reset and last:
+            said_turns = [t for t in turns
+                          if t.user_text and not t.synthetic and not t.girl_chat][-1:]
+            if said_turns:
+                t = said_turns[0]
+                tail = _drop_pet_names(" / ".join(x for x in (
+                    "Owner: " + " ".join(t.user_text.split())[:160],
+                    "Zara: " + " ".join((t.assistant_text or "").split())[:160]
+                    if t.assistant_text else "") if x))
+        # note_assistant() turns (user_ts 0) that arrived by themselves since.
+        after = max(last + REPLY_WINDOW_S if last else 0.0, session.reset_at or 0.0)
+        notes = [t for t in turns
+                 if not t.user_text and not t.user_ts and t.assistant_ts > after
+                 and (not gap or now - t.assistant_ts <= gap)]
+        # Check-ins the bot made up (and Zara's message in them) are not in the
+        # store, and a reply to one needs it, so recent ones stay.
+        floor = session.reset_at or 0.0
+        carry = [t for t in turns
+                 if t.synthetic and t.user_ts > floor
+                 and (not gap or now - t.user_ts <= gap)]
+        session.start_over()
+        self._rehydrate_session(session)
+        # The store also holds the same completion as a report row, which the
+        # reload may already have brought back. Don't show it twice.
+        loaded = [t.assistant_ts for t in session.recent_turns()
+                  if not t.user_text and t.assistant_ts]
+        notes = [n for n in notes
+                 if not any(abs(n.assistant_ts - ts) <= 120.0 for ts in loaded)]
+        session.append_turns(sorted(
+            carry + notes, key=lambda t: t.user_ts or t.assistant_ts))
+        return tail, last
+
+    def new_session(self, chat_id: int) -> None:
+        """/reset and "New chat": nothing said before this is loaded again, here
+        or in the other processes (the time is saved with the sticky modes)."""
+        s = self.session_for(chat_id)
+        s.reset_at = time.time()
+        _save_session_modes(s)
+        self.sessions.pop(chat_id, None)
+
+    def summarise_closed_sessions(self) -> int:
+        """Notes for sessions that have finished. Called by cron off the event
+        loop, hence its own store connection."""
+        if self.memory_store is None:
+            return 0
+        from memory_layer.sessions import summarise_closed
+        from memory_layer.store import Store
+        floors = [float(v.get("reset_at") or 0.0)
+                  for v in _load_session_modes().values() if isinstance(v, dict)]
+        store = Store(base_dir=self.memory_store.base_dir)
+        try:
+            return summarise_closed(store, gap_s=_session_gap_s(), floors=floors)
+        finally:
+            store.close()
 
     def _rehydrate_session(self, session: Session) -> None:
         """On cold session creation (first message after a restart),
@@ -3839,6 +4074,15 @@ class Gateway:
                 pairs = store.recent_turn_triples(max_days=10, limit=limit,
                                                   max_chars=400,
                                                   scrub_roleplay=scrub_roleplay)
+                # Only the session still going on: nothing from before a long
+                # silence, or from before a /reset.
+                from memory_layer.sessions import live_rows, drop_untrusted
+                try:
+                    pairs = drop_untrusted(store, pairs)
+                except Exception:
+                    pass   # keep what was loaded rather than load nothing
+                pairs = live_rows(pairs, now=time.time(), gap_s=_session_gap_s(),
+                                  floor=float(_saved.get("reset_at") or 0.0))
             else:
                 pairs = store.recent_turn_pairs(max_days=10, limit=limit, max_chars=400)  # 2026-07-28: widened so the window reaches past the qwen3-4b day
             if pairs:
@@ -4071,7 +4315,8 @@ class Gateway:
         to show live progress.  If ``None``, the loop skips the
         pushes (used in tests).
         """
-        session = self.session_for(chat_id)
+        turn_started = time.time()
+        session = self.session_for_message(chat_id)
         # ---- heal_gate: a bare y/n on a pending zara-healer ask ----
         # Consumed BEFORE the turn begins: no memory write, no history
         # entry, no model call. The healer (its own service) picks up the
@@ -4279,6 +4524,15 @@ class Gateway:
         #
         # girl_chat = "just talk to me" — skip delegation + memory-enforce
         # + write-gate (already skipped in pre_engine).
+        # A /reset that landed while this turn ran: it must not be stored, or
+        # the next session reloads the very exchange he reset away from.
+        try:
+            _reset_mid = (
+                self.sessions.get(chat_id) is not session
+                or float((_load_session_modes().get(str(chat_id)) or {})
+                         .get("reset_at") or 0.0) >= turn_started)
+        except Exception:
+            _reset_mid = False
         try:
             await apply_async_guards(
                 gateway=self,

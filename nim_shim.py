@@ -51,6 +51,7 @@ import base64
 import json
 import logging
 import os
+import weakref
 import re
 import time
 from typing import Any
@@ -523,6 +524,70 @@ _OPTION_MAP = {
 }
 
 
+# 2026-12-06: the gateway/agents ship tools as a text <tools> block in the system
+# prompt and expect a <tool_call> fence back. NIM now swallows that fence when the
+# request has no native `tools` (blank content, finish=stop -> "blank reply from
+# the model", 0 tool calls). Lift the specs out of the block and send them
+# natively; the gateway already converts native tool_calls back to fence text
+# (gateway.agent_loop._render_tool_calls_as_text). Off: NIM_TEXT_TOOLS_NATIVE=0.
+_TOOLS_BLOCK_RE = re.compile(r"<tools>\s*(.*?)\s*</tools>", re.S)
+
+
+_DROPPED_TOOL_NAMES: set = set()
+
+
+_CAPPED_SEEN: set = set()
+
+
+def _text_tool_specs(body: dict) -> list:
+    if os.environ.get("NIM_TEXT_TOOLS_NATIVE", "1") == "0" or body.get("tools"):
+        return []
+    specs: list = []
+    seen: set = set()
+    for m in body.get("messages") or []:
+        if not isinstance(m, dict) or m.get("role") != "system":
+            continue
+        txt = m.get("content")
+        if not isinstance(txt, str) or "<tools>" not in txt:
+            continue
+        for blk in _TOOLS_BLOCK_RE.findall(txt):
+            for line in blk.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    spec = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                nm = spec.get("name") if isinstance(spec, dict) else None
+                if (isinstance(nm, str) and nm not in seen and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", nm)
+                        and nm not in _DROPPED_TOOL_NAMES and len(_DROPPED_TOOL_NAMES) < 200):
+                    _DROPPED_TOOL_NAMES.add(nm)
+                    LOG.warning("text tools: %r has an invalid name, not sent natively", nm[:80])
+                if not isinstance(nm, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", nm) or nm in seen:
+                    continue            # NIM 400s the WHOLE request on a bad/duplicate tool
+                seen.add(nm)
+                prm = spec.get("parameters")
+                desc = spec.get("description")
+                specs.append({"type": "function", "function": {
+                    "name": nm,
+                    "description": desc if isinstance(desc, str) else "",
+                    "parameters": prm if isinstance(prm, dict) and prm
+                    else {"type": "object", "properties": {}}}})
+    try:
+        cap = max(1, int(os.environ.get("NIM_TEXT_TOOLS_MAX", "128")))
+    except ValueError:
+        cap = 128
+    if len(specs) > cap:
+        # the rest stay text fences, which NIM swallows (blank replies): say which, once per set
+        dropped = tuple(s["function"]["name"] for s in specs[cap:])
+        if dropped not in _CAPPED_SEEN and len(_CAPPED_SEEN) < 50:
+            _CAPPED_SEEN.add(dropped)
+            LOG.warning("text tools: %d specs, only the first %d go native; text-only (calls may come "
+                        "back blank): %s", len(specs), cap, ", ".join(dropped[:20]))
+    return specs[:cap]
+
+
 def ollama_to_nim(body: dict, nim_model: str) -> dict:
     payload: dict[str, Any] = {
         "model": nim_model,
@@ -549,6 +614,10 @@ def ollama_to_nim(body: dict, nim_model: str) -> dict:
 
     if body.get("tools"):
         payload["tools"] = body["tools"]
+    else:
+        _specs = _text_tool_specs(body)
+        if _specs:
+            payload["tools"] = _specs
 
     # LOAD-BEARING. Zara sends think:false because thinking models otherwise
     # bury the answer. Verified 2026-08-16: without this the nemotrons emit
@@ -567,18 +636,30 @@ def ollama_to_nim(body: dict, nim_model: str) -> dict:
 _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.S | re.I)
 
 
+
+
 def _strip_thinking(text: str) -> str:
     """Belt and braces alongside chat_template_kwargs: some models emit
-    <think> blocks inline regardless. Leaving them in poisons the Hermes
+     blocks inline regardless. Leaving them in poisons the Hermes
     tool-call parser and leaks reasoning into Telegram."""
-    if not text or "<think>" not in text.lower():
-        return text
+    if not text:
+        return ""
+    # Only strip when there is an actual <think>...</think> block
+    # never just because the reply contains the word "think"
+    # (2026-12-12: that was eating legitimate answers like
+    #  I think the answer is 42).
+    if "<think>" not in text.lower():
+        return text.strip() if text.strip() else ""
     cleaned = _THINK_RE.sub("", text)
     low = cleaned.lower()
-    if "<think>" in low:   # unterminated → everything after is reasoning
+    if "<think>" in low:   # unterminated -> everything after is reasoning
         cleaned = cleaned[:low.index("<think>")]
     return cleaned.strip()
 
+_META_RE = re.compile(
+    r"\s*(the user|user (is|wants|says|asked)|we (need|should|must)|i (need|should|must) "
+    r"(to )?(respond|reply|answer|output)|let me|let's|okay,? (so|the|let)|ok,? so|"
+    r"first,|so the (user|answer)|now,? (i|we)|the assistant|as zara,? i should)", re.I)
 
 _TC_RE = re.compile(r"<tool_call>.*?</tool_call>", re.S | re.I)
 
@@ -618,20 +699,38 @@ def nim_to_ollama(data: dict, model: str, elapsed_ns: int) -> dict:
     choices = data.get("choices") or []
     msg = (choices[0].get("message") or {}) if choices else {}
     usage = data.get("usage") or {}
-    if not _strip_thinking(msg.get("content") or "") and not msg.get("tool_calls"):
-        # A reply with no text and no tool call. Usually a model that answered
-        # only in reasoning_content (mistral-large as a lifeboat, 2026-11-10).
+    # Build content via the same fallback chain the gateway uses:
+    # stripped content -> thinking -> reasoning_content -> reasoning -> salvaged tool calls
+    # This ensures thinking models (nemotron, mistral-large) don't produce blank replies.
+    content = (_strip_thinking(msg.get("content") or "")
+               or msg.get("thinking", "")
+               or (msg.get("reasoning_content") or msg.get("reasoning") or "")
+               or _salvage_tool_calls((msg.get("content") or "") + "\n"
+                                      + (msg.get("reasoning_content") or "") + "\n"
+                                      + (msg.get("thinking") or "")))
+    # _raw_blank should reflect whether the FINAL content is empty (after fallback),
+    # not the original content. Otherwise nemotron/mistral answers in reasoning_content
+    # are wrongly flagged as blank and trigger spurious failover.
+    # 2026-12-20: never stitch reasoning onto a reply. The 12-16 stitch leaked
+    # real chain-of-thought ("I got the directory listing. Now I need to...")
+    # into Telegram and Discord. Hidden reasoning is only logged.
+    _rc = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+    _own = _strip_thinking(msg.get("content") or "")
+    if _rc and _own:
+        LOG.info("reply-split %s: content=%d reasoning=%d dropped; tail=%r head=%r",
+                 model, len(_own), len(_rc), _own[-40:], _rc[:90])
+    raw_blank = (not content.strip() and not msg.get("tool_calls"))
+    if raw_blank:
         LOG.warning("blank reply from %s: finish=%s reasoning_chars=%d usage=%s", model,
                     (choices[0].get("finish_reason") if choices else None),
                     len(msg.get("reasoning_content") or msg.get("reasoning") or ""), usage)
     return {
+        "_raw_blank": raw_blank,
         "model": model,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "message": {
             "role": "assistant",
-            "content": (_strip_thinking(msg.get("content") or "")
-                        or _salvage_tool_calls((msg.get("content") or "") + "\n"
-                                               + (msg.get("reasoning_content") or ""))),
+            "content": content,
             "tool_calls": _norm_tool_calls(msg.get("tool_calls") or []),
         },
         "done": True,
@@ -678,7 +777,52 @@ def _classify_error_body(detail: str, default: int = 502) -> int:
 
 
 async def _call_nim(body: dict, model: str, timeout_s: int) -> dict:
-    """Non-streaming NIM call. Returns an Ollama-shaped dict."""
+    """Non-streaming NIM call with ONE retry when the model returns no answer.
+
+    2026-12-06: nemotron-ultra sometimes reasons ("I'll use list_dir") and then
+    stops with finish=stop: no content, no tool_calls. The old fallback showed
+    that reasoning to the user as the reply. Retry once with thinking off, which
+    produces the real tool call / answer. NIM_BLANK_RETRY=0 disables.
+
+    2026-12-14: nemotron models ARE in _thinking_models (called with think=true).
+    If they return blank (content stripped to empty, no reasoning_content), retry
+    once with think=false before failing over. The 2026-12-07 comment claiming
+    they were "already think=false" was incorrect — they are called with think=true."""
+    res = await _call_nim_once(body, model, timeout_s)
+    if (res.pop("_raw_blank", False) and os.environ.get("NIM_BLANK_RETRY", "1") != "0"
+            and "mistral" not in model.lower()):   # mistral answers only in reasoning_content
+        # Nemotron models are called with think=true (they're in _thinking_models).
+        # Retry once with think=false: a blank think=true reply often means the
+        # model put everything in reasoning_content which was empty. With
+        # think=false it returns the answer in content directly.
+        if model.startswith("nvidia/nemotron-"):
+            LOG.warning("blank reply from nemotron %s (called with think=true) — retrying with think=false", model)
+            body2 = dict(body)
+            body2["think"] = False
+            try:
+                res2 = await _call_nim_once(body2, model, min(timeout_s, 40))
+            except Exception:  # noqa: BLE001
+                raise UpstreamFailure("nim", model, 502, "blank reply with think=false")
+            if not res2.pop("_raw_blank", False):
+                LOG.warning("nemotron %s answered with think=false after blank think=true", model)
+                return res2
+            raise UpstreamFailure("nim", model, 502, "blank reply after retry")
+        LOG.warning("blank reply from %s: retrying once with thinking off", model)
+        body2 = dict(body)
+        body2["think"] = False   # never turn thinking ON: it leaks chain-of-thought into content
+        try:
+            res2 = await _call_nim_once(body2, model, min(timeout_s, 40))
+        except Exception:  # noqa: BLE001
+            return res
+        if not res2.pop("_raw_blank", False):
+            return res2
+        # If the retry also returned blank, fail over instead of returning blank
+        raise UpstreamFailure("nim", model, 502, "blank reply after retry")
+    return res
+
+
+async def _call_nim_once(body: dict, model: str, timeout_s: int) -> dict:
+    """Single non-streaming NIM call. Returns an Ollama-shaped dict."""
     if not NIM_API_KEY:
         raise UpstreamFailure("nim", model, 503, "NVIDIA_API_KEY is not set")
     payload = ollama_to_nim(body, model)
@@ -724,7 +868,11 @@ async def _call_nim(body: dict, model: str, timeout_s: int) -> dict:
             raise UpstreamFailure("nim", model, 502, f"{type(e).__name__}: {e}")
     else:  # pragma: no cover - loop always breaks or raises
         raise last
-    return nim_to_ollama(data, model, time.perf_counter_ns() - started)
+    _res = nim_to_ollama(data, model, time.perf_counter_ns() - started)
+    _m = _res.get("message") or {}
+    if not (_m.get("content") or "").strip() and not _m.get("tool_calls"):
+        _dump_blank(payload, "nonstream blank")
+    return _res
 
 
 async def _call_ollama_at(url: str, headers: dict, body: dict, model: str, timeout_s: int) -> dict:
@@ -796,6 +944,7 @@ async def _open_nim_stream(session, body: dict, model: str):
         detail = (await resp.text())[:400]
         resp.release()
         raise UpstreamFailure("nim", model, resp.status, detail)
+    _LAST_SSE_PAYLOAD[resp] = payload
     return resp
 
 
@@ -875,9 +1024,26 @@ async def _open_ollama_stream(session, body: dict, model: str):
     raise last
 
 
-async def _pump_nim_sse(upstream, out: web.StreamResponse, model: str):
+_LAST_SSE_PAYLOAD = weakref.WeakKeyDictionary()   # per response; dies with it
+
+
+def _dump_blank(payload: dict, note: str) -> None:
+    """Keep the exact request behind a blank reply (local /tmp only, last 5)."""
+    try:
+        import glob
+        fn = "/tmp/nim_blank_%d_%s.json" % (int(time.time() * 1000), os.urandom(4).hex())
+        with os.fdopen(os.open(fn, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as fh:
+            json.dump({"note": note, "payload": payload}, fh, ensure_ascii=False)
+        for old in sorted(glob.glob("/tmp/nim_blank_*.json"))[:-5]:
+            os.remove(old)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _pump_nim_sse(upstream, out: web.StreamResponse, model: str, defer_blank: bool = False):
     """NIM streams Server-Sent Events; Ollama streams newline-delimited JSON.
     Translate chunk by chunk so Zara's edit-in-place token streaming works."""
+    _stream_payload = _LAST_SSE_PAYLOAD.pop(upstream, None)
     tool_calls: list = []
     finish = "stop"
     saw_terminal = False
@@ -924,7 +1090,12 @@ async def _pump_nim_sse(upstream, out: web.StreamResponse, model: str):
                         cur["arguments"] = a_
                     elif a_:
                         cur["arguments"] = (cur["arguments"] if isinstance(cur["arguments"], str) else "") + a_
-            piece = delta.get("content") or ""
+            # NIM thinking models (nemotron, etc.) stream their answer in
+            # delta.reasoning_content or delta.thinking instead of content.
+            # Collect all three so streaming replies aren't blank.
+            piece = (delta.get("content") or ""
+                     or delta.get("reasoning_content") or ""
+                     or delta.get("thinking") or "")
             if piece:
                 wrote_content = True
                 await out.write(json.dumps({
@@ -932,6 +1103,11 @@ async def _pump_nim_sse(upstream, out: web.StreamResponse, model: str):
                     "message": {"role": "assistant", "content": piece},
                     "done": False,
                 }).encode() + b"\n")
+    if not wrote_content and not _norm_tool_calls(tool_calls):
+        LOG.warning("blank STREAM reply from %s finish=%s", model, finish)
+        _dump_blank(_stream_payload or {}, "stream blank finish=%s" % finish)
+    if defer_blank and not wrote_content and not _norm_tool_calls(tool_calls):
+        return True        # caller retries once before sealing the stream
     if not saw_terminal and not wrote_content:
         # A truncated stream used to be sealed here with a synthetic done:true,
         # so the gateway stored an empty assistant turn and the failure was
@@ -949,6 +1125,7 @@ async def _pump_nim_sse(upstream, out: web.StreamResponse, model: str):
                     "tool_calls": _norm_tool_calls(tool_calls)},
         "done": True, "done_reason": finish,
     }).encode() + b"\n")
+    return False
 
 
 async def _pump_ollama_ndjson(upstream, out: web.StreamResponse, model: str):
@@ -1056,7 +1233,34 @@ async def _chat_streaming(request, body, requested) -> web.StreamResponse:
                 LOG.warning("FAILOVER stream: %s(%s) → %s(%s)",
                             first[0], first[1], backend, model)
             if backend == "nim":
-                await _pump_nim_sse(upstream, out, model)
+                if await _pump_nim_sse(upstream, out, model, defer_blank=True):
+                    # Nemotron models ARE called with think=true (they're in _thinking_models).
+                    # Retry once with think=false: a blank think=true stream often means
+                    # the model put everything in reasoning_content which was empty.
+                    if model.startswith("nvidia/nemotron-"):
+                        LOG.warning("blank STREAM reply from nemotron %s (called with think=true) — retrying with think=false", model)
+                        _b2 = dict(body)
+                        _b2["think"] = False
+                        _up2 = await _open_nim_stream(session, _b2, model)
+                        try:
+                            if await _pump_nim_sse(_up2, out, model, defer_blank=True):
+                                LOG.warning("blank STREAM reply from nemotron %s survived think=false retry", model)
+                                await _write_error_frame(out, f"nim({model}) returned a blank stream twice")
+                                return out
+                        finally:
+                            _up2.release()
+                    else:
+                        LOG.warning("blank STREAM reply from %s: retrying once", model)
+                        _b2 = dict(body)
+                        _b2["think"] = False
+                        _up2 = await _open_nim_stream(session, _b2, model)
+                        try:
+                            if await _pump_nim_sse(_up2, out, model, defer_blank=True):
+                                LOG.warning("blank STREAM reply from %s survived the retry", model)
+                                await _write_error_frame(out, f"nim({model}) returned a blank stream twice")
+                                return out
+                        finally:
+                            _up2.release()
             else:
                 await _pump_ollama_ndjson(upstream, out, model)
             BREAKER.note_success(backend, model)

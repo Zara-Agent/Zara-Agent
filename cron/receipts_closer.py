@@ -131,6 +131,7 @@ _BG_TASKS: set = set()  # strong refs: asyncio only weak-refs tasks
 
 async def _redispatch_bg(row) -> None:
     from core import receipts as R
+    from agents.subagent_base import SubAgentResult
     try:
         result = await asyncio.wait_for(
             _redispatch(row), float(os.environ.get("ZARA_SUBAGENT_TIMEOUT_S", "1800")))
@@ -141,6 +142,16 @@ async def _redispatch_bg(row) -> None:
             ping_owner(f"[{row['subagent']} re-run after an earlier failure] "
                        f"task: {str(row['task_text'])[:150]}\n\n"
                        f"{(getattr(result, 'output', '') or '')[:1500]}")
+    except asyncio.TimeoutError:
+        # Sub-agent timed out — record as a failed attempt so the closer's
+        # attempt counter progresses toward 'stuck' instead of retrying
+        # indefinitely with the same attempt number.
+        logger.warning("receipts_closer: background re-dispatch %s timed out", row.get("id"))
+        timeout_result = SubAgentResult(
+            output="Sub-agent re-dispatch timed out",
+            status="error"
+        )
+        R.record_completion(row["id"], timeout_result)
     except Exception as e:  # noqa: BLE001
         logger.warning("receipts_closer: background re-dispatch %s failed: %r", row.get("id"), e)
     finally:

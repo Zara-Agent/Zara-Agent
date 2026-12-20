@@ -68,9 +68,16 @@ def test_coding_agent_registers_as_coder():
 def test_coding_agent_requires_gateway():
     """run_task with no gateway returns an error result, not a crash."""
     from agents.coding_agent import CodingAgent
-    res = asyncio.run(CodingAgent().run_task("fix the bug", context={}, chat_id=1))
-    assert res.status == "error"
-    assert "gateway" in res.output.lower()
+    # ZARA_CODER_BACKEND=claude_code bypasses the gateway check; unset for this test
+    import os
+    old = os.environ.pop("ZARA_CODER_BACKEND", None)
+    try:
+        res = asyncio.run(CodingAgent().run_task("fix the bug", context={}, chat_id=1))
+        assert res.status == "error"
+        assert "gateway" in res.output.lower()
+    finally:
+        if old is not None:
+            os.environ["ZARA_CODER_BACKEND"] = old
 
 
 def test_reasoning_agent_registers_as_reasoner():
@@ -85,9 +92,16 @@ def test_reasoning_agent_registers_as_reasoner():
 
 def test_reasoning_agent_requires_gateway():
     from agents.reasoning_agent import ReasoningAgent
-    res = asyncio.run(ReasoningAgent().run_task("think about X", context={}, chat_id=1))
-    assert res.status == "error"
-    assert "gateway" in res.output.lower()
+    # ZARA_REASONER_BACKEND=claude_code bypasses the gateway check; unset for this test
+    import os
+    old = os.environ.pop("ZARA_REASONER_BACKEND", None)
+    try:
+        res = asyncio.run(ReasoningAgent().run_task("think about X", context={}, chat_id=1))
+        assert res.status == "error"
+        assert "gateway" in res.output.lower()
+    finally:
+        if old is not None:
+            os.environ["ZARA_REASONER_BACKEND"] = old
 
 
 def _run_all() -> None:

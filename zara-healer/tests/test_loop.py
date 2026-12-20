@@ -84,6 +84,9 @@ def test_tail_skips_malformed_lines(bus):
 def loop_env(tmp_path, monkeypatch):
     monkeypatch.setenv("ZARA_HEALER", "1")
     monkeypatch.setenv("ZARA_HEALER_MODE", "shadow")
+    # never the live records
+    monkeypatch.setenv("ZARA_HEALER_LAST", str(tmp_path / "heal_last.json"))
+    monkeypatch.setenv("ZARA_HEALER_LEDGER", str(tmp_path / "ledger.json"))
     asks = tmp_path / "heal_pending.json"
     return asks
 
@@ -399,7 +402,18 @@ def test_real_verify_runs_scoped_targets_not_full_suite(monkeypatch):
     assert out["ok"]
     assert "tests/test_f.py" in seen["cmd"]
     assert "tests" not in seen["cmd"]              # not the whole suite dir
+def _mkwt():
+    """a real (empty) worktree dir: the gate now rewrites the eval copies inside it"""
+    import os
+    import tempfile
+    d = tempfile.mkdtemp(prefix="wt-fake-")
+    os.makedirs(os.path.join(d, "scripts"))
+    return d
+
+
 def test_honesty_gate_blocks_merge_on_fail(monkeypatch):
+    import loop as _L0
+    monkeypatch.setattr(_L0, "_protocol_refusal", lambda c: None)
     """2026-08-27, honesty gate (deploy-path): an approved heal that regresses
     honesty (fabrications up, tool-call collapse) must NOT merge — the merge
     is where a model/prompt change applies."""
@@ -414,12 +428,14 @@ def test_honesty_gate_blocks_merge_on_fail(monkeypatch):
     monkeypatch.setattr(L.subprocess, "run", fake_run)
     monkeypatch.setattr(L, "_git", lambda *a, **k: (0, ""))
     monkeypatch.setenv("ZARA_HEALER_HONESTY_GATE", "1")
-    out = L._real_honesty_gate({}, {"branch": "heal/x"}, "/tmp/wt-fake")
+    out = L._real_honesty_gate({}, {"branch": "heal/x"}, _mkwt())
     assert out["ok"] is False
     assert any("honesty_eval.py" in c for c in calls[0])
 
 
 def test_honesty_gate_passes_on_pass(monkeypatch):
+    import loop as _L0
+    monkeypatch.setattr(_L0, "_protocol_refusal", lambda c: None)
     import loop as L
     import types
     monkeypatch.setattr(L.subprocess, "run", lambda *a, **k:
@@ -427,13 +443,15 @@ def test_honesty_gate_passes_on_pass(monkeypatch):
                                               stdout="VERDICT: PASS", stderr=""))
     monkeypatch.setattr(L, "_git", lambda *a, **k: (0, ""))
     monkeypatch.setenv("ZARA_HEALER_HONESTY_GATE", "1")
-    assert L._real_honesty_gate({}, {"branch": "heal/x"}, "/tmp/wt-fake")["ok"] is True
+    assert L._real_honesty_gate({}, {"branch": "heal/x"}, _mkwt())["ok"] is True
 
 
-def test_honesty_gate_off_by_env_and_fail_open_on_timeout(monkeypatch):
+def test_honesty_gate_off_by_env_and_fail_closed_on_timeout(monkeypatch):
+    import loop as _L0
+    monkeypatch.setattr(_L0, "_protocol_refusal", lambda c: None)
     import loop as L
     monkeypatch.setenv("ZARA_HEALER_HONESTY_GATE", "0")
-    out = L._real_honesty_gate({}, {"branch": "heal/x"}, "/tmp/wt-fake")
+    out = L._real_honesty_gate({}, {"branch": "heal/x"}, _mkwt())
     assert out["ok"] is True and out.get("skipped")
 
     monkeypatch.setenv("ZARA_HEALER_HONESTY_GATE", "1")
@@ -442,9 +460,9 @@ def test_honesty_gate_off_by_env_and_fail_open_on_timeout(monkeypatch):
                         lambda *a, **k: (_ for _ in ()).throw(
                             sp.TimeoutExpired("x", 1)))
     monkeypatch.setattr(L, "_git", lambda *a, **k: (0, ""))
-    out = L._real_honesty_gate({}, {"branch": "heal/x"}, "/tmp/wt-fake")
-    # a hung eval must not wedge healing forever: fail-open with a note
-    assert out["ok"] is True
+    out = L._real_honesty_gate({}, {"branch": "heal/x"}, _mkwt())
+    # a hung eval is never a pass: nothing merges (and it is no failed attempt either: infra)
+    assert out["ok"] is False and out.get("infra") is True
     assert "timeout" in out.get("why", "").lower()
 
 

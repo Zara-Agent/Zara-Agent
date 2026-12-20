@@ -124,6 +124,15 @@ def _save_state(state: dict) -> bool:
 # runner's event-loop thread has been measured to fail instantly (~1ms)
 # while to_thread succeeds. Same gotcha that bit proactive.py.
 
+# Default headers for probes — some sites (e.g. trendshift.io) block
+# requests without a User-Agent, returning 403. This matches what
+# tools/trendshift.py uses for its fetches.
+_DEFAULT_PROBE_HEADERS = {
+    "User-Agent": "zara-agent/1.0 (personal assistant)",
+    "Accept": "text/html,application/json",
+}
+
+
 async def _probe_http_ok(url: str, *, timeout: float = _PROBE_TIMEOUT_S,
                          attempts: int = _PROBE_ATTEMPTS,
                          method: str = "GET",
@@ -139,9 +148,9 @@ async def _probe_http_ok(url: str, *, timeout: float = _PROBE_TIMEOUT_S,
         try:
             if method.upper() == "POST":
                 r = await asyncio.to_thread(
-                    lambda: requests.post(url, json=json_body, timeout=timeout))
+                    lambda: requests.post(url, json=json_body, timeout=timeout, headers=_DEFAULT_PROBE_HEADERS))
             else:
-                r = await asyncio.to_thread(requests.get, url, timeout=timeout)
+                r = await asyncio.to_thread(requests.get, url, timeout=timeout, headers=_DEFAULT_PROBE_HEADERS)
             if 200 <= r.status_code < 300:
                 return True
             last = f"HTTP {r.status_code}"
