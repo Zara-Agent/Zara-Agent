@@ -17,6 +17,8 @@ Telegram · Discord · tools · memory · a crew of sub-agents · guarded autono
 
 ---
 
+**🎬 [Watch the 2-minute intro: Zara introduces herself](docs/media/zara_intro.mp4)** (her script types itself out as she speaks). The film is generated from code in [zara-intro-video](https://github.com/Zara-Agent/zara-intro-video).
+
 Zara talks to you on **Telegram** and **Discord**, remembers what matters, uses real tools, hands bigger jobs to specialist sub-agents and can keep working on her own. She is built to run 24/7 on a small always-on box such as a Raspberry Pi 5, with the language model served by a local [Ollama](https://ollama.com) or by [NVIDIA NIM](https://build.nvidia.com) through a small compatibility shim.
 
 > A personal project shared as-is: no hosted service and no support promise. Read [Security & privacy](#-security--privacy) before you connect real accounts.
