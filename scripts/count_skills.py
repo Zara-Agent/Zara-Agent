@@ -150,6 +150,9 @@ def collect() -> list[dict]:
             "ZARA_SEMANTIC_MEMORY": "0",
             "ZARA_DISABLE_AGENT_PUSH": "1",
         }
+        # setup-python's interpreter on GitHub needs this to find libpython
+        if "LD_LIBRARY_PATH" in os.environ:
+            env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
         proc = subprocess.run(
             [sys.executable, str(Path(__file__).resolve()), "--child", str(out)],
             cwd=tmp, env=env, capture_output=True, text=True, timeout=600)

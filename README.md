@@ -206,12 +206,12 @@ Never commit a real `.env`; it is in `.gitignore`.
 ## 🧪 Tests
 
 ```bash
-pip install pytest
-bash scripts/run_tests.sh      # file by file, with a per-file timeout
-pytest tests/test_pii.py       # or a single file
+pip install -r requirements-ci.txt
+python scripts/ci_tests.py          # every test file, each in a throwaway environment
+pytest tests/test_pii.py            # or a single file
 ```
 
-Run the suite **file by file**: one `pytest tests/` run can hang part-way because some files leave state behind, though every file passes on its own. A few tests need network, a real Ollama or a git worktree and will fail on a bare machine.
+CI runs the same commands on Python 3.13, in four shards, plus a compile check. Run the suite **file by file**: one `pytest tests/` run can hang part-way because some files leave state behind. Files that need the live internet are listed with the reason in [tests/ci_excluded.txt](tests/ci_excluded.txt). After adding or changing a tool, run `python scripts/count_skills.py --write`.
 
 ## 📚 Docs
 

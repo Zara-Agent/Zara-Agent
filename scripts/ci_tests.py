@@ -49,6 +49,9 @@ def run(path: Path) -> tuple[int, str]:
             "AGENT_MEMORY_DIR": f"{tmp}/memory",
             "ZARA_DISABLE_AGENT_PUSH": "1",
         }
+        # setup-python's interpreter on GitHub needs this to find libpython
+        if "LD_LIBRARY_PATH" in os.environ:
+            env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
 
         def call(*cmd):
             try:
