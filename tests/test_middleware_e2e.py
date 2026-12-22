@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, "/opt/zara")
+sys.path.insert(0, __file__.rsplit("/", 2)[0])
 
 from gateway import Skill, SkillRegistry, Session, AgentLoop, LLMResponse  # noqa
 from gateway.middleware import Middleware  # noqa

@@ -5,7 +5,7 @@ phrase must stay attributed to her, so the extractor needs a speaker on every li
 """
 import sys
 
-sys.path.insert(0, "/opt/zara")
+sys.path.insert(0, __file__.rsplit("/", 2)[0])
 
 from memory_layer.consolidation import _label_speakers  # noqa: E402
 

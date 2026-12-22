@@ -5,7 +5,7 @@ capping, citation stripping, empty) and the deliver_agent_result routing
 (long -> TL;DR inline + file; short -> inline; error -> inline).
 """
 import os, sys, asyncio
-sys.path.insert(0, os.path.expanduser("~/zara/files"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import agents.subagent_base as sab
 from agents.subagent_base import _tldr

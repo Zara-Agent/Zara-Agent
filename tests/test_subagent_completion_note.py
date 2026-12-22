@@ -11,7 +11,7 @@ only the "Started..." turn now also holds the completion note — so the next
 turn's history window sees DONE, not still-running.
 """
 import os, sys
-sys.path.insert(0, os.path.expanduser("~/zara/files"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from gateway.session import Session, BufferedTurn
 

@@ -168,8 +168,13 @@ def browser_screenshot_fn(args, *, ctx=None) -> str:
         return bad
     if not available():
         return "❌ no browser available on this machine"
-    out = Path(os.environ.get("ZARA_ARTIFACT_DIR",
-                              "/opt/zara-data/zara_artifacts")) / "screenshots"
+    base = os.environ.get("ZARA_ARTIFACT_DIR")
+    if not base:
+        # the Pi layout when it is there, else under this install's data dir
+        from core.config import DATA_DIR
+        base = os.path.join("/opt/zara-data" if os.path.isdir("/opt/zara-data")
+                            else str(DATA_DIR), "zara_artifacts")
+    out = Path(base) / "screenshots"
     d = None
     try:
         out.mkdir(parents=True, exist_ok=True)

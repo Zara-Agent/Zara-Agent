@@ -2,7 +2,7 @@
 Run on the Pi: cd ~/zara/files && python3 -m pytest tests/test_sentinel_consume.py -v
 """
 import json, os, sys, importlib
-sys.path.insert(0, os.path.expanduser("~/zara/files"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gateway.sentinel_consume import consume_changes, _adopt, _read_unconsumed
 from gateway.registry import SkillRegistry
 

@@ -7,7 +7,7 @@ status=success and delivered to Owner.
 """
 import sys
 
-sys.path.insert(0, "/opt/zara")
+sys.path.insert(0, __file__.rsplit("/", 2)[0])
 
 from cron.scheduled_agents import _untrustworthy  # noqa: E402
 

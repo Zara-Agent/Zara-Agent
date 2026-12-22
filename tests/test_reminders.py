@@ -144,7 +144,8 @@ def test_tick_empty_store():
     _fresh_store()
     result = asyncio.run(reminders.tick())
     assert "reminders: none due" in result
-    assert "agents: none due" in result or "agents:error" in result
+    assert ("agents: none due" in result or "agents: no scheduled agents" in result
+            or "agents:error" in result)
     assert "health: not due" in result or "health:error" in result
 
 

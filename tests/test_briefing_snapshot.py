@@ -28,7 +28,7 @@ import sqlite3
 _DATA = "/tmp/zara_test_data"
 os.environ["AGENT_DATA_DIR"] = _DATA  # direct assignment, not setdefault
 os.makedirs(_DATA, exist_ok=True)
-sys.path.insert(0, os.path.expanduser("~/zara/files"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import core.briefing as B          # noqa: E402
 import core.job_pipeline as JP     # noqa: E402

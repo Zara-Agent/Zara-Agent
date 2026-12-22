@@ -24,6 +24,7 @@ PyYAML==6.0.3
 rich==13.9.4
 prompt_toolkit==3.0.53
 psutil==7.2.2
+numpy==2.5.0
 cryptography==49.0.0
 pywebpush==2.3.0
 mcp==1.28.1

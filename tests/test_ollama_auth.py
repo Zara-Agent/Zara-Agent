@@ -9,7 +9,7 @@ import os
 import sys
 import time
 
-sys.path.insert(0, "/opt/zara")
+sys.path.insert(0, __file__.rsplit("/", 2)[0])
 import ollama_auth as oa
 
 

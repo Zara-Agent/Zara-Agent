@@ -6,7 +6,7 @@ most results (incl. research roundups) read inline in chat; reserve the file
 attachment for truly huge briefs. (Supersedes the 2026-06-15 1500 threshold.)
 """
 import os, sys, asyncio
-sys.path.insert(0, os.path.expanduser("~/zara/files"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import agents.subagent_base as sab
 

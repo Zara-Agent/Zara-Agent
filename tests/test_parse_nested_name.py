@@ -1,6 +1,6 @@
 import json
 import sys
-sys.path.insert(0, "/opt/zara")
+sys.path.insert(0, __file__.rsplit("/", 2)[0])
 from protocol import parse  # noqa: E402
 
 fails = []

@@ -5,7 +5,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, "/opt/zara")
+sys.path.insert(0, __file__.rsplit("/", 2)[0])
 
 from protocol import SystemMessage, UserMessage  # noqa
 from gateway.middleware import MiddlewareChain, TurnContext  # noqa

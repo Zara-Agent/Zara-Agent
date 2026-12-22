@@ -2,11 +2,11 @@
 Run on the Pi: cd ~/zara/files && python3 -m pytest tests/test_sentinel_event.py -v
 """
 import json, os, subprocess, sys
-sys.path.insert(0, os.path.expanduser("~/zara/files"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tools.sentinel_event import (classify, make_report, ast_check,
                                   append_ledger, _reconcile, _hash_file)
 
-PY = os.path.expanduser("~/zara/files/tools/sentinel_event.py")
+PY = os.path.join(sys.path[0], "tools", "sentinel_event.py")
 
 
 # ── classify ─────────────────────────────────────────────────────────────

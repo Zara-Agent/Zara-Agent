@@ -13,7 +13,7 @@ import types
 import importlib.util
 from pathlib import Path
 
-MAIN_V2 = Path("/opt/zara/main_v2.py")
+MAIN_V2 = Path(__file__).resolve().parent.parent / "main_v2.py"
 
 # --- load _is_save_intent from main_v2.py without executing the full module ---
 # Strategy: read the source, extract just the _is_save_intent function def via

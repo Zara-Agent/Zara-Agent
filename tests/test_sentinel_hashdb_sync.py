@@ -8,7 +8,7 @@ Run on the Pi: cd ~/zara/files && AGENT_DATA_DIR=/tmp/zara_test_data \
     python3 -m pytest tests/test_sentinel_hashdb_sync.py -v
 """
 import json, os, sys, tempfile
-sys.path.insert(0, os.path.expanduser("~/zara/files"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import tools.sentinel_event as se
 
 

@@ -5,7 +5,7 @@ keeps being asserted.
 """
 import sys
 
-sys.path.insert(0, "/opt/zara")
+sys.path.insert(0, __file__.rsplit("/", 2)[0])
 
 from memory_layer.corrections import (  # noqa: E402
     find_contradicted_fact, apply_correction)

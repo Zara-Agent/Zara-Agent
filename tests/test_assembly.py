@@ -6,7 +6,7 @@ exercised only after these pass.
 """
 import sys
 
-sys.path.insert(0, "/opt/zara")
+sys.path.insert(0, __file__.rsplit("/", 2)[0])
 
 from memory_layer.assembly import (  # noqa
     Candidate, Quota, RecallLedger, TierPolicy,

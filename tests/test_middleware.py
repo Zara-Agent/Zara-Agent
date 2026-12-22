@@ -2,7 +2,7 @@
 import asyncio
 import sys
 
-sys.path.insert(0, "/opt/zara")
+sys.path.insert(0, __file__.rsplit("/", 2)[0])
 
 from gateway.middleware import Middleware, MiddlewareChain, TurnContext  # noqa
 

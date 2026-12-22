@@ -6,7 +6,7 @@ at Owner's next turn). First run seeds the hashdb silently (no flood).
 Run on the Pi: cd ~/zara/files && python3 -m pytest tests/test_sentinel_reconcile_job.py -v
 """
 import asyncio, os, sys, json
-sys.path.insert(0, os.path.expanduser("~/zara/files"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # core.config makedirs at import time (cron.jobs -> core.config chain may run);
 # point AGENT_DATA_DIR at a temp dir so the import works in the test shell.
 os.environ.setdefault("AGENT_DATA_DIR", "/tmp/zara_test_data")

@@ -6,7 +6,7 @@ if creds missing.
 Run on the Pi: cd ~/zara/files && python3 -m pytest tests/test_sentinel_page.py -v
 """
 import os, sys
-sys.path.insert(0, os.path.expanduser("~/zara/files"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import tools.sentinel_event as se
 
 
