@@ -46,7 +46,121 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 
+# The implementation lives in discord_app/. Its names are imported back here so
+# this file stays the entry point and import surface.
+from discord_app import game_outbox, orb
+from discord_app.briefing_sections import (
+    _briefing_calendar,
+    _briefing_github,
+    _briefing_reminders_today,
+    _briefing_weather,
+)
+from discord_app.documents import (
+    _answer_latest_doc,
+    _handle_docs,
+    _save_attachments,
+)
+from discord_app.game_outbox import (
+    _GAME_OUTBOX,
+    _deliver_game_ping,
+    _game_outbox_poll,
+)
+from discord_app.github_watch import (
+    _GH_ACCOUNTS,
+    _GH_ALERTS_PATH,
+    _GH_AUTH_FAIL_ESCALATE_N,
+    _GH_AUTH_FAIL_THROTTLE_S,
+    _GH_AUTH_FAIL_WINDOW_S,
+    _GH_PATH,
+    _gh_emit_alert,
+    _gh_get,
+    _gh_load,
+    _gh_notif_line,
+    _gh_poll,
+    _gh_poll_account,
+    _gh_push_line,
+    _gh_save,
+)
+from discord_app.lessons import (
+    _GERMAN_CATEGORIES,
+    _GERMAN_STATE,
+    _german_load,
+    _german_save,
+    _ollama_once,
+    _ollama_once_t,
+    _run_german,
+)
+from discord_app.messaging import (
+    _acting_client,
+    _active_channel,
+    _chunks,
+    _deliver_via_bot,
+    _ensure_agent_reports_channel,
+    _find_channel,
+    _recent_history,
+    _result_body,
+    _send,
+)
+from discord_app.orb import (
+    ORB_HOST,
+    ORB_PORT,
+    _ensure_pc_channel,
+    _relay_to_orb,
+)
+from discord_app.routing import (
+    _CHANNEL_HINTS,
+    _MODE_ALIASES,
+    _allowed,
+    _channel_context,
+    _channel_owner,
+    _mode_command,
+    _resolve_mode,
+    _set_mode,
+    _strip_mention,
+)
+from discord_app.schedules import (
+    _DR_PATH,
+    _SA_PATH,
+    _dr_add,
+    _dr_load,
+    _dr_save,
+    _dr_tick,
+    _sa_add,
+    _sa_load,
+    _sa_save,
+)
+from discord_app.skills import (
+    _register_discord_extras,
+    _register_discord_native,
+    _register_discord_send,
+    _register_tool_engine_discord,
+)
 from discord_app.state import _CANON2PET, _MAX, _clients, _state, logger
+from discord_app.voice import (
+    _EMOJI_RE,
+    _HINGLISH_RE,
+    _clean_for_tts,
+    _is_hindi,
+    _send_voice_message,
+    _speak_to_channel,
+    _tts,
+)
+from discord_app.watchers import (
+    _health_check,
+    _health_state,
+    _tg_state,
+    _tg_watch,
+)
+
+# Globals that are reassigned at run time live only in their owning module;
+# reading them through this module still returns the current value.
+_REBOUND = {"_pc_webhook_url": orb, "_game_outbox_pos": game_outbox}
+
+
+def __getattr__(name: str):
+    if name in _REBOUND:
+        return getattr(_REBOUND[name], name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ── shared gateway (memory-wired, same Zara as the bot + PWA) ─────────────────
@@ -133,25 +247,6 @@ async def _build_gateway():
         logger.warning("register_discord_native failed: %s", e)
     return gw
 
-from discord_app.skills import (
-    _register_discord_extras,
-    _register_discord_native,
-    _register_discord_send,
-    _register_tool_engine_discord,
-)
-
-from discord_app.schedules import (
-    _DR_PATH,
-    _SA_PATH,
-    _dr_add,
-    _dr_load,
-    _dr_save,
-    _dr_tick,
-    _sa_add,
-    _sa_load,
-    _sa_save,
-)
-
 
 async def _sa_run_one(item: dict):
     import agents.subagent_base as sab
@@ -201,18 +296,6 @@ async def _sa_tick():
         items = [r for r in items if r["id"] not in drop]
     if changed:
         _sa_save(items)
-
-from discord_app.messaging import (
-    _acting_client,
-    _active_channel,
-    _chunks,
-    _deliver_via_bot,
-    _ensure_agent_reports_channel,
-    _find_channel,
-    _recent_history,
-    _result_body,
-    _send,
-)
 
 
 def _load_subagents():
@@ -672,18 +755,6 @@ async def _maybe_girl_round(message, text) -> bool:
     _round_open.pop(_my_epoch, None)     # finished normally: nothing left to carry
     return True
 
-from discord_app.routing import (
-    _CHANNEL_HINTS,
-    _MODE_ALIASES,
-    _allowed,
-    _channel_context,
-    _channel_owner,
-    _mode_command,
-    _resolve_mode,
-    _set_mode,
-    _strip_mention,
-)
-
 
 def _addressed(message, client, identity) -> bool:
     """When this bot should respond:
@@ -723,24 +794,6 @@ from core.system_prompt import VALID_MODES as _VALID_MODES
 
 import os as _orb_os
 
-from discord_app.orb import (
-    ORB_HOST,
-    ORB_PORT,
-    _ensure_pc_channel,
-    _pc_webhook_url,
-    _relay_to_orb,
-)
-
-from discord_app.lessons import (
-    _GERMAN_CATEGORIES,
-    _GERMAN_STATE,
-    _german_load,
-    _german_save,
-    _ollama_once,
-    _ollama_once_t,
-    _run_german,
-)
-
 
 async def _run_news():
     import agents.subagent_base as sab
@@ -753,31 +806,7 @@ async def _run_news():
     if ch:
         body, _ = _result_body(res)
         await _send(ch, "🗞️ **AI / ML news**\n\n" + body)
-
-from discord_app.github_watch import (
-    _GH_ACCOUNTS,
-    _GH_ALERTS_PATH,
-    _GH_AUTH_FAIL_ESCALATE_N,
-    _GH_AUTH_FAIL_THROTTLE_S,
-    _GH_AUTH_FAIL_WINDOW_S,
-    _GH_PATH,
-    _gh_emit_alert,
-    _gh_get,
-    _gh_load,
-    _gh_notif_line,
-    _gh_poll,
-    _gh_poll_account,
-    _gh_push_line,
-    _gh_save,
-)
 _gh_next = 0.0  # next poll time (epoch)
-
-from discord_app.briefing_sections import (
-    _briefing_calendar,
-    _briefing_github,
-    _briefing_reminders_today,
-    _briefing_weather,
-)
 
 
 async def _morning_briefing():
@@ -801,16 +830,6 @@ async def _morning_briefing():
     for _title, _body in sections:
         parts.append(f"\n**{_title}:**\n{_body}")
     await _send(ch, "\n".join(parts))
-
-from discord_app.voice import (
-    _EMOJI_RE,
-    _HINGLISH_RE,
-    _clean_for_tts,
-    _is_hindi,
-    _send_voice_message,
-    _speak_to_channel,
-    _tts,
-)
 
 
 # ── Proactive check-in ───────────────────────────────────────────────────────
@@ -889,13 +908,6 @@ async def _handle_wakeup():
     except Exception:  # noqa: BLE001
         txt = ""
     await _send(ch, txt or "Morning, Owner ☀️ hope you slept well.")
-
-from discord_app.watchers import (
-    _health_check,
-    _health_state,
-    _tg_state,
-    _tg_watch,
-)
 _tg_next = 0.0
 _health_next = 0.0
 
@@ -964,12 +976,6 @@ async def _scheduler():
         except Exception as e:  # noqa: BLE001
             logger.warning("scheduler tick error: %s", e)
         await asyncio.sleep(30)  # <60s so every target minute is hit once
-
-from discord_app.documents import (
-    _answer_latest_doc,
-    _handle_docs,
-    _save_attachments,
-)
 
 
 async def _handle_voice(channel, text: str, paths: list):
@@ -1205,13 +1211,6 @@ def _make_client(pet: str, canonical):
     client.event(on_ready)
     client.event(on_message)
     return client
-
-from discord_app.game_outbox import (
-    _GAME_OUTBOX,
-    _deliver_game_ping,
-    _game_outbox_poll,
-    _game_outbox_pos,
-)
 
 
 async def main():

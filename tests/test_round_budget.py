@@ -144,6 +144,8 @@ def test_round_budget_is_in_scope_at_every_call_site():
                "main_v2.py", "zara_server.py", "discord_bot.py"]
     targets += sorted(p.relative_to(root).as_posix()
                       for p in root.glob("zara_server_app/*.py"))
+    targets += sorted(p.relative_to(root).as_posix()
+                      for p in root.glob("discord_app/*.py"))
     broken = []
     for rel in targets:
         path = root / rel
