@@ -202,7 +202,7 @@ def _get_client():
         pass
     try:
         import importlib
-        return getattr(importlib.import_module("legacy.agent"),
+        return getattr(importlib.import_module("core.android_agent"),
                        "telethon_client", None)
     except Exception:
         return None

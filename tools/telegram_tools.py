@@ -110,7 +110,7 @@ def _err(msg: str) -> Dict:
 # Project code subdirs (for "send system_prompt.py" → core/system_prompt.py).
 _PROJECT_SUBDIRS = (
     ".", "core", "gateway", "tools", "memory_layer", "agents",
-    "utils", "scripts", "tests", "legacy", "protocol", "cron",
+    "utils", "scripts", "tests", "protocol", "cron",
     "handlers", "friday", "data",
 )
 

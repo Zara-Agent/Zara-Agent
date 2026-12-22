@@ -149,7 +149,7 @@ def _send_file_to_ctx(ctx, file_path: str, caption: str = "") -> str:
     """If ctx has a chat_id, send the file via the Telegram client."""
     try:
         import importlib
-        client = getattr(importlib.import_module("legacy.agent"),
+        client = getattr(importlib.import_module("core.android_agent"),
                          "telethon_client", None)
         if client is None:
             return ""

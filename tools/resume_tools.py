@@ -19,7 +19,7 @@ async def _send_pdf(ctx, path: str, note: str) -> str:
         return f"{note}\n\nPDF: {path}"
     try:
         import importlib
-        client = getattr(importlib.import_module("legacy.agent"),
+        client = getattr(importlib.import_module("core.android_agent"),
                          "telethon_client", None)
         if client is None:
             return f"{note}\n\nPDF: {path}"

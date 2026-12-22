@@ -853,7 +853,7 @@ class SensoryAutonomyLoop:
             logger.info(f"🌀 sensory: skipping LLM self-assign (battery {battery_pct}% — operator knows)")
             return
         try:
-            from legacy.memory import ConversationMemory  # noqa: F401
+            from core.conversation_memory import ConversationMemory  # noqa: F401
             quiet_until = self.memory._meta_get(owner_id, "battery_quiet_until", "0")
             if quiet_until and quiet_until != "0":
                 from datetime import datetime as _dt
@@ -1170,7 +1170,7 @@ class RoutineSchedulerLoop:
                     if telethon_client:
                         try:
                             if message.startswith("/"):
-                                import legacy.agent as agent_mod
+                                import core.android_agent as agent_mod
                                 agent_instance = agent_mod.AndroidAgent()
 
                                 class MockEvent:

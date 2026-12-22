@@ -42,7 +42,7 @@ except Exception:
     cfg.MODEL = "test-model"
     sys.modules["config"] = cfg
 
-from legacy.memory import ConversationMemory
+from core.conversation_memory import ConversationMemory
 
 
 def _fresh_memory() -> ConversationMemory:

@@ -23,7 +23,7 @@ from pathlib import Path
 
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "env",
               "build", "dist", "platform-tools-latest-windows", ".b64stage",
-              ".backups", "output", "legacy",
+              ".backups", "output",
               # non-Zara repos that share the phone's $HOME (keep the graph to Zara)
               "ECC", "LLMs-from-scratch", "ai_repos", "tmp_unzip_agent",
               "zara_uploads", "files", "site-packages", ".cache", ".local"}

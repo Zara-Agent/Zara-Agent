@@ -369,7 +369,7 @@ async def flush_outbox(send) -> int:
 
 
 async def _send_to_owner(text: str) -> None:
-    import legacy.agent as agent_mod
+    import core.android_agent as agent_mod
     from core.config import ALLOWED_CHAT_IDS
     await agent_mod.telethon_client.send_message(ALLOWED_CHAT_IDS[0], text)
 

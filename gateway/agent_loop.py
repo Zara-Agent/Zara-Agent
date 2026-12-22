@@ -1707,7 +1707,7 @@ def _looks_like_error(result: Any) -> bool:
     2026-07-29: the ❌/⚠️ prefixes were missing here, while 126 tool error
     paths use "❌" and only 93 use "[error]" -- so most failures reached the
     model dressed as successes (no ok="false", no "[error]" banner) and she
-    answered around them. legacy/agent.py:600 already had this check; the v2
+    answered around them. core/android_agent.py already had this check; the v2
     loop dropped it. Only the FIRST non-space character is tested, so a
     health report that begins "🩺 Zara health:" and lists "  ❌ Notion ..."
     on an indented later line is still correctly treated as a success.

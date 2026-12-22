@@ -1192,7 +1192,7 @@ def _builtin_skills() -> list[Skill]:
             return report + f"\n\n🖼️ graph: {path}"
         try:
             import importlib
-            agent_mod = importlib.import_module("legacy.agent")
+            agent_mod = importlib.import_module("core.android_agent")
             client = getattr(agent_mod, "telethon_client", None)
             if client is None:
                 return report + f"\n\n🖼️ graph: {path}"
@@ -1301,7 +1301,7 @@ def _builtin_skills() -> list[Skill]:
         """
         import importlib
         try:
-            agent_mod = importlib.import_module("legacy.agent")
+            agent_mod = importlib.import_module("core.android_agent")
         except Exception as e:
             return f"[error] failed to import agent module: {e}"
 
@@ -1341,7 +1341,7 @@ def _builtin_skills() -> list[Skill]:
         if ctx is None or ctx.chat_id is None:
             return "[error] no active chat_id in context"
         try:
-            agent_mod = importlib.import_module("legacy.agent")
+            agent_mod = importlib.import_module("core.android_agent")
             client = getattr(agent_mod, "telethon_client", None)
         except Exception as e:
             return f"[error] failed to import telethon client: {e}"
@@ -1457,7 +1457,7 @@ def _builtin_skills() -> list[Skill]:
         if client is None:
             try:
                 client = getattr(
-                    importlib.import_module("legacy.agent"),
+                    importlib.import_module("core.android_agent"),
                     "telethon_client", None)
             except Exception:
                 client = None

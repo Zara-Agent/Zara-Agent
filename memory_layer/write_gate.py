@@ -123,7 +123,7 @@ class WriteGate:
         them on 2026-09-21). The user half is still written — he did say
         something, and that is the half with any content in it.
 
-        ``legacy/agent.py`` has guarded this on the v1 path for a while;
+        ``core/android_agent.py`` has guarded this on the v1 path for a while;
         this gate, the v2 path, never did.
         """
         if not (text or "").strip():
@@ -226,7 +226,7 @@ def _now_iso() -> str:
     ``YYYY-MM-DDTHH:MM:SS`` (no tz, no microseconds).  We use time.gmtime
     to stay consistent with audit.now_iso() minus the trailing 'Z'."""
     import datetime as _dt
-    # 2026-07-29: local, NOT utcnow(). legacy/agent.py:276 stamps turns
+    # 2026-07-29: local, NOT utcnow(). core/android_agent.py stamps turns
     # with local time; mixing the two made v2-written turns sort 5.5h in
     # the past, so recent_turn_pairs() buried them behind older ones.
     return _dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")

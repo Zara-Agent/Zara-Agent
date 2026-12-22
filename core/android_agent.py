@@ -1,9 +1,9 @@
 """
-agent.py — AndroidAgent: defines all tools, executes them (with evolution
+android_agent.py — AndroidAgent: defines all tools, executes them (with evolution
            fallback), and processes incoming Telegram messages end-to-end.
 
 INTEGRATION NOTES (telegram_tools + tool_engine):
-  _TG_REGISTRY is a module-level dict populated by main.py before handlers
+  _TG_REGISTRY is a module-level dict populated by main_v2.py before handlers
   start. It holds all Telegram-user-account tools AND the tool-engine tools.
   _native_execute checks _TG_REGISTRY automatically for any unknown name,
   so new tools created at runtime are immediately callable without restart.
@@ -34,8 +34,8 @@ from core.config import (
     OLLAMA_URL, SCREENSHOT_DIR, TELEGRAM_TOKEN, UBUNTU_PORT, UBUNTU_SECRET,
     WEBHOOK_SECRET, ZARA_URL,
 )
-from legacy.evolver import GeneticEvolver
-from legacy.hindsight import HindsightMemory
+from core.tool_evolver import GeneticEvolver
+from core.hindsight import HindsightMemory
 
 # 2026-07-24: Evolver Engine has been auto-mutating telegram / file / Discord
 # tools whenever they error, producing "ImportError: __import__ not found"
@@ -44,7 +44,7 @@ from legacy.hindsight import HindsightMemory
 # explicit allowlist.  Empty by default = effectively disabled.  To re-enable
 # for a specific tool, add its name to the set below.
 EVOLVER_ALLOWED_TOOLS: set = set()
-from legacy.memory import ConversationMemory
+from core.conversation_memory import ConversationMemory
 from core.security import is_path_safe, sanitize_command
 from core.system_prompt import build_system_prompt
 from utils import TimerManager, strip_actions, VoiceHandler
@@ -101,13 +101,13 @@ def zcc_compress(messages: List[Dict], threshold: int = 1500) -> List[Dict]:
             
     return optimized
 
-# Set by main.py
+# Set by main_v2.py
 telethon_client = None
 _ubuntu_ip: Optional[str] = None
 _waiting_for_bruno: bool  = False
 
 # ── Telegram-tools / tool-engine registry ─────────────────────────────────────
-# Populated by main.py via register_telegram_tools() + register_tool_engine()
+# Populated by main_v2.py via register_telegram_tools() + register_tool_engine()
 # before register_handlers() creates AndroidAgent().
 # Shape: { tool_name: {"fn": async_fn(params)->dict, "description": str} }
 _TG_REGISTRY: Dict = {}
@@ -1626,7 +1626,11 @@ class AndroidAgent:
                 
             from pathlib import Path
             filename = f"{agent_name}_agent.py"
-            file_path = Path(__file__).parent / filename
+            # Generated code stays out of the source tree: next to this module
+            # a name like "android" would overwrite the module itself.
+            gen_dir = Path(DATA_DIR) / "generated_agents"
+            gen_dir.mkdir(parents=True, exist_ok=True)
+            file_path = gen_dir / filename
             
             # Check if it looks like a full file or just method code
             if "class " in code and "register(" in code:
@@ -1669,14 +1673,14 @@ register(_agent_instance)
                 file_path.write_text(full_code, encoding="utf-8")
                 
                 # Dynamically load/reload the new sub-agent
-                import importlib
+                import importlib.util
                 import sys
                 
                 module_name = f"{agent_name}_agent"
-                if module_name in sys.modules:
-                    importlib.reload(sys.modules[module_name])
-                else:
-                    importlib.import_module(module_name)
+                spec = importlib.util.spec_from_file_location(module_name, file_path)
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = module
+                spec.loader.exec_module(module)
                     
                 return f"✅ Sub-agent '{agent_name}' has been successfully created, compiled, and registered! You can now run it using 'run_subagent'."
             except Exception as e:

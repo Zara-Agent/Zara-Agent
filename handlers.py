@@ -16,7 +16,7 @@ from pathlib import Path
 
 from telethon import TelegramClient, events
 
-from legacy.agent import AndroidAgent
+from core.android_agent import AndroidAgent
 from core.config import ALLOWED_CHAT_IDS, GROUP_ID, PYTHONHUB_CHANNEL, VOICE_DIR
 from proactive import ChannelMonitor, ProactiveMessenger
 from utils import VoiceHandler, extract_pdf_text
@@ -437,7 +437,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/tools ?(.*)"))
     @authorized
     async def tools_cmd(event):
-        import legacy.agent as agent_mod
+        import core.android_agent as agent_mod
         filt = event.pattern_match.group(1).strip().lower() or "all"
         if filt not in ("all", "custom", "builtin"):
             filt = "all"
@@ -498,7 +498,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/design (.+)"))
     @authorized
     async def design_cmd(event):
-        import legacy.agent as agent_mod
+        import core.android_agent as agent_mod
         raw  = event.pattern_match.group(1).strip()
         # Split on first ' | '
         parts = [p.strip() for p in raw.split("|")]
@@ -545,7 +545,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     @client.on(events.NewMessage(pattern=r"/fix_tool (.+)"))
     @authorized
     async def fix_tool_cmd(event):
-        import legacy.agent as agent_mod
+        import core.android_agent as agent_mod
         raw   = event.pattern_match.group(1).strip()
         parts = [p.strip() for p in raw.split("|")]
         if len(parts) < 2:
@@ -608,7 +608,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
         )
 
         # Send any files the sub-agent produced
-        import legacy.agent as agent_mod
+        import core.android_agent as agent_mod
         if result.files and agent_mod.telethon_client:
             for fpath in result.files:
                 try:
@@ -646,7 +646,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             "job_hunter", raw, {}, event.chat_id
         )
 
-        import legacy.agent as agent_mod
+        import core.android_agent as agent_mod
         if result.files and agent_mod.telethon_client:
             for fpath in result.files:
                 try:
@@ -772,7 +772,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             await event.reply(f"❌ File not found: `{path}`")
             return
 
-        import legacy.agent as agent_mod
+        import core.android_agent as agent_mod
         status_msg = await event.reply(f"📤 Sending `{os.path.basename(path)}`...")
         try:
             await agent_mod.telethon_client.send_file(event.chat_id, path)
@@ -802,7 +802,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                 fpath, cap = parts[0], (parts[1] if len(parts) > 1 else "")
                 
                 await status_msg.edit(f"📤 **Uploading download...**\nFile: `{os.path.basename(fpath)}`")
-                import legacy.agent as agent_mod
+                import core.android_agent as agent_mod
                 if agent_mod.telethon_client:
                     await agent_mod.telethon_client.send_file(event.chat_id, fpath, caption=cap or None)
                 else:
@@ -1682,7 +1682,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     # ── group messages ────────────────────────────────────────────────────────
     @client.on(events.NewMessage(chats=GROUP_ID))
     async def handle_group(event):
-        import legacy.agent as agent_mod
+        import core.android_agent as agent_mod
         global _waiting_for_bruno
         if not event.text:
             return

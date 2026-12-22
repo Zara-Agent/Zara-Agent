@@ -2,7 +2,7 @@
 
 Why this exists: `ollama signin` prints a connect URL and then BLOCKS polling
 ollama.com for the browser auth to complete (minutes). The old
-handle_ollama_quota_error in legacy/agent.py called it via blocking
+handle_ollama_quota_error in core/android_agent.py called it via blocking
 `subprocess.run(..., shell=True)` with NO timeout, so when the cloud quota
 /auth expired the WHOLE BOT FROZE until ollama's internal timeout fired -- and
 by the time the (now expired) link was finally sent, re-auth didn't take.

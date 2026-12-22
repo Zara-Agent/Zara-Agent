@@ -16,11 +16,11 @@ os.environ["AGENT_DATA_DIR"] = os.path.expanduser("~/.agent_data")
 
 try:
     import core.config as config
-    from legacy.agent import AndroidAgent
+    from core.android_agent import AndroidAgent
 except ImportError:
     sys.path.append(os.getcwd())
     import core.config as config
-    from legacy.agent import AndroidAgent
+    from core.android_agent import AndroidAgent
 
 # Parameter mapping for every tool
 MOCK_PARAMS = {
@@ -145,7 +145,7 @@ async def run_diagnostics():
         os.remove(temp_path)
     
     # Remove dynamic sub-agent if created
-    subagent_path = Path(__file__).parent / "diag_mock_subagent_agent.py"
+    subagent_path = Path(config.DATA_DIR) / "generated_agents" / "diag_mock_subagent_agent.py"
     if subagent_path.exists():
         subagent_path.unlink()
 

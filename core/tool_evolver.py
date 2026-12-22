@@ -1,5 +1,5 @@
 """
-evolver.py — Genetic evolution system for self-modifying tool code.
+tool_evolver.py — Genetic evolution system for self-modifying tool code.
 Tools that fail are evolved via LLM; successful variants become champions.
 """
 import hashlib

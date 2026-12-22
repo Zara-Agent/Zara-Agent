@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from legacy.memory import ConversationMemory  # noqa: E402
+from core.conversation_memory import ConversationMemory  # noqa: E402
 
 
 def _mem(tmp: Path) -> ConversationMemory:

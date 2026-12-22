@@ -1,5 +1,5 @@
 """
-memory.py — 4-layer SQLite conversation memory:
+conversation_memory.py — 4-layer SQLite conversation memory:
     messages   — full log, windowed for model context
     facts      — persistent user facts (auto-extracted + manual)
     summaries  — rolling digest when history grows large

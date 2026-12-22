@@ -11,7 +11,7 @@ from typing import Dict, List
 
 import requests
 
-from legacy.agent import AndroidAgent
+from core.android_agent import AndroidAgent
 from core.config import DATA_DIR, MODEL, OLLAMA_URL
 from core.system_prompt import build_system_prompt
 

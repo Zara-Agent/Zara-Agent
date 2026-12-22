@@ -206,7 +206,7 @@ def _make_router() -> web.RouteTableDef:
         # Check if we have a cached morning reflection from tonight's Dreaming consolidation
         cached_reflection = ""
         try:
-            from legacy.memory import ConversationMemory
+            from core.conversation_memory import ConversationMemory
             mem = ConversationMemory()
             cached_reflection = mem._meta_get(owner_id, "morning_reflection", "")
             if cached_reflection:
@@ -337,7 +337,7 @@ def _make_router() -> web.RouteTableDef:
         
         # Save sleep trigger timestamp for Dreaming Loop
         try:
-            from legacy.memory import ConversationMemory
+            from core.conversation_memory import ConversationMemory
             mem = ConversationMemory()
             mem._meta_set(owner_id, "last_sleep_trigger", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
             mem._meta_set(owner_id, "dream_done", "0")

@@ -328,7 +328,7 @@ async def instagram_download_fn(args, *, ctx):
     message = "\n\n".join(msg_parts)
     
     # Send via telegram
-    import legacy.agent as _a
+    import core.android_agent as _a
     client = getattr(_a, "telethon_client", None)
     if client is not None and ctx is not None and ctx.chat_id:
         try:
@@ -388,7 +388,7 @@ async def tiktok_download_fn(args, *, ctx):
     
     message = "\n\n".join(msg_parts)
     
-    import legacy.agent as _a
+    import core.android_agent as _a
     client = getattr(_a, "telethon_client", None)
     if client is not None and ctx is not None and ctx.chat_id:
         try:
@@ -458,7 +458,7 @@ async def social_download_fn(args, *, ctx):
     
     message = "\n\n".join(msg_parts)
     
-    import legacy.agent as _a
+    import core.android_agent as _a
     client = getattr(_a, "telethon_client", None)
     if client is not None and ctx is not None and ctx.chat_id:
         try:

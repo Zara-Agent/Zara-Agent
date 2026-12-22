@@ -1,17 +1,10 @@
 """
 main_v2.py — Stage 1d: gateway-integrated entry point.
 
-Strategy: do everything the old main.py does (preserving all side
-effects, registered tools, sub-agents, background loops, etc.), then
-ADD a parallel event handler that routes plain text through the new
-gateway and replies with the gateway's output in a separate message.
-
-This is intentionally additive. The old agent.py path is untouched.
-If v2 misbehaves, kill the v2 process and v1 (the old main.py) is
-still running unchanged.
-
-After we verify v2 produces good output, stage 1d-step2 will swap the
-old path for the gateway path entirely.
+Registers the Telegram handlers, tools, sub-agents and background loops,
+and routes plain text through the gateway. The original per-message agent
+(core/android_agent.py, driven by handlers.py) still serves the commands and
+media the gateway does not.
 
 Side-by-side mode:
   - User sends: "hi"
@@ -38,7 +31,7 @@ from telethon.sessions import StringSession
 
 # ── Preserve every import side effect the old main.py had ────────────────────
 # Sub-agents register themselves on import
-import legacy.agent as agent_mod
+import core.android_agent as agent_mod
 import agents.german_tutor as german_tutor_mod
 import proactive as proactive_mod
 import agents.subagent_base as subagent_mod
@@ -60,7 +53,7 @@ from core.config import (
     TELETHON_API_HASH, TELETHON_API_ID, TELETHON_SESSION,
 )
 from handlers import register_handlers
-from legacy.memory import ConversationMemory
+from core.conversation_memory import ConversationMemory
 from proactive import ChannelMonitor, ProactiveMessenger
 from agents.german_tutor import GermanTutor
 from core.security import SingleInstance
@@ -85,7 +78,7 @@ from gateway import (
     Gateway, GatewayConfig, ollama_llm, Skill, SkillRegistry,
 )
 from gateway.skill import CallContext   # gateway slash commands build one
-from legacy.memory import ConversationMemory as _Memory
+from core.conversation_memory import ConversationMemory as _Memory
 from tools.parse_tg_tool_schema import extract_schema_from_description
 from core.system_prompt import build_system_prompt as _build_v1_persona
 

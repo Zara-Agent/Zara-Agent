@@ -1157,7 +1157,7 @@ async def manga_download_fn(args, *, ctx=None):
         return f"📚 Built {out.name} ({size_mb:.1f}MB, {len(pages)} pages) → {out}"
     try:
         import importlib
-        client = getattr(importlib.import_module("legacy.agent"),
+        client = getattr(importlib.import_module("core.android_agent"),
                          "telethon_client", None)
         if client is None:
             return f"📚 Built {out.name} ({size_mb:.1f}MB) but no Telegram client → {out}"

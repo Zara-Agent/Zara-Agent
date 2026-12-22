@@ -91,7 +91,7 @@ async def _build_gateway():
 
     memory = None
     try:
-        from legacy.memory import ConversationMemory
+        from core.conversation_memory import ConversationMemory
         memory = ConversationMemory()
     except Exception as e:  # noqa: BLE001
         logger.warning("ConversationMemory unavailable: %s", e)

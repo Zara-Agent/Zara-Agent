@@ -2,7 +2,7 @@
 notion_tools — Notion integration for the v2 gateway.
 
 The legacy v1 agent had Notion (search/read/create/append) but it lived
-in `legacy/agent.py` and was never exposed to the v2 gateway — so once
+in `core/android_agent.py` and was never exposed to the v2 gateway — so once
 the gateway became primary, Zara lost Notion. This module re-implements
 the four operations cleanly and registers them as gateway skills.
 

@@ -44,7 +44,7 @@ from aiohttp import web
 logger = logging.getLogger(__name__)
 
 # ── lazy gateway singleton (v2 path) ──────────────────────────────────────────
-# The PWA chat used to instantiate legacy.agent.AndroidAgent per request.
+# The PWA chat used to instantiate core.android_agent.AndroidAgent per request.
 # That path is deprecated; we route through the v2 Gateway instead.
 _gw = None
 
@@ -104,7 +104,7 @@ async def _build_pwa_gateway():
 
     memory = None
     try:
-        from legacy.memory import ConversationMemory
+        from core.conversation_memory import ConversationMemory
         memory = ConversationMemory()
     except Exception as e:
         logger.warning(f"PWA: ConversationMemory unavailable: {e}")
