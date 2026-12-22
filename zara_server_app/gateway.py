@@ -46,7 +46,8 @@ async def _build_pwa_gateway():
     tools (which need a live TelegramClient and don't apply to the web).
     All memory pieces are None-safe."""
     from gateway.gateway import Gateway, GatewayConfig
-    from gateway.agent_loop import round_budget, ollama_llm
+    from gateway.agent_loop import round_budget
+    from gateway.gateway import ollama_llm
     from core.config import MODEL, OLLAMA_URL, DATA_DIR as _DD
     from core.system_prompt import build_system_prompt
 
