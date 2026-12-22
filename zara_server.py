@@ -71,34 +71,17 @@ from zara_server_app.gateway import (
 from zara_server_app import gateway
 _stats_hits: Dict[str, "deque[float]"] = defaultdict(deque)
 
-def _load_notifs() -> List[Dict]:
-    try:
-        if _NOTIFS_FILE.exists():
-            return json.loads(_NOTIFS_FILE.read_text())
-    except Exception:
-        pass
-    return []
-
-def _save_notif(title: str, body: str, url: str) -> None:
-    try:
-        notifs = _load_notifs()
-        import datetime
-        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        notifs.insert(0, {
-            "title": title,
-            "body": body,
-            "url": url,
-            "ts": timestamp
-        })
-        notifs = notifs[:100]
-        _NOTIFS_FILE.write_text(json.dumps(notifs))
-    except Exception as e:
-        logger.warning(f"Could not save notification: {e}")
-
-# ── In-memory state ───────────────────────────────────────────────────────────
-_mode_state:    Dict        = {"mode": "friday"}
+from zara_server_app.store import (
+    _load_mode,
+    _load_notifs,
+    _load_subs,
+    _mode_state,
+    _save_mode,
+    _save_notif,
+    _save_subs,
+)
+from zara_server_app import store
 _sessions:      Dict        = {}   # token → expires_ts
-_push_subs:     List[Dict]  = []   # Web Push subscriptions
 _weather_cache: Dict        = {"ts": 0.0, "data": {}}
 _apod_cache:    Dict        = {"ts": 0.0, "url": "", "title": "", "date": ""}
 _vapid_private: Optional[str] = None
@@ -114,42 +97,6 @@ _NO_AUTH = frozenset({
     "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png",
     "/apple-touch-icon-120x120.png", "/apple-touch-icon-120x120-precomposed.png",
 })
-
-
-# ── Mode persistence ──────────────────────────────────────────────────────────
-
-def _load_mode() -> None:
-    global _mode_state
-    try:
-        if _MODE_FILE.exists():
-            _mode_state.update(json.loads(_MODE_FILE.read_text()))
-    except Exception:
-        pass
-
-
-def _save_mode() -> None:
-    try:
-        _MODE_FILE.write_text(json.dumps(_mode_state))
-    except Exception as e:
-        logger.warning(f"Could not save mode: {e}")
-
-
-# ── Push subscription persistence ─────────────────────────────────────────────
-
-def _load_subs() -> List[Dict]:
-    try:
-        if _SUBS_FILE.exists():
-            return json.loads(_SUBS_FILE.read_text())
-    except Exception:
-        pass
-    return []
-
-
-def _save_subs(subs: List[Dict]) -> None:
-    try:
-        _SUBS_FILE.write_text(json.dumps(subs))
-    except Exception as e:
-        logger.warning(f"Could not save subs: {e}")
 
 
 # ── VAPID keys ────────────────────────────────────────────────────────────────
@@ -2839,13 +2786,12 @@ async def api_push_subscribe(request: web.Request) -> web.Response:
     endpoint = sub.get("endpoint")
     if not endpoint:
         return web.json_response({"error": "missing endpoint"}, status=400)
-    global _push_subs
     # Replace existing subscription for the same endpoint
-    _push_subs = [s for s in _push_subs if s.get("endpoint") != endpoint]
-    _push_subs.append(sub)
-    _save_subs(_push_subs)
+    store._push_subs = [s for s in store._push_subs if s.get("endpoint") != endpoint]
+    store._push_subs.append(sub)
+    _save_subs(store._push_subs)
     logger.info(f"Push subscription registered: {endpoint[:70]}")
-    return web.json_response({"status": "ok", "subscriptions": len(_push_subs)})
+    return web.json_response({"status": "ok", "subscriptions": len(store._push_subs)})
 
 
 # ── API: push send ────────────────────────────────────────────────────────────
@@ -2871,15 +2817,14 @@ async def api_push_send(request: web.Request) -> web.Response:
 
     _save_notif(payload["title"], payload["body"], payload["url"])
 
-    global _push_subs
 
-    if not _push_subs:
+    if not store._push_subs:
         return web.json_response({"status": "ok", "sent": 0,
                                    "note": "no subscriptions registered"})
 
     sent = 0
     expired: List[str] = []   # None → gone, purge
-    for sub in list(_push_subs):
+    for sub in list(store._push_subs):
         result = await _send_push_to_sub(sub, payload)
         if result is True:
             sent += 1
@@ -2889,12 +2834,12 @@ async def api_push_send(request: web.Request) -> web.Response:
         # result is False → transient failure, keep the subscription
 
     if expired:
-        _push_subs = [s for s in _push_subs if s.get("endpoint") not in expired]
-        _save_subs(_push_subs)
+        store._push_subs = [s for s in store._push_subs if s.get("endpoint") not in expired]
+        _save_subs(store._push_subs)
         logger.info(f"Removed {len(expired)} expired push subscription(s)")
 
     return web.json_response({"status": "ok", "sent": sent,
-                               "total": len(_push_subs) + len(expired)})
+                               "total": len(store._push_subs) + len(expired)})
 
 
 # ── API: weather ──────────────────────────────────────────────────────────────
@@ -3475,9 +3420,8 @@ def make_app() -> web.Application:
     except Exception as e:
         logger.error(f"Failed to register sub-agents in server process: {e}", exc_info=True)
 
-    global _push_subs
-    _push_subs = _load_subs()
-    logger.info(f"Loaded {len(_push_subs)} push subscription(s)")
+    store._push_subs = _load_subs()
+    logger.info(f"Loaded {len(store._push_subs)} push subscription(s)")
 
     app = web.Application(middlewares=[auth_middleware])
 
