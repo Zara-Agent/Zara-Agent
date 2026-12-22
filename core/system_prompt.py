@@ -83,8 +83,7 @@ _MODE_OVERLAYS = {
 # overlay is reachable from every surface the moment it is added.  handlers.py
 # (/mode on Telegram), discord_bot.py and zara_server.py (PWA) all validate
 # against THIS — they used to keep their own hardcoded copies, which drifted:
-# 'flirty' existed as an overlay but Telegram's /mode rejected it and the PWA
-# silently rewrote it to 'friday'.  Do not re-introduce a local copy.
+# Do not re-introduce a local copy.
 VALID_MODES = frozenset(_MODE_OVERLAYS)
 
 
@@ -124,25 +123,13 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
     # (telethon user-account tools + tg:// mentions) or "discord" (channel
     # reply, send_file/speak/reminders, <@id> mentions, no cross-chat tools).
     mode, _unused_flirty = get_zara_mode()
-    # 2026-09-07: the 'flirty' and 'hermes' overlays were removed at Owner's
-    # request. A stored mode of either now falls through to casual, which also
-    # makes the Sam flirty-override below unnecessary.
+    # A stored mode that no longer exists falls through to casual.
     if mode not in _MODE_OVERLAYS:
         mode = "casual"
-    # NOTE: 'flirty' is now a real mode (no remap to friday).  The flirty
-    # overlay itself is Owner-only — see _MODE_OVERLAYS['flirty'] for the
-    # steer.  We still apply a hard override here for safety: if the
-    # active chat is Sam, never serve the flirty overlay — fall back
-    # to friday (formal) or casual (warm) based on the user's stored
-    # preference for Sam's mode.
 
     name = "sam" if str(chat_id) == "123456781" else "Owner"
     sir_maam = "ma'am" if name == "sam" else "sir"
 
-    # Sam override: flirty mode is Owner-only.  When the active chat
-    # is Sam's, switch out of flirty to friday (default) or to
-    # whatever the user has Sam set to in zara_mode.json (read again
-    # here for a per-chat value).
     concise_instruction = (
         "Keep replies tight and free of filler, but always conversational — a genuine "
         "reply with some life in it, never a one-word acknowledgement. "

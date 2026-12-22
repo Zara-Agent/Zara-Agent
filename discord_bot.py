@@ -787,8 +787,7 @@ def _addressed(message, client, identity) -> bool:
 
 # The selectable mode list is owned by core.system_prompt (derived from
 # _MODE_OVERLAYS), NOT duplicated here.  Discord's hardcoded copy happened to
-# be correct, but Telegram's was missing 'flirty' and the PWA's was missing
-# 'flirty' + 'hermes' -- four copies, three of them drifting.  One source now.
+# be correct, but the Telegram and PWA copies had drifted.  One source now.
 from core.system_prompt import VALID_MODES as _VALID_MODES
 
 

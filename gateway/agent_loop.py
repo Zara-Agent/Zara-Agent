@@ -964,7 +964,8 @@ class AgentLoop:
                     # through to _enforce_action_claims which sees no "done"/
                     # "inflight" claim and returns the promise unchanged, triggering
                     # the "stopped on a promise without doing it" auto-continue loop.
-                    if not _grounding_retried and _kind in ("done", "request"):
+                    if (not _girl_only and not _grounding_retried
+                            and _kind in ("done", "request")):
                         # Don't just make her confess — send her back to get
                         # the real answer. Once per turn so a model that keeps
                         # answering from memory cannot spin here.
@@ -1418,7 +1419,9 @@ class AgentLoop:
         # reasoner, researcher, autonomy — on the full toolset.
         mode = getattr(session, "active_mode", None) or "task"
         allowed = getattr(session, "tool_allowlist", None)
-        if allowed is not None:
+        if girl_chat_on(session):
+            specs = []   # girls have no tools (_NO_FAKE_DONE says so)
+        elif allowed is not None:
             specs = [self.registry.get(n).spec() for n in sorted(allowed) if self.registry.get(n)]
         else:
             specs = self.registry.specs_for_mode(mode)
@@ -1468,7 +1471,7 @@ class AgentLoop:
                              owner=self.owner),
             girl_block,
             _extras_for(session),
-            self._registry_summary_extras(),
+            "" if _girl_chat else self._registry_summary_extras(),
         ]))
         return SystemMessage(content=build_hermes_system_prompt(
             tools_block=tools_block,
@@ -1634,6 +1637,8 @@ class AgentLoop:
         return r
 
     async def _execute_tool(self, call: ToolCall, ctx: CallContext) -> Any:
+        if ctx is not None and girl_chat_on(ctx.session):
+            return f"[blocked] {call.name}: there are no tools in this chat."
         skill = self.registry.get(call.name)
         if skill is None:
             return f"[error] unknown tool: {call.name}"
@@ -2216,7 +2221,8 @@ def _with_age(text: str, ts: float) -> str:
 _BARE_CALL_RE = _re.compile(r"^\s*`?([a-z][a-z0-9_]{2,40})((?:\s+[a-z_]+=\S+)*)`?\s*$")
 
 
-_ZARA_MEMORY_KEYS = ("memory_recall", "earlier_sessions", "memory_pending_pii")
+_ZARA_MEMORY_KEYS = ("memory_recall", "earlier_sessions", "memory_pending_pii",
+                     "owner_reaction_signals")
 
 
 def _extras_for(session) -> str:

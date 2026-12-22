@@ -376,7 +376,6 @@ VOICE_PITCH      = os.environ.get("VOICE_PITCH", "+0Hz")
 # ── Sticker packs ─────────────────────────────────────────────────────────────
 PYTHONHUB_CHANNEL   = "PythonHub"
 STICKER_PACK_NORMAL = "agent_stickers_normal"
-STICKER_PACKS_FLIRTY = []
 
 # ── Bootstrap memory ──────────────────────────────────────────────────────────
 BOOTSTRAP_BUDGET = int(os.environ.get("BOOTSTRAP_BUDGET_CHARS", "4000"))

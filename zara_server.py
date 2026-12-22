@@ -3,7 +3,7 @@ zara_server.py — Zara PWA Dashboard & Web Push Server
 ======================================================
 Aiohttp server providing:
   • Session-authenticated dashboard (cookie-based, 7-day TTL)
-  • Mode control  (casual / flirty / jarvis / pro + flirty-level 1-10)
+  • Mode control  (casual / friday / jarvis / pro)
   • Weather widget via Open-Meteo (Bangalore, no API key)
   • System stats  (battery, memory, storage via termux-api / procfs)
   • PWA manifest + service worker (both served auth-free)

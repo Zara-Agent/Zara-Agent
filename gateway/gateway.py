@@ -1311,7 +1311,7 @@ def _builtin_skills() -> list[Skill]:
             return "[error] sticker cache or telethon client not initialized"
         if not getattr(cache, "loaded", False):
             return "[error] sticker cache not loaded yet — try again in a few seconds"
-        category = args.get("category", "normal")
+        category = "normal"
         doc = cache.get(category)
         if doc is None:
             return f"[error] no sticker available in category {category!r}"
@@ -3092,8 +3092,8 @@ def _builtin_skills() -> list[Skill]:
         Skill("rollback_skill", "Revert an evolved skill to its most recent backup from the mutation log. Use after a self-edit broke the skill. The skill is hot-reloaded after rollback so the registry has the old version live. Built-in skills can't be rolled back.",
               {"properties": {"name": {"type": "string", "description": "name of the evolved skill to revert"}}, "required": ["name"]},
               rollback_skill_fn, category="meta", tags=["self-modify", "evolution", "rollback", "recovery"]),
-        Skill("send_sticker", "Send a Telegram sticker to the current chat. If the sticker cache is empty, returns an error string — does not hallucinate a send. Use this when the user asks for a sticker, a reaction emoji feels too thin, or a playful response calls for one. By default picks from the 'normal' pack; pass category='flirty' to pick from the flirty pack if any are configured.",
-              {"properties": {"category": {"type": "string", "default": "normal", "description": "which pack to draw from: 'normal' (default) or 'flirty'"}}, "required": []},
+        Skill("send_sticker", "Send a Telegram sticker to the current chat. If the sticker cache is empty, returns an error string — does not hallucinate a send. Use this when the user asks for a sticker, a reaction emoji feels too thin, or a playful response calls for one.",
+              {"properties": {}, "required": []},
               send_sticker_fn, category="messaging", always_on=True, tags=["telegram", "sticker", "send"]),
         Skill("speak", "Voice-on-demand: read text aloud and send it as a Telegram voice note to this chat. Use whenever Owner wants something spoken — 'say this', 'voice this', 'give me the voice for this transcript', 'read it to me', or asks for a voice/audio reply. Pass the exact text to speak (a transcript, a passage, your own reply). It synthesizes real speech (edge-tts) and sends a voice note. Long text is fine — it voices the whole thing.",
               {"properties": {"text": {"type": "string", "description": "the text/transcript to read aloud"}, "max_chars": {"type": "integer", "default": 4000, "description": "cap on characters voiced; raise for very long transcripts"}}, "required": ["text"]},

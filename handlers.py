@@ -873,8 +873,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
     # ── /mode ─────────────────────────────────────────────────────────────────
     # Usage: /mode <mode>.  The selectable list comes from
     # core.system_prompt.VALID_MODES (derived from _MODE_OVERLAYS) — do NOT
-    # hardcode it here again.  A local copy is what made 'flirty' unreachable
-    # from Telegram while it worked fine on Discord.
+    # hardcode it here again.
     @client.on(events.NewMessage(pattern=r"/mode ?(.*)"))
     @authorized
     async def mode_cmd(event):

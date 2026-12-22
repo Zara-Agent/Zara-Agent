@@ -707,7 +707,7 @@ def apply_guards(
     entirely-synchronous part: memory-enforce + write-gate offer.
     """
     report: dict = {}
-    if bootstrap_store := getattr(gateway, "bootstrap_store", None):
+    if not skip_memory and (bootstrap_store := getattr(gateway, "bootstrap_store", None)):
         outcome = enforce_memory_intent(
             chat_id=chat_id, text=text, result=result,
             bootstrap_store=bootstrap_store,
@@ -783,7 +783,7 @@ async def apply_async_guards(
         except Exception as e:
             logger.exception(f"recency guard wrapper failed: {e}")
 
-    if bootstrap_store := getattr(gateway, "bootstrap_store", None):
+    if not skip_memory and (bootstrap_store := getattr(gateway, "bootstrap_store", None)):
         try:
             outcome = enforce_memory_intent(
                 chat_id=chat_id, text=text, result=result,

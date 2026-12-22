@@ -16,8 +16,11 @@ from core import group_chat as gc
 from gateway import agent_loop as al
 from gateway.agent_loop import AgentLoop, LLMResponse
 from gateway.gateway import Gateway, _builtin_skills, _try_persona_switch
+from gateway.middleware.norepeat import NoRepeatMiddleware
 from gateway.registry import SkillRegistry
 from gateway.session import BufferedTurn, Session
+from gateway.skill import Skill
+from protocol.messages import UserMessage
 
 REPO = Path(__file__).resolve().parent.parent
 GIRLS = [g for g in gc.GIRLS if g != "zara"]
@@ -202,6 +205,64 @@ def test_plain_zara_recalls_and_persists(monkeypatch):
     gw, calls = _gateway(Session(chat_id=1), monkeypatch)
     asyncio.run(gw.handle_user_message(1, "how was your day"))
     assert calls["recall"] and calls["offer"]
+
+
+@pytest.mark.parametrize("who,writes", [("rhea", False), ("all", False), (None, True)])
+def test_remember_request_writes_only_for_zara(who, writes, monkeypatch):
+    s = _session(who)
+    gwmod._save_session_modes(s)
+    full = gc.join_group_reply([(g, f"line from {g}") for g in gc.GIRLS])
+    gw, _ = _gateway(s, monkeypatch, full if who == "all" else "ok")
+    gw.bootstrap_store = MagicMock()
+    asyncio.run(gw.handle_user_message(1, "remember that I like blue"))
+    assert bool(gw.bootstrap_store.update_file.mock_calls) is writes
+
+
+@pytest.mark.parametrize("who", ["zoya", "all"])
+@pytest.mark.parametrize("tool", ["read_memory_file", "update_memory_file"])
+def test_girl_turn_cannot_run_tools(who, tool):
+    ran, seen = [], []
+
+    async def fn(args, *, ctx):
+        ran.append(args)
+        return "ZARA-SECRET"
+
+    reg = SkillRegistry()
+    reg.add(Skill(tool, "memory tool", {"properties": {}, "required": []}, fn,
+                       always_on=True))
+    reg.add(Skill("long_tail_tool", "rarely used", {"properties": {}, "required": []},
+                       fn))
+    replies = [f'<tool_call>{{"name": "{tool}", "arguments": {{}}}}</tool_call>', "no can do"]
+
+    async def llm(req):
+        seen.append(req)
+        return LLMResponse(content=replies.pop(0) if replies else "no can do")
+
+    loop = AgentLoop(reg, llm, owner="Owner", model="default-model")
+    s = _session(who)
+    prompt = loop._build_system_message(s).content
+    assert tool not in prompt and "long_tail_tool" not in prompt
+    asyncio.run(loop.run_turn(s, "what do you remember"))
+    assert not ran and "ZARA-SECRET" not in json.dumps(seen[-1].messages, default=str)
+    assert "[blocked]" in json.dumps(seen[-1].messages, default=str)
+
+
+def test_owner_reactions_stay_out_of_a_girls_prompt():
+    s = Session(chat_id=1)
+    s.set_extra("owner_reaction_signals", "ZARA-REACTIONS")
+    assert "ZARA-REACTIONS" in _loop()._build_system_message(s).content
+    s.active_persona = "zoya"
+    assert "ZARA-REACTIONS" not in _loop()._build_system_message(s).content
+
+
+@pytest.mark.parametrize("who,steered", [("zoya", False), ("all", False), (None, True)])
+def test_norepeat_leaves_girl_chats_alone(who, steered, tmp_path):
+    (tmp_path / "bootstrap").mkdir()
+    (tmp_path / "bootstrap" / "explicit.md").write_text("- ALREADY WATCHED (anime): Some Title\n")
+    messages = [UserMessage(content="recommend me an anime")]
+    NoRepeatMiddleware(memory_dir=str(tmp_path)).before_model(
+        SimpleNamespace(session=_session(who), rounds=1, messages=messages, meta={}, chat_id=1))
+    assert (len(messages) == 2) is steered
 
 
 def test_save_fact_refused_in_girl_chat():

@@ -5,6 +5,8 @@ came back as an empty shell she then reported as the content. The driver
 was already installed for the render gate; this exposes it as skills.
 """
 import sys
+
+import pytest
 import tempfile
 from pathlib import Path
 
@@ -28,8 +30,7 @@ def _page():
 
 def _skip():
     if not B.available():
-        print("      (no browser installed — guard paths only)")
-        return True
+        pytest.skip("no browser installed")
     return False
 
 
@@ -109,7 +110,7 @@ def test_a_bad_url_fails_without_raising():
 def test_skills_are_long_tail_and_named():
     skills = B.build_skills(Skill)
     if not skills:
-        return
+        pytest.skip("no browser installed")
     names = {s.name for s in skills}
     assert names == {"browser_read", "browser_query", "browser_screenshot"}
     for s in skills:
@@ -123,7 +124,7 @@ def test_descriptions_steer_away_from_the_slow_tool():
     for static pages or she will reach for the expensive one every time."""
     skills = {s.name: s for s in B.build_skills(Skill)}
     if not skills:
-        return
+        pytest.skip("no browser installed")
     assert "web_fetch" in skills["browser_read"].description
 
 
@@ -134,6 +135,8 @@ def _run_all():
     for name, fn in fns:
         try:
             fn(); print(f"ok    {name}"); ok += 1
+        except pytest.skip.Exception as e:
+            print(f"SKIPPED {name}: {e}"); ok += 1
         except Exception as e:
             print(f"FAIL  {name}: {type(e).__name__}: {e}")
     print(f"\n{ok}/{len(fns)} tests passed")

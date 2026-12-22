@@ -9,7 +9,7 @@ Covers:
   - test_v1_writes_assistant_turn        — same, assistant role
   - test_v1_pii_blocks_write             — dirty turn dropped silently
   - test_v1_no_store_is_noop             — no store, no exception
-  - test_v1_helper_returns_fast          — under 50ms (no I/O blocking)
+  - test_v1_helper_returns_fast          — returns while the write is still blocked
   - test_v1_dedupes_on_same_ts_iso       — idempotent on (day,ts,role)
   - test_v1_handles_mixed_roles          — user+assistant in same second
 """
@@ -112,13 +112,22 @@ def test_v1_no_store_is_noop():
 
 
 def test_v1_helper_returns_fast():
-    a, s = _build_agent_with_store()
-    t0 = time.perf_counter()
+    """The caller must not wait for the write. Judged by ordering, not by a
+    wall-clock limit that a loaded machine can miss."""
+    a, _ = _build_agent_with_store()
+    release, done = threading.Event(), threading.Event()
+
+    def slow_write(*_args):
+        release.wait(5)
+        done.set()
+
+    a._write_turn_bg = slow_write
     a._enqueue_memory_write(1, "user", "quick check",
-                           ts_iso="2026-06-04T10:00:00")
-    elapsed = (time.perf_counter() - t0) * 1000  # ms
-    # bg thread should do the work; the helper itself returns in <50ms
-    assert elapsed < 50, f"helper took {elapsed:.1f}ms (should be <50)"
+                            ts_iso="2026-06-04T10:00:00")
+    returned_first = not done.is_set()
+    release.set()
+    assert returned_first, "helper waited for the write"
+    assert done.wait(5), "the write never ran"
 
 
 def test_v1_dedupes_on_same_ts_iso():

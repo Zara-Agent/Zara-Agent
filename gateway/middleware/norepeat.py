@@ -2,7 +2,7 @@
 
 The bug
 -------
-`.memory/bootstrap/explicit.md` records "a chat message". That
+`.memory/bootstrap/explicit.md` records "anime he enjoys: <7 titles>". That
 line is in every prompt, so when Owner asks for a recommendation the model
 takes the path of least resistance and recites it back -- recommending him
 things he told her he already watches. Meanwhile `anime_recommend` (AniList's
@@ -19,7 +19,7 @@ When the current message reads as a recommendation request, append an
 explicit directive as the final user message: call the tool, and do not
 re-suggest anything already watched or already suggested recently.
 
-"a chat message" is read from her own conversation index rather than a
+"Recently suggested" is read from her own conversation index rather than a
 new store, so it stays true even across restarts, and is cached so a chatty
 turn does not hammer sqlite.
 """
@@ -33,6 +33,8 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Optional
+
+from core.group_chat import girl_chat_on
 
 from . import Middleware, TurnContext
 
@@ -124,6 +126,8 @@ class NoRepeatMiddleware(Middleware):
         # Only on the first round: once tools have run, the directive has
         # served its purpose and repeating it just wastes context.
         if tc.rounds != 1 or not tc.messages:
+            return
+        if girl_chat_on(tc.session):   # the seen list is Zara's memory
             return
         last = tc.messages[-1]
         text = getattr(last, "content", "")
