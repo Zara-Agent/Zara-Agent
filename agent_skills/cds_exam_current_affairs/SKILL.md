@@ -1,9 +1,9 @@
 ---
-name: cds_exam_current_affairs_fixed
+name: cds_exam_current_affairs
 description: CDS exam current affairs — uses only allowed tools and saves early
 ---
 
-# cds_exam_current_affairs (fixed)
+# cds_exam_current_affairs
 
 ## Goal
 Produce a focused current-affairs digest for CDS written exam prep and save it with `save_report`.

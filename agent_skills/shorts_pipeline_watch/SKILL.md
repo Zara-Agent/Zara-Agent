@@ -1,9 +1,9 @@
 ---
-name: shorts_pipeline_watch_fixed
+name: shorts_pipeline_watch
 description: Shorts pipeline watch — uses only allowed tools and saves early
 ---
 
-# shorts_pipeline_watch (fixed)
+# shorts_pipeline_watch
 
 ## Goal
 Check the bytsyz1 YouTube Shorts pipeline health and save a brief status with `save_report`.

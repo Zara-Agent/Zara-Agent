@@ -1,9 +1,9 @@
 ---
-name: daily_defense_brief_fixed
+name: daily_defense_brief
 description: Daily defence brief for CDS/SSB prep — uses only allowed tools and saves early
 ---
 
-# daily_defense_brief (fixed)
+# daily_defense_brief
 
 ## Goal
 Produce a concise daily defence brief for CDS/SSB preparation and save it with `save_report`.
