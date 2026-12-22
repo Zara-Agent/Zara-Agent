@@ -82,6 +82,8 @@ flowchart LR
 | Path | What lives there |
 |---|---|
 | `main_v2.py`, `discord_bot.py`, `nim_shim.py` | Entry points: Telegram, Discord, the NIM shim |
+| `zara_server.py`, `zara_server_app/` | PWA dashboard: entry point, and its routes, pages, auth and push code |
+| `discord_app/`, `telegram_app/` | Helpers behind the Discord and Telegram entry points |
 | `gateway/` | Orchestrator, sessions, personas, turn loop |
 | `agents/` | Sub-agents and their shared base class |
 | `core/` | Config, autonomy, briefing, `safe_exec`, résumé and job pipeline |
