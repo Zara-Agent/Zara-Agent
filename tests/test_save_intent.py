@@ -3,7 +3,7 @@
 Run with the system python (the function is pure stdlib):
     python3 test_save_intent.py
 
-Tests import _is_save_intent directly from main_v2.py. main_v2.py imports
+Tests import _is_save_intent directly from telegram_app/text_helpers.py. main_v2.py imports
 heavy deps (telethon etc.) at module load, so we stub the heavy names in
 sys.modules BEFORE importing, then assert the helper itself is callable.
 """
@@ -13,9 +13,9 @@ import types
 import importlib.util
 from pathlib import Path
 
-MAIN_V2 = Path(__file__).resolve().parent.parent / "main_v2.py"
+MAIN_V2 = Path(__file__).resolve().parent.parent / "telegram_app" / "text_helpers.py"
 
-# --- load _is_save_intent from main_v2.py without executing the full module ---
+# --- load _is_save_intent from telegram_app/text_helpers.py without executing the full module ---
 # Strategy: read the source, extract just the _is_save_intent function def via
 # exec on a trimmed source slice. Cheaper than stubbing the whole import graph.
 _src = MAIN_V2.read_text(encoding="utf-8")
