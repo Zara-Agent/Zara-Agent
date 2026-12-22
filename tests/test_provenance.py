@@ -56,7 +56,7 @@ def test_for_role_fallback():
 
 
 def test_only_external_tool_gets_a_rendered_label():
-    """UNKNOWN is untrusted but deliberately NOT rendered: many of many
+    """UNKNOWN is untrusted but deliberately NOT rendered: nearly all
     legacy turns are UNKNOWN, so marking it would fire on ~99.5% of recalled
     lines — no signal, ~20 wasted tokens a turn, and it teaches the model to
     skip provenance markers so the one that matters stops landing."""

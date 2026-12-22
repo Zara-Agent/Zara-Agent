@@ -5,7 +5,7 @@ Cour 4 Ep 5 had aired on 2026-08-22:
 
     "what chapter does the newest bleach tybw cour4 ep is?"
       -> "cour 3 (ep 27-39) july 2024 mein khatam hua tha..."
-    "a chat message"
+    "what is the latest episode"
       -> "cour 3 ka last episode -- episode 39 -- july 2024 mein aaya tha."
 
 The delegation guard does not cover it (not work-shaped) and the agent_loop

@@ -32,6 +32,19 @@ ZARA_MTPROXY       = os.environ.get("ZARA_MTPROXY", "")
 # ── Ubuntu daemon ─────────────────────────────────────────────────────────────
 UBUNTU_PORT        = int(os.environ.get("UBUNTU_PORT", "8081"))
 UBUNTU_SECRET      = os.environ.get("WEBHOOK_SECRET", "change-me")
+# Optional second person: addressed by GUEST_NAME when writing from GUEST_CHAT_ID
+# (the id must also be in ALLOWED_CHAT_IDS). Empty id = everyone is "Owner".
+GUEST_CHAT_ID      = os.environ.get("GUEST_CHAT_ID", "").strip()
+GUEST_NAME         = os.environ.get("GUEST_NAME", "").strip() or "Sam"
+
+
+def chat_user_name(chat_id) -> str:
+    """Name the prompts use for whoever is writing from ``chat_id``."""
+    if GUEST_CHAT_ID and str(chat_id) == GUEST_CHAT_ID:
+        return GUEST_NAME.lower()
+    return "Owner"
+
+
 DATA_DIR           = os.environ.get("AGENT_DATA_DIR", "/data/data/com.termux/files/home/.agent_data")
 MEMORY_DIR         = os.environ.get("AGENT_MEMORY_DIR", "/data/data/com.termux/files/home/zara_memory")
 # Per-agent sandboxes: each sub-agent gets agent_workspaces/<agent>/ with
@@ -271,7 +284,7 @@ def fallback_model_chain(requested: str) -> list:
 # ── Portfolio analytics channel ───────────────────────────────────────────────
 # The portfolio site posts a message per visit + per contact-form inquiry to
 # this private channel. Zara captures them SILENTLY (no ping) and builds
-# analytics. Override via env if the channel changes; "" disables capture.
+# analytics. Set the channel id in the env; unset or "" disables capture.
 PORTFOLIO_CHANNEL_ID = int(os.environ.get("PORTFOLIO_CHANNEL_ID", "") or 0)
 
 # ── Autonomy (self-directed agency loop) ──────────────────────────────────────
@@ -328,7 +341,7 @@ PROACTIVE_ENABLED   = os.environ.get("PROACTIVE_ENABLED", "1") == "1"
 
 # Persist the on/off choice so it SURVIVES RESTARTS. Without this, turning
 # proactive off only flipped an in-memory flag — the next restart reset it
-# to the env default (on), so "I turned it off but it came back" was real.
+# to the env default (on), so it came back was real.
 # set_proactive_enabled() writes the file + updates the live flag; the
 # persisted value is loaded here at import so every startup honours the
 # last choice.

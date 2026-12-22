@@ -54,8 +54,8 @@ and read by `get_zara_mode()` (30 s cache). Modes: **casual** (default,
 warm Hinglish), **friday**, **jarvis**, **pro**.
 Each is a text overlay in `_MODE_OVERLAYS`. Switch with `/mode <name>`.
 
-Per-chat identity: the prompt is built for "Owner" by default, or "Sam"
-for chat id `123456781`.
+Per-chat identity: the prompt is built for "Owner" by default, or for
+`GUEST_NAME` in the chat whose id is `GUEST_CHAT_ID` (both env, optional).
 
 Picking who talks is separate (`core/group_chat.py`): `/zoya`, `/myra`, `/sia`,
 `/nova` or `/rhea` hands the chat to that girl, `/all` is a group chat with

@@ -21,7 +21,7 @@ facts** + **episodic day files**.
 | # | Layer | Status | Evidence (2026-08-18) |
 |---|-------|--------|------------------------|
 | 1 | Hot context (bootstrap `.md`) | **LIVE** | 8 files in `.memory/bootstrap/` |
-| 2 | Keyword / FTS5 | **LIVE** | `index.sqlite`: many turns, many FTS rows |
+| 2 | Keyword / FTS5 | **LIVE** | `index.sqlite` turns table plus FTS rows |
 | 3 | Vector / semantic | **LIVE** | `vectors.sqlite`: 12,612 vectors, 100% coverage |
 | 4 | Structured facts | **LIVE (thin)** | 3 rows — real, but barely populated |
 | 5 | Episodic day files | **LIVE** | `.memory/YYYY-MM-DD.md`, FTS-indexed |
@@ -92,7 +92,7 @@ A numpy-free fallback (`_scan_python`) is kept and tested.
 `get_facts_ranked` (`3·coverage + recency`, 14-day half-life).
 
 **It holds 3 rows.** Treat this layer as available, not as populated. A
-fourth row — `schedule: "a chat message"`
+fourth row — `schedule: "team meeting at 11 AM, dentist appointment at 4 PM"`
 — was auto-extracted, never true as a *standing* fact, and was removed on
 2026-08-18 (backup: `zara_memory/facts-backup-20260818.sql`). That single row
 is the argument for keeping auto-extraction on a short leash: it is rendered
@@ -100,7 +100,8 @@ into every prompt, so one fabricated fact becomes a fabrication she repeats.
 
 As of 2026-08-18 facts are rendered into the recall block under
 `## Facts on file`, deliberately **separate** from recalled conversation: a
-curated `location: City` is a different kind of claim from "a chat message", and merging them invites quoting old chat as established
+curated `location: City` is a different kind of claim from "something
+Owner once said", and merging them invites quoting old chat as established
 fact.
 
 ## 5. Episodic — **LIVE**
@@ -117,7 +118,7 @@ the episodic store; the day files plus `index.sqlite` are.
 hand-tuned constant in `recall._merge_semantic`:
 
 ```python
-score += 2.5 * cos      # 2.5 chosen by eye against "a chat message" bm25 scores
+score += 2.5 * cos      # 2.5 chosen by eye against "roughly 0..4" bm25 scores
 ```
 
 Arms score on incompatible scales — bm25 is unbounded and lower-is-better,
@@ -148,7 +149,7 @@ any drift in bm25 scaling silently re-weights the whole system.
    mediocre one from yesterday — the wrong failure for a bot whose value is
    long-horizon recall. `mode="decay"` implements the literal reading for A/B.
    (The earlier draft wrote `exp(-days/30)` while labelling the knob
-   "a chat message"; those are different numbers — `exp` gives a 20.8-day
+   "half-life 30 days"; those are different numbers — `exp` gives a 20.8-day
    half-life. The code implements the label.)
 3. **MMR** — `λ·rel − (1−λ)·max sim(d, selected)`, cosine when both items
    have vectors, token-Jaccard otherwise. Relevance is normalised by the
@@ -187,7 +188,7 @@ Bootstrap files, `index.sqlite` and `vectors.sqlite` all persist; nightly
 | Trigger | Tool | Layer |
 |---------|------|-------|
 | Owner states a fact | `save_fact` | 4 |
-| "a chat message" | `update_memory_file` | 1 |
+| "remember this" | `update_memory_file` | 1 |
 | Every turn | `Store.append_turn` (+ `on_append` embed) | 2, 3, 5 |
 | Idle / nightly | `memory_idle` | 1, 5 |
 | Document indexed | `index_document` | separate doc index |
@@ -209,7 +210,7 @@ Bootstrap files, `index.sqlite` and `vectors.sqlite` all persist; nightly
 - **LIVE** — PII guard scrubs writes and re-scans the rendered block;
   `mutation_history` audits bootstrap edits; `decay_facts` retires stale
   *auto* facts after 60 days and never touches `source='agent'|'manual'`.
-- **NOT BUILT** — the "a chat message" TTL. Day files and
+- **NOT BUILT** — the "raw chat logs retained 90 days" TTL. Day files and
   turn vectors are kept forever. Deliberately left unbuilt: it deletes user
   data and nothing currently needs the space.
 
@@ -247,7 +248,8 @@ spanned 2.0× (1.705× across the store's real 76-day range).
 
 Recency therefore had **more dynamic range than the whole relevance
 ordering**: at `k = 60` the last item in a 35-candidate list could overtake
-rank 1 on freshness alone, making the output effectively "a chat message"
+rank 1 on freshness alone, making the output effectively "sorted by age,
+tie-broken by relevance."
 
 Measured on the live store, candidate sets frozen so ranking is the only
 variable (n=121 known-item, n=80 paraphrase):

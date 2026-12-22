@@ -2,7 +2,7 @@
 
 The main_v2 anti-hallucination net appended "N tool(s) failed ... the model may
 have claimed success above" on ANY failed tool. On 2026-08-05 a manga_download
-failed, Zara said so herself in plain Hinglish — "a chat message" — and the block still fired, repeating the bad
+failed, Zara said so herself in plain Hinglish — a "not available, want another?" reply — and the block still fired, repeating the bad
 news as raw plumbing and accusing her of a success claim she never made.
 
 The net exists to catch a FALSE claim. These pin the ack-detection it now uses

@@ -69,7 +69,7 @@ def _register_tg_registry_as_skills(gw: Gateway):
                     # conversation.  This must catch more than `send_*`:
                     # `create_and_send_file` was the live leak — it starts
                     # with `create_`, slipped the old `send_` check, and
-                    # delivered to the LLM-chosen id (e.g. Sam's).
+                    # delivered to the LLM-chosen id (e.g. a guest's).
                     if ctx is not None and ctx.chat_id is not None and (
                         _name in _CHAT_TARGET_TOOLS or "send" in _name
                     ):

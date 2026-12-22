@@ -36,7 +36,7 @@ A Telegram **video/animated sticker** is, in Telethon, BOTH `.video` AND
 
 = two replies for one sticker, and the first was often wrong because
 `handle_sticker` tried to open the `.webm` with Pillow (which can't), fed vision
-a broken byte, and misread it (a sad-kitten sticker → "a chat message").
+a broken byte, and misread it (a sad-kitten sticker → a generic "are you ok?").
 
 Fix:
 - `_is_video_msg` (`main_v2.py`) now returns False for stickers, so a video
@@ -48,8 +48,8 @@ Fix:
 ## Reaction style (Owner's call)
 
 First-contact media reaction = **one short, grounded, friend-style line** — like
-someone who actually looked. NOT filler ("a chat message"), NOT a redundant description
-of the obvious ("a chat message" — he sent it, he knows). The prompts
+someone who actually looked. NOT filler (a generic "what happened"), NOT a redundant description
+of the obvious ("this is a kitten napping" — he sent it, he knows). The prompts
 in `handle_photo` (no-caption branch) and `gateway_video_path` (no-caption
 branch) enforce this.
 

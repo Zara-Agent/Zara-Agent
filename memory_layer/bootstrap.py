@@ -31,6 +31,8 @@ the prefix cache and keeps prompt latency low.
 """
 from __future__ import annotations
 
+import os
+
 import logging
 import re
 from dataclasses import dataclass
@@ -85,8 +87,9 @@ def _default_content(name: str) -> str:
             "- Preferred interaction style: short answers, direct, no filler\n"
             "- Responds well to: wit, curiosity, genuine opinions\n"
             "- Dislikes: corporate speak, excessive formality, repetition\n"
-            "- Known people: Sam (friend)\n"
-            "- Device: Android phone via Termux\n"
+            + (f"- Known people: {os.environ['GUEST_NAME']} (friend)\n"
+               if os.environ.get("GUEST_NAME") else "")
+            + "- Device: Android phone via Termux\n"
             "- Model: Ollama local (gemma4:31b-cloud default)\n"
         ),
         "explicit.md": (
@@ -165,7 +168,8 @@ def _already_present(current: str, new_text: str, threshold: float = 0.88) -> bo
     """True if `new_text` duplicates a line already in `current`.
 
     Catches verbatim repeats and re-orderings — user.md carried the iPhone fact
-    twice as "a chat message" and "a chat message", which share every content word but score only ~0.65
+    twice, as the same phone fact worded two ways, which
+    share every content word but score only ~0.65
     on a sequence ratio. Overlap on content words handles that; sequence ratio
     is kept as a second signal for near-verbatim edits.
 
@@ -218,7 +222,7 @@ def _fuzzy_find_block(current: str, target: str, threshold: float = 0.6) -> Opti
     doesn't exactly substring-match falls through to a dropped write, and the
     dream cycle later emits the correction as a fresh ``add`` with a
     'CORRECTED: not true' prefix -- leaving both the original line and its
-    correction coexisting in the prompt (the explicit.md manga / a sports team
+    correction coexisting in the prompt (the explicit.md manga / sports-team
     contradictions). Row 4 D1.
     """
     from difflib import SequenceMatcher

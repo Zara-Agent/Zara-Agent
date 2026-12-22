@@ -33,7 +33,7 @@ async def _build_gateway(client: TelegramClient) -> Gateway:
         max_tool_rounds=round_budget("ZARA_MAX_TOOL_ROUNDS", 12),
         owner="Owner",
         # Per-chat persona: v1's full system prompt (mode overlay,
-        # sam/owner branching, voice tone tag, DeepMind upgrade,
+        # guest/owner branching, voice tone tag, DeepMind upgrade,
         # ECC rules, German tutor, conciseness rules). Callable is
         # invoked with chat_id for every turn.
         persona=_build_v1_persona,

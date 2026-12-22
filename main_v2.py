@@ -723,7 +723,7 @@ async def run():
             except Exception as e:
                 logger.warning(f"reply-to-photo analysis failed: {e}")
         # If they replied to a VOICE note / audio, transcribe it and feed
-        # the text in — so "iska matlab?" / "a chat message" on a voice note
+        # the text in — so "what does this mean?" / "what did it say?" on a voice note
         # works, instead of the model trying (and failing) to download it.
         try:
             _rvdoc = getattr(getattr(replied, "media", None), "document", None)
@@ -1103,7 +1103,7 @@ async def run():
         ]
         # ...but ONLY when she hasn't already owned the failure herself.
         # This net exists to catch a FALSE success claim. When the reply
-        # already says it didn't work — "a chat message" — appending "the model may have claimed
+        # already says it didn't work — a "not available, want another?" reply — appending "the model may have claimed
         # success above" repeats the bad news in raw plumbing AND accuses
         # her of lying when she was straight with him (seen 2026-08-05,
         # manga_download). Same rule agent_loop._enforce_failure_honesty
@@ -1140,7 +1140,7 @@ async def run():
         # loud: a memory that silently rewrites itself is harder to trust
         # than one that never forgets, and the whole failure this fixes
         # was Zara *claiming* to have corrected herself while the fact sat
-        # untouched in her prompt (2026-08-07 a hobby).
+        # untouched in her prompt (seen 2026-08-07).
         _corr = getattr(gw, "_last_memory_correction", None)
         if _corr:
             _gone = _corr.get("retracted", "").lstrip("- ").rstrip(".")

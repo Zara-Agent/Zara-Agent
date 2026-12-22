@@ -181,7 +181,8 @@ def media_turn(text: str) -> "tuple[str, bool] | None":
 
     The description is dropped rather than kept because it cannot be cleanly
     separated from the instruction — see ``_OUR_BRIEF_HEADS`` — and because
-    it was generated as prompt material ("a chat message"), not as a record of the conversation. Dropping it is a real
+    it was generated as prompt material ("for YOUR eyes only — do NOT read it
+    back to him"), not as a record of the conversation. Dropping it is a real
     cost: the store is the only place a photo's content was ever written
     down. ``prune_poisoned.py`` keeps every byte it removes in an archive for
     exactly that reason.
@@ -222,7 +223,7 @@ def extract_user_message(text: str) -> str:
 
     This is the whole of bug 1: a file reply injects "To use/read/analyze
     it, call download_media ...", ``analy[sz]e`` is in WORK_REQUEST_RX, and
-    so a bare "a chat message" on a file reply spawned Sia (2026-08-18 04:46).
+    so a bare a short ack on a file reply spawned Sia (2026-08-18 04:46).
     The text-reply wrapper was already stripped for exactly this reason;
     the media preambles never were.
 

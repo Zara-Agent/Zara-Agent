@@ -89,7 +89,7 @@ def _empty_briefing(r: dict) -> bool:
 def _work_turn_no_tools(r: dict) -> bool:
     """Owner asked for work and the orchestrator answered without acting.
 
-    The 21:09 and 21:16 misses on 2026-08-23: "a chat message" -> rounds=1 tools=0, answered inline, and
+    The 21:09 and 21:16 misses on 2026-08-23: ask Rhea to make a portfolio -> rounds=1 tools=0, answered inline, and
     legacy_guards had to force the delegation after she had already replied.
     """
     return (r.get("kind") == "turn_done"

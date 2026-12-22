@@ -386,9 +386,9 @@ def _drop_stale_weather(text: str) -> str:
 
     The reflection is assembled from her OWN recent messages, which include
     her OWN PAST BRIEFINGS — and those carry the old city
-    ("a chat message"). Feeding that back let the
+    (a weather line). Feeding that back let the
     rephrase copy a stale location that then competed with the live GPS
-    weather line, which is why the briefing said "the town" for months while the
+    weather line, which is why the briefing named a stale town for months while the
     data underneath was "Gurugram". Weather belongs to weather_line() alone,
     so any weather-bearing sentence that is NOT the GPS line is dropped here.
     """
@@ -415,7 +415,7 @@ def rephrase_intro(raw: str) -> str:
     2026-10-03: the place name must not be varied. This prompt used to tell
     her to avoid repeating "the same greeting+PLACE+temperature sentence",
     which pushed the model to swap in a city from memory — she reported
-    "the town" every morning for months while the GPS data underneath was
+    the stale town every morning for months while the GPS data underneath was
     correct ("Gurugram · 27°C now"). The anti-repetition rule is now scoped to
     PHRASING ONLY, and the place is declared GPS-authoritative.
     """

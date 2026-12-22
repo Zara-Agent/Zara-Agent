@@ -431,7 +431,7 @@ class GatewayConfig:
     # Either a static string (back-compat) or a callable(chat_id) -> str
     # that builds a per-chat persona. v1's build_system_prompt(chat_id)
     # is the canonical callable — passes chat_id in, gets the full
-    # v1-style system prompt (mode overlay, sam/owner, tone tags,
+    # v1-style system prompt (mode overlay, guest/owner, tone tags,
     # DeepMind upgrade, ECC rules, German tutor) back.
     persona: str | Callable[[int], str] = ""
     data_dir: Path = field(default_factory=lambda: Path.home() / ".agent_data")
@@ -3403,7 +3403,7 @@ def _session_gap_s() -> float:
 def _is_owner_chat(chat_id) -> bool:
     """Owner's own chat (the first allowed id; web, CLI, Discord and the game
     all use it). The store has no per-chat column, so rolling a session over
-    and the session notes are for this chat only, never Sam or a group."""
+    and the session notes are for this chat only, never a guest or a group."""
     try:
         from core.config import ALLOWED_CHAT_IDS
         return bool(ALLOWED_CHAT_IDS) and int(chat_id) == int(ALLOWED_CHAT_IDS[0])
@@ -4341,7 +4341,7 @@ class Gateway:
         # built -- so the false fact is gone from this very turn rather than
         # the next one. Otherwise the model answers a correction while still
         # looking at the thing it is being corrected about, which is how
-        # "a chat message" ended with the a hobby fact intact
+        # an apology ended with the wrong fact intact
         # and re-asserted (2026-08-07). Best-effort: memory is never allowed
         # to break a turn.
         self._last_memory_correction = None

@@ -35,12 +35,12 @@ def test_unrelated_denial_touches_nothing():
 
 
 def test_plain_statement_is_not_a_denial():
-    """Only an actual contradiction retracts. Mentioning quidditch is not one."""
+    """Only an actual contradiction retracts. Mentioning the subject is not one."""
     assert find_contradicted_fact("quidditch is fun to watch", FACTS) is None
 
 
 def test_does_not_retract_an_existing_negative():
-    """The recorded correction itself contains 'quidditch'. Re-denying must
+    """The recorded correction itself contains the same word. Re-denying must
     not delete Owner's own correction and reopen the door to the old fact."""
     corrected = FACTS.replace(
         "- Owner plays quidditch on Thursdays.",

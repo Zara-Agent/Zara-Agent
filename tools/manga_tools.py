@@ -1316,8 +1316,8 @@ async def manga_lookup_fn(args, *, ctx=None):
 
 
 
-# 2026-11-07: Owner said "a chat message". Zara had no way to know which videos the factory made, web-
-# searched the whole sentence and gave up. This lists them so "a chat message" maps
+# 2026-11-07: Owner said send the manga for that new video. Zara had no way to know which videos the factory made, web-
+# searched the whole sentence and gave up. This lists them so "that video" maps
 # to a real series + chapter for manga_download.
 _FACTORY_DB = "/home/user/storage/shorts-factory/data/jobs.db"
 _FACTORY_JOBS = "/home/user/storage/shorts-factory/data/jobs"

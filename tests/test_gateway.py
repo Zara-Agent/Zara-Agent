@@ -559,10 +559,10 @@ def test_persona_callable_invoked_with_chat_id():
         owner="Owner",
         persona=v1_style_persona,
     )
-    sess = Session(chat_id=123456781)
+    sess = Session(chat_id=4242)
     sys_msg = loop._build_system_message(sess)
-    assert captured.get("chat_id") == 123456781, "callable not invoked with session chat_id"
-    assert "PERSONA_FOR_123456781" in sys_msg.content
+    assert captured.get("chat_id") == 4242, "callable not invoked with session chat_id"
+    assert "PERSONA_FOR_4242" in sys_msg.content
 
 
 def test_persona_string_still_works():

@@ -58,9 +58,10 @@ _STOP = {
     "hai", "ho", "ka", "ki", "ke", "se", "me", "mein", "ko", "hi", "bhi",
     "kya", "na", "toh", "to", "ye", "wo", "ab", "tu", "tum", "main",
     "baby", "bby", "babu", "jaan", "sweetheart", "honey", "darling",
-    # 2026-10-03: his POKE words are excluded too. "a chat message" was literally instructing her to open
-    # with the exact filler he sends — which is the echo tic ("a chat message",
-    # "a chat message"). Nudging words and interjections are not a style to
+    # 2026-10-03: his POKE words are excluded too. "His words, use them
+    # naturally: <filler words> was literally instructing her to open
+    # with the exact filler he sends — which is the echo tic (a filler opener,
+    # a filler vocative). Nudging words and interjections are not a style to
     # imitate; the style block is for his real vocabulary. Also drops the
     # bare word 'zara' (her own name is not a word to reuse at him) and the
     # one-letter 'ek'.
@@ -176,13 +177,13 @@ def _render(m: dict) -> str:
         bits.append(f"- Emoji: he uses them in only {m['emoji_share']}% of messages. "
                     f"Use them sparingly.")
     if m["top_words"]:
-        # 2026-10-03: this line used to read "a chat message",
+        # 2026-10-03: this line used to read "His words, use them naturally",
         # which the model took as licence to OPEN with them — that is what
-        # produced "a chat message" and "a chat message". His poke-words and
+        # produced a filler opener and a filler vocative. His poke-words and
         # explicit tokens are now excluded upstream in _STOP, so they are not
         # listed at all — THAT is the fix. Do not add an instruction here:
-        # "a chat message" got read as a word BAN and the
-        # model started answering "a chat message", and echoing
+        # "never repeat a word he just sent" got read as a word BAN and the
+        # model started answering "I cannot use the word 'huh'", and echoing
         # raw. Keep this line purely descriptive.
         bits.append(
             "- His vocabulary (the register to match): "

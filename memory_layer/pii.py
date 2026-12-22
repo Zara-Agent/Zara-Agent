@@ -18,7 +18,7 @@ A span is (kind, start, end, value). The index is into the *original* text
 replaces every span with a kind-appropriate marker of equal length so
 layout/line counts are preserved.
 
-Allowed names (configurable, defaults to owner+sam) are *not* blocked
+Allowed names (configurable, defaults to owner plus GUEST_NAME) are *not* blocked
 even if they look like a name match — they're the operator's whitelisted
 identities. Everything else that matches the name regex is blocked.
 """
@@ -62,7 +62,8 @@ class ScanResult:
 
 #: Lowercase first names the operator allows in memory writes. Anything
 #: else that looks like a name is treated as third-party PII and blocked.
-ALLOWED_NAMES: frozenset[str] = frozenset({"owner", "sam"})
+ALLOWED_NAMES: frozenset[str] = frozenset(
+    {"owner", (os.environ.get("GUEST_NAME", "").strip() or "Sam").lower()})
 
 #: Literal values belonging to the OWNER, which must never block his own
 #: memory write or backup. This guard exists to protect *other people's*

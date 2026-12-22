@@ -30,9 +30,9 @@ can be adopted later without re-labelling the corpus:
                     content wearing an agent's voice).
     SYSTEM          Machinery: briefings, sentinel relays, cron output.
 
-UNKNOWN is a fifth, non-OWASP value for the many turns written before
+UNKNOWN is a fifth, non-OWASP value for the turns written before
 this existed. It is not a synonym for SYSTEM and must never be treated as
-trusted — it means "a chat message", and back-filling a guess
+trusted — it means "we genuinely do not know", and back-filling a guess
 would be inventing evidence.
 """
 from __future__ import annotations
@@ -107,7 +107,7 @@ def for_role(role: str) -> SourceClass:
 #: Rendered in the recall block so the model can see what it is reading.
 #:
 #: EXTERNAL_TOOL only. UNKNOWN is untrusted (see is_trusted) but is NOT
-#: rendered, because many of the many turns written before this existed
+#: rendered, because nearly all of the turns written before this existed
 #: are UNKNOWN — a marker that fires on ~99.5% of recalled lines carries no
 #: information and actively costs us: it burns ~20 tokens a turn and trains
 #: the model to skip past provenance markers entirely, so the one marker

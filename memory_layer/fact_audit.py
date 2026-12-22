@@ -2,7 +2,7 @@
 
 Every fact in explicit.md was written by the old consolidation path, which
 handed the extractor anonymous quotes with the speaker headings stripped.
-Two of those facts turned out to be invented -- "a chat message" and "a chat message", the latter lifted from Zara's own
+Two of those facts turned out to be invented -- a hobby and a sports team, the latter lifted from Zara's own
 figure of speech. Both were caught only because Owner happened to notice.
 
 Now that transcript lines carry speakers, support is checkable: for each
@@ -45,8 +45,8 @@ def _tokens(text: str) -> set[str]:
 def _numbers(text: str) -> set[str]:
     """Digit runs, which are far more distinctive than any word.
 
-    Without these the audit called "a chat message" unsupported --
-    he had said "a chat message", but N kg is not an
+    Without these the audit called a weight fact unsupported --
+    he had said the weight in another form, but a number with a unit is not an
     alphabetic word, so the fact could never reach the word threshold. A
     false "unsupported" on a true fact is the most dangerous output this
     tool can produce, so a shared number counts double.
@@ -69,7 +69,7 @@ class FactSupport:
         if self.owner_lines:
             return "supported"          # he said something that produced it
         if self.zara_lines:
-            return "ZARA-ONLY"          # the a sports team failure mode
+            return "ZARA-ONLY"          # the figure-of-speech failure mode
         return "unsupported"            # nothing in the transcripts at all
 
 
@@ -90,7 +90,7 @@ def audit(memory_dir, bootstrap, *, min_overlap: int = 2) -> list[FactSupport]:
 
     ``min_overlap`` is how many distinctive words a line must share with the
     fact to count as its source. Two is deliberately strict: one shared word
-    ("a sports team") is exactly how a metaphor got promoted to a fact, so a single
+    (a figure of speech) is exactly how a metaphor got promoted to a fact, so a single
     hit is reported as weak support rather than support.
     """
     memory_dir = Path(memory_dir)

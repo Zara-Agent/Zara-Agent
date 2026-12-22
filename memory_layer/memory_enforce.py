@@ -1,7 +1,7 @@
-"""memory_layer/memory_enforce.py — deterministic "a chat message".
+"""memory_layer/memory_enforce.py — deterministic "remember / forget".
 
 The problem: gemma (Zara's voice model) is a weak tool-caller driving ~76 tools,
-so when Owner says "a chat message" / "a chat message", she often just *acknowledges it in
+so when Owner says "remember X" / "forget Y", she often just *acknowledges it in
 chat* and never calls ``save_fact`` / ``update_memory_file``. The fact is lost.
 
 The fix mirrors the existing delegation guard in ``gateway.handle_user_message``:
@@ -11,10 +11,10 @@ voice; this just makes persistence deterministic instead of model-dependent.
 
 Design notes:
   - **Conservative detection.** Only clear leading instructions trigger it
-    ("a chat message", "a chat message", "a chat message", "a chat message", plus
-    Hinglish "a chat message"). Ordinary chat containing the word mid-sentence
-    ("a chat message", "a chat message") must NOT fire.
-  - **Corrections fold into remember.** "a chat message"
+    ("remember ...", "note that ...", "don't forget ...", "forget ...", plus
+    Hinglish "yaad rakh ..."). Ordinary chat containing the word mid-sentence
+    ("I remember goa", "forget it, let's move on") must NOT fire.
+  - **Corrections fold into remember.** "remember Sam is just a friend"
     appends an authoritative line to bootstrap ``explicit.md`` (always injected +
     recall-searchable), which supersedes stale text in context. No separate
     fuzzy "correct" op in v1 — too noisy.

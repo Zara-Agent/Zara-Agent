@@ -1,6 +1,6 @@
 """core/self_improve.py — Zara's nightly self-improvement pass.
 
-Owner's rule: he should not have to say "Rhea, fix this in Zara." She
+Owner's rule: he should not have to say a self-fix request She
 finds her own problems and fixes them. Nightly (from the dreaming tick):
 
   1. Evidence: recurring ERROR/WARNING patterns across ALL of Zara's

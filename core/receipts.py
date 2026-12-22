@@ -109,7 +109,7 @@ def evidence_spec_for(subagent: Optional[str], *, branch: Optional[str] = None,
 
     The TYPE is the contract — fixed here, before the run. The agent can
     fill in values (e.g. the coder's branch) but cannot change the type
-    to "I said done so it's done."
+    to said done
     """
     s = (subagent or "").lower().strip()
     if s in ("coder", "rhea", "coding", "code") and is_read_only_task(task):

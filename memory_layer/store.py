@@ -368,10 +368,10 @@ class Store:
     def _looks_like_sexual_roleplay(self, text: str) -> bool:
         """Conservative: is this turn explicit sexual roleplay?
 
-    Keeps explicit sexual turns OUT of rehydrated context
-    so a bare "hi" does not continue roleplay. Only unambiguous
-    vulgar markers count; everyday Hinglish/English is not flagged.
-    """
+        Keeps explicit sexual turns OUT of rehydrated context
+        so a bare "hi" does not continue roleplay. Only unambiguous
+        vulgar markers count; everyday Hinglish/English is not flagged.
+        """
         markers = (
             "chut", "gaand", "lund", "gand", "boob", "breast", "pussy",
             "fuck", "fuk", "fcked", "ghusgya", "ghusg", "phail", "khod",
@@ -382,9 +382,15 @@ class Store:
         t = (text or "").lower()
         if any(m in t for m in markers):
             return True
+        # Broadened beyond explicit nouns: the intimate register can carry no
+        # vulgar word at all. Rules favour precision; check a new marker for
+        # false positives before adding it, and use word boundaries where a
+        # marker is a substring of everyday words.
         intimate_emoji = ("\U0001F60F", "\U0001F608")  # 😏 😈
         if any(e in t for e in intimate_emoji):
             return True
+        # Abuses, matched on word boundaries so ordinary words that merely
+        # contain one are not caught.
         _abuse = re.compile(
             r"\b(chud|chod|chodo|choda|randi|randiya|behenchod|bhenchod|bsdk|"
             r"bhosd|bhosdi|madarchod|gaaliyan)\b", re.I)
@@ -395,8 +401,12 @@ class Store:
             "ab bata baby", "bata baby", "kya karu baby", "kya karna hai mere saath",
             "tere liye main ab kya karu", "chup rehna pasand",
             "bosss", "bossss",
+            # the intimate closing loop
             "tu bata na", "main yahan hoon, tere saath", "tere saath baithi hoon",
             "kya dedu", "raat bhar khelu", "jaan bhi de doon",
+            # Presence-style closings, in several word orders. Dropping a benign
+            # line costs nothing and keeping one re-teaches the habit, so this
+            # errs toward catching them.
             "main yahan hoon", "yahan hi hoon", "har waqt tere saath",
             "bas yahan hoon", "yahin hoon", "yahan hoon",
             "tere liye yahan", "tere saath rehti", "tere saath hoon",

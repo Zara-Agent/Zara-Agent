@@ -2,8 +2,8 @@
 """Tests for timestamp-aware rehydration.
 
 Pins the fix for the 2026-08-16 bug where a 3-day-old turn was replayed to
-the model as current: she answered "a chat message" from a stale
-"a chat message" while her own system prompt carried the correct time, and
+the model as current: she answered a stale time from a stale
+a time said in words while her own system prompt carried the correct time, and
 parroted that turn's wording verbatim.
 """
 import time

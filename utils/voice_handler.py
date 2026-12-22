@@ -124,7 +124,7 @@ def _recognize(wav_path: Path, model_path: str) -> tuple[str, float]:
 # from VOICE_DIR, Pi 5 / 4 cores / int8:
 #
 #   "You know how much important are you for me like as a project?"
-#     vosk  (hybrid) -> "a chat message"   rtf 1.38
+#     vosk  (hybrid) -> unrelated Hindi words   rtf 1.38
 #     whisper base   -> "You know how much important are you for me like
 #                        as a project?"                                rtf 0.67
 #
@@ -240,7 +240,7 @@ def transcribe_voice(voice_path: Path, lang: str = "auto") -> str:
     hi = str(VOSK_MODEL_PATH_HI) if (VOSK_MODEL_PATH_HI
                                      and Path(VOSK_MODEL_PATH_HI).exists()) else None
 
-    # HYBRID (best for Hinglish, e.g. "a chat message"): run BOTH models but
+    # HYBRID (best for Hinglish, e.g. "hello, how are you?"): run BOTH models but
     # PREFER the Hindi transcript. The English model maps Hindi audio to
     # confident-but-wrong English words (which is why plain "auto" fails on
     # Hindi); the Hindi model transcribes mixed speech far more faithfully and

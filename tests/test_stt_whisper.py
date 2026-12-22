@@ -5,7 +5,7 @@ also slower than whisper base. Measured on four real notes from VOICE_DIR
 (Pi 5, 4 cores, int8):
 
     "You know how much important are you for me like as a project?"
-      vosk  (hybrid) -> "a chat message"   rtf 1.38
+      vosk  (hybrid) -> unrelated Hindi words   rtf 1.38
       whisper base   -> the sentence, correctly                       rtf 0.67
 
 Offline tests cover the routing and the fallbacks. The transcription-quality

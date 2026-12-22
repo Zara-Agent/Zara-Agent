@@ -1565,7 +1565,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
             if _smime.startswith("video/"):
                 # Video sticker (.webm): Pillow can't open it, so the old
                 # code fed vision a broken byte and it misread the sticker
-                # (e.g. "a chat message"). Grab a representative
+                # (e.g. a generic "are you ok?"). Grab a representative
                 # frame with ffmpeg instead.
                 try:
                     import subprocess

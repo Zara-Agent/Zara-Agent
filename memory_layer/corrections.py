@@ -1,7 +1,19 @@
-"""Retract stored facts when the owner corrects them.
+"""memory_layer/corrections.py — retract a stored fact when Owner denies it.
 
-A denial in chat ("I don't play that") marks the matching fact as retracted, so it
-is not asserted again.
+The gap this closes: consolidation writes facts into explicit.md, the
+bootstrap snapshot injects them into every system prompt as established
+truth, and nothing has ever removed one. So a fact Zara invented is
+permanent, and Owner correcting her changes nothing: she apologises and then
+asserts it again, because she can still see it in her prompt.
+
+The machinery to remove a fact already existed (BootstrapStore.update_file
+with operation="remove"); nothing invoked it. A prompt rule would not hold
+-- that is the lesson of the delegation guards -- so this runs in code.
+
+Deliberately conservative. It retracts at most ONE fact per turn, requires
+a distinctive shared word between the denial and the fact, and always
+reports what it did: a memory that silently edits itself is worse than one
+that never forgets.
 """
 
 from __future__ import annotations
@@ -22,7 +34,7 @@ _DENIAL_RX = re.compile(
     r"|\bi'?m\s+not\b"
     r"|\bthat'?s\s+(?:wrong|not\s+right|not\s+true|false)\b"
     r"|\bnot\s+true\b"
-    r"|\bmai(?:n)?\s+(?:nhi|nahi|nahin)\b"          # "a chat message"
+    r"|\bmai(?:n)?\s+(?:nhi|nahi|nahin)\b"          # "i don't"
     r"|\bnhi\s+(?:khelta|karta|hai)\b"
     r"|\bkabhi\s+nahi\b"
     r"|\bgalat\s+hai\b"
@@ -40,7 +52,7 @@ _STOP = {
 
 _MIN_WORD = 4
 
-# A fact line that is ALREADY a retraction. Denying "a hobby" a third time
+# A fact line that is ALREADY a retraction. Denying the same thing a third time
 # must not match the very line recording that Owner denied it -- that would
 # delete his own correction and let the next consolidation re-derive the
 # original invented fact. Case-insensitive on purpose: the recorded negative
@@ -59,8 +71,8 @@ def find_contradicted_fact(user_text: str, facts_block: str) -> Optional[str]:
     """The single fact line `user_text` denies, or None.
 
     Requires (a) an explicit denial and (b) a distinctive word shared with
-    exactly the fact being denied. "i don't play a hobby" shares
-    "a hobby" with the a hobby fact and nothing with the a sports team one.
+    exactly the fact being denied. "i don't play that" shares
+    a word with that fact and nothing with the others.
     """
     if not user_text or not facts_block:
         return None
@@ -86,13 +98,13 @@ def find_contradicted_fact(user_text: str, facts_block: str) -> Optional[str]:
         if not stripped.startswith("- "):
             continue
         # Do not re-retract a fact already written as a negative, or the
-        # denial "i don't play a hobby" would match the very line added to
+        # denial "i don't play that" would match the very line added to
         # record it and delete Owner's own correction.
         if _IS_NEGATIVE_RX.search(stripped):
             continue
         _ft = _tokens(stripped)
         overlap = said & _ft
-        # one shared word is enough only when it is ALL he talked about ("a chat message"), not one word among others ("i don't like office politics")
+        # one shared word is enough only when it is ALL he talked about ("i don't play that"), not one word among others ("i don't like office politics")
         if overlap and (len(overlap) >= 2 or _strong or said <= _ft):
             scored.append((len(overlap), stripped))
 

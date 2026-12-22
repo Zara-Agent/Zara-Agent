@@ -43,7 +43,7 @@ def test_the_93_char_stub_is_caught():
 def test_the_delegation_misses_are_caught():
     """2026-08-23 21:09 and 21:16 — rounds=1 tools=0 on a work request.
 
-    "rhea ko bolke ek mast portfolio generate kara na" answered inline;
+    ask Rhea to make a portfolio answered inline;
     legacy_guards had to force the delegation after she had already replied.
     """
     rec = {"kind": "turn_done", "chat_id": 123456789, "rounds": 1,
@@ -77,7 +77,7 @@ def test_novas_recovered_briefing_is_not_flagged():
 
 
 def test_chitchat_turn_is_not_flagged():
-    """"a chat message" — 0 tools is correct here; work_shaped is False."""
+    """"how are you" — 0 tools is correct here; work_shaped is False."""
     rec = {"kind": "turn_done", "chat_id": 123456789, "rounds": 1,
            "tools": 0, "chars": 63, "dur_ms": 2894, "work_shaped": False}
     assert sigs(rec) == set()

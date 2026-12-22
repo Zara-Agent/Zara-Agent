@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import requests
 
-from core.config import ZARA_URL, DATA_DIR, ORCH_PLANNING
+from core.config import ZARA_URL, DATA_DIR, ORCH_PLANNING, chat_user_name
 
 # ── Zara mode cache ───────────────────────────────────────────────────────────
 _zara_mode_cache = {"mode": "casual", "ts": 0}
@@ -127,8 +127,8 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
     if mode not in _MODE_OVERLAYS:
         mode = "casual"
 
-    name = "sam" if str(chat_id) == "123456781" else "Owner"
-    sir_maam = "ma'am" if name == "sam" else "sir"
+    name = chat_user_name(chat_id)
+    sir_maam = "sir" if name == "Owner" else "ma'am"
 
     concise_instruction = (
         "Keep replies tight and free of filler, but always conversational — a genuine "
@@ -254,7 +254,7 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
 
     # Do dynamic replacements
     # NOTE: overlays use {name} placeholders.  Resolve them via str.format
-    # so a single overlay can refer to the active user (Owner/sam)
+    # so a single overlay can refer to the active user (Owner or the guest)
     # without us having to hand-write the literal name into each line.
     # We also keep the old ".replace('Owner', name)" and ".replace('sir')"
     # passes for back-compat with overlay text that already has the
@@ -285,7 +285,7 @@ def build_system_prompt(chat_id: int = None, surface: str = "telegram") -> str:
         cap_meta = (
             "3. **Dynamic Scripting & Meta-Tooling (create_tool)**: You have a meta-tooling engine! You can create, list, delete, and call custom Python tools at runtime using `create_tool`. When a complex task requires writing scriptable Python code, define a new tool using `create_tool` with custom async code, then call it! The script has direct access to the Telegram client (`client`) and variables.\n")
         cap_mention = (
-            "4. **Tagging & Mentioning Members**: To tag/mention a user, if they have a username, write `@username`. If they do NOT have a username, or to guarantee they get a push notification, format their name as a Markdown user link: `[Firstname](tg://user?id=USER_ID)` (e.g. `[Sam](tg://user?id=123456781)`). This syntax is fully supported and highly encouraged!\n")
+            "4. **Tagging & Mentioning Members**: To tag/mention a user, if they have a username, write `@username`. If they do NOT have a username, or to guarantee they get a push notification, format their name as a Markdown user link: `[Firstname](tg://user?id=USER_ID)` (e.g. `[Sam](tg://user?id=USER_ID)`). This syntax is fully supported and highly encouraged!\n")
     base_caps = (
         "\n\n---\n"
         "## DeepMind Antigravity State-of-the-Art Agentic Persona Upgrade\n"
@@ -370,8 +370,8 @@ def _honesty_rules() -> str:
         "when it errored.\n"
         "- If you are unsure whether something happened, say you are unsure "
         "and check — do not assume it worked.\n"
-        # 2026-07-29: the rules above cover "a chat message". These cover
-        # "a chat message" — the actual failure mode observed on
+        # 2026-07-29: the rules above cover whether it was done. These cover
+        # what it contained — the actual failure mode observed on
         # 2026-07-29 (invented file listings for ls).
         "- NEVER list or describe the contents of anything — a folder, a file, "
         "a chat, a database — from memory or from what seems likely. Contents "

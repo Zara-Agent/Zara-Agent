@@ -100,7 +100,7 @@ Give Zara a long-form, file-backed, GitHub-archived memory that survives reboots
 
 ### 🛠️ Architecture
 - **Per-day markdown** at `~/.memory/YYYY-MM-DD.md` indexed by a small local SQLite (`index.sqlite`).
-- **PII guard** (`memory_layer/pii.py`): scans every write for email/phone/names; whitelists `owner`/`sam`. Length-preserving redact so layout/line numbers don't shift.
+- **PII guard** (`memory_layer/pii.py`): scans every write for email/phone/names; whitelists `owner` and `GUEST_NAME`. Length-preserving redact so layout/line numbers don't shift.
 - **Write gate** (`memory_layer/write_gate.py`): every clean turn is written immediately; dirty turns ask `yes`/`no` for a redacted write, agent doesn't stall.
 - **Recall** (`memory_layer/recall.py`): grep + LLM-rank, injected into every reply's system prompt as `## Relevant past conversations`; never breaks the reply path (exceptions are swallowed).
 - **Archive** (`memory_layer/archive.py`): every idle cycle, push the day's `.md` + `index.sqlite` to a private `owner/zara-memory` repo via a PAT in `~/.agent_env`. Local files are pruned after a successful push.

@@ -121,7 +121,7 @@ SELF_DIRECTIVE_RX = re.compile(
 
 #: "What is the CURRENT state of X?" -- the question class that must never be
 #: answered from training data. English + Hinglish, because the live misses
-#: were "a chat message" and "kab aaya".
+#: were "what is the latest episode" and "when did it come out".
 #:
 #: Deliberately about RECENCY, not about topics: it asks when/what-now, so a
 #: factual question with a stable answer ("who wrote Bleach") does not match
@@ -136,7 +136,7 @@ RECENCY_RX = re.compile(
 )
 
 #: Only fires on a question ABOUT something that moves. Paired with
-#: RECENCY_RX so "a chat message" (a want, not a lookup) is ignored.
+#: RECENCY_RX so "i want a new laptop" (a want, not a lookup) is ignored.
 #: How many result pages the recency guard actually reads. Two is enough to
 #: cross-check a date and cheap enough for a chat turn.
 _RECENCY_FETCH_N = 2

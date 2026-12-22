@@ -29,6 +29,7 @@ from ollama_auth import signout as _ollama_signout, \
 import proactive as _proactive_mod
 import utils.stickers as _stickers_mod
 from core.config import (
+    chat_user_name,
     ALLOWED_CHAT_IDS, DATA_DIR, GROUP_ID, MAX_MESSAGE_LENGTH,
     MAX_OUTPUT_LENGTH, MODEL, NOTION_BASE, NOTION_TOKEN, NOTION_VERSION,
     OLLAMA_URL, SCREENSHOT_DIR, TELEGRAM_TOKEN, UBUNTU_PORT, UBUNTU_SECRET,
@@ -2600,7 +2601,7 @@ register(_agent_instance)
                         {
                             "role": "system",
                             "content": (
-                                f"You are responding to {'sam' if str(chat_id) == '123456781' else 'Owner'}. Tool results are below. "
+                                f"You are responding to {chat_user_name(chat_id)}. Tool results are below. "
                                 "Present naturally and conversationally. "
                                 "Never mention tool names. No markdown formatting except for Telegram mentions (e.g. @username or [Name](tg://user?id=12345) which are encouraged)."
                             ),

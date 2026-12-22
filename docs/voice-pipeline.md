@@ -47,7 +47,7 @@ but the venv had drifted and it was missing — reinstall if STT dies).
 - `auto` — try both, keep the higher-confidence one.
 - `hybrid` — run both but PREFER the Hindi transcript. **This is the default**
   (set in `gateway_voice_path`). The small English model turns Hindi into
-  confident garbage ("a chat message" → "casey who"); the Hindi model reads mixed
+  confident garbage ("how are you" → an English near-homophone); the Hindi model reads mixed
   Hinglish faithfully, and English loanwords still come through.
 
 Per-chat override: the `set_stt_language` skill writes `session.stt_lang`.
@@ -58,7 +58,7 @@ If you *reply* to a voice note (instead of sending a fresh one), Zara
 transcribes the replied-to note and answers about it. Handled in
 `_resolve_reply_context` (`main_v2.py`), same pattern as reply-to-photo. Before
 this existed, a voice reply fell into the generic "file" branch that told the
-model to `download_media` — which failed with "a chat message".
+model to `download_media` — which failed with a "file not found" error.
 
 ## Text-to-speech (Zara → you)
 
@@ -92,7 +92,7 @@ mangled every Hindi word — it sounded "ajeeb".
 ```bash
 # make a test clip
 .venv/bin/python -m edge_tts --voice hi-IN-SwaraNeural --rate=-15% \
-  --text "a chat message" --write-media /tmp/x.mp3
+  --text namaste --write-media /tmp/x.mp3
 # transcribe it back
 .venv/bin/python -c "from pathlib import Path; \
   from utils.voice_handler import transcribe_voice; \

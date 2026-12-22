@@ -167,11 +167,8 @@ def _consolidate_unsafe(
         # extractor received an undifferentiated stream of quotes with no way
         # to tell Owner's words from Zara's -- and duly attributed hers to him.
         #
-        # 2026-08-07: the only two times "a sports team" ever appeared in 62 days of
-        # transcripts were Zara's own turns of phrase ("cool skills to add to
-        # my a sports team"). explicit.md ended up asserting "Owner supports
-        # a sports team", which then sat in every system prompt as fact. Zero
-        # mentions of football anywhere in the history.
+        # A figure of speech in Zara's own lines was once stored as a fact
+        # about Owner, then sat in every system prompt.
         #
         # Zara's lines are kept, because dropping them loses the context that
         # makes his answers legible ("do you like X?" / "yeah"). They are just
@@ -249,15 +246,16 @@ def _consolidate_unsafe(
             continue
         if not text:
             continue
-        # Date what the dream cycle writes. "Owner was busy this week" sat undated in user.md reading as present tense forever.
+        # Date what the dream cycle writes. "Owner was busy
+        # this week" sat undated in user.md reading as present tense forever.
         if operation == "add" and "as of " not in text.lower():
             import datetime as _d
             text = f"{text} (as of {_d.date.today().isoformat()})"
         # Provenance. A fact about Owner should be traceable to a line OWNER
         # said; when it isn't, say so in the file itself rather than letting
-        # it pass as established. "a chat message" survived for weeks
+        # it pass as established. A made-up fact survived for weeks
         # because nothing recorded where it came from, and the only way to
-        # catch it was to go digging through 62 days of transcripts by hand.
+        # catch it was to go digging through weeks of transcripts by hand.
         #
         # Marked, not dropped: a fact can legitimately come from several lines
         # at once, or from something he said before the transcripts begin, and

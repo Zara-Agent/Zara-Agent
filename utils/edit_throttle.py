@@ -12,7 +12,7 @@ The damage was not the slow edits. It was the finaliser: when the last
 spends TWO more API calls on an already-penalised chat. Both failed, the
 placeholder was already deleted, and the actual answer was never delivered —
 ``v2 handler failed: A wait of 97 seconds ... SendMessageRequest``. Owner
-asked "a chat message" and Zara insisted she had sent it. She had; it
+asked a missing-reply complaint and Zara insisted she had sent it. She had; it
 never left.
 
 So this class enforces three rules:

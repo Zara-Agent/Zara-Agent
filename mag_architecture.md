@@ -58,7 +58,7 @@ User Input
 | Hierarchical Summarization | LLM-driven (nightly cron) | Day -> Week -> Month -> Year summaries. Compresses history, preserves signal |
 | Working Memory Scratchpad | In-turn key-value store | Multi-step reasoning, tool results, intermediate state - survives across tool calls in one turn |
 | Memory Consolidation Agent | Nightly dreaming cron (Sia/reasoner) | Detects patterns, resolves contradictions, promotes important episodes to bootstrap |
-| Contradiction Detector | LLM + rule-based | Flags weight N kg vs weight N kg - asks for resolution |
+| Contradiction Detector | LLM + rule-based | Flags two different values for one fact - asks for resolution |
 | Importance Scoring | Learned / heuristic | Decay function: recency x frequency x emotional weight x explicit markup |
 | Selective Forgetting | Policy-driven | Auto-archive low-importance, high-age episodes; retain bootstrap + high-score |
 | Multi-Modal Memory | Vec + CLIP embeddings | Images, screenshots, voice transcripts indexed alongside text |
@@ -100,7 +100,7 @@ User Input
 | Remind me of the anime recommendation I liked | Partial | Yes (importance + graph) |
 | Summarize my last 3 months of progress | No | Yes (hierarchical summaries) |
 | Proactive: You haven't mentioned the rover in 2 weeks | No | Yes (proactive retrieval) |
-| Auto-resolve: You said weight N kg, earlier N kg | No | Yes (contradiction detector) |
+| Auto-resolve: You said one value, earlier another | No | Yes (contradiction detector) |
 
 ### Migration Path (Incremental)
 1. Add Temporal Index - partition explicit_facts by month, add valid_from/valid_to

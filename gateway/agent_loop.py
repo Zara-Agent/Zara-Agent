@@ -193,7 +193,7 @@ class AgentLoop:
 
     # Words that count as owning up, in the three registers he actually gets
     # replies in. Deliberately broad: the cost of missing one is a rewritten
-    # honest message, the cost of a false pass is another "a chat message" for
+    # honest message, the cost of a false pass is another "sent it" for
     # something that never sent.
     _FAILURE_ACK = re.compile(
         r"(❌|⚠️|nahi|nahin|nhi|naa mil|mila nahi|milta|fail|error|"
@@ -222,7 +222,7 @@ class AgentLoop:
         """
         # 2026-11-10: a failed lookup that a LATER successful call made up for
         # is not a false success (news_api had no key, reach_search then found
-        # the headlines, and the good answer was replaced by "a chat message").
+        # the headlines, and the good answer was replaced by "could not do it").
         # An action tool (send/write/download...) only counts as recovered when
         # the SAME tool later succeeded.
         try:
@@ -299,18 +299,19 @@ class AgentLoop:
 
     #: The other half: work claimed to be IN FLIGHT rather than finished.
     #:
-    #: _ACTION_CLAIM is past-tense only ("a chat message", "a chat message"). On
+    #: _ACTION_CLAIM is past-tense only ("sent it", "i just read"). On
     #: 2026-08-18 23:27 Owner asked her to send a 180MB CBZ; she replied
-    #: "a chat message" with
+    #: "sending the CBZ file now — it's ~180 MB, may take a moment" with
     #: rounds=1 tools=0. Fourteen minutes later he asked again and got
-    #: "a chat message" Also tools=0. No upload was ever
+    #: "uploading now — it's coming." Also tools=0. No upload was ever
     #: started, so nothing was ever going to arrive.
     #:
     #: An in-flight lie is worse than a finished one: a false "done" is
     #: caught the moment he looks, but a false "coming" makes him wait for
     #: something that will never resolve.
     #:
-    #: Deliberately narrower than "a chat message" — "a chat message" is an offer, not a claim, and must stay untouched.
+    #: Deliberately narrower than "any future tense" — "I'll send it if you
+    #: want" is an offer, not a claim, and must stay untouched.
     _INFLIGHT_CLAIM = re.compile(
         r"("
         r"\b(sending|uploading|downloading|fetching|generating|building|"
@@ -328,10 +329,10 @@ class AgentLoop:
         r"[^.!?\n]{0,12}\b(aa|ho|ban) rah[aei]\b"
         r")", re.I)
 
-    # 2026-10-25. "in a minute", "almost there", "a chat message" (future) and a bare
-    # "a chat message" / "a chat message" are ordinary chat, not a claim that work is
+    # 2026-10-25. "in a minute", "almost there", "will send" (future) and a bare
+    # "in progress" / "coming" are ordinary chat, not a claim that work is
     # running; they made the guard rewrite casual replies. A progressive form next
-    # to a work noun ("a chat message") is still caught.
+    # to a work noun ("uploading") is still caught.
 
     # What the guard can say instead of the model's reply. It rotates, so the same
     # canned sentence is never sent twice in a row.
@@ -485,7 +486,7 @@ class AgentLoop:
             return final_text
 
         # 2026-10-25: an in-flight phrase is only a false promise when Owner actually
-        # asked for work. In plain chat ("huh", "a chat message", "a chat message") the same words
+        # asked for work. In plain chat ("huh", a filler, "what was that") the same words
         # are just talk, and rewriting them produced one canned sentence turn after
         # turn. "done" claims are never exempted: those are fabricated memories.
         if kind in ("inflight", "promise") and user_text:
@@ -493,7 +494,7 @@ class AgentLoop:
                           or self._WORK_ASK.search(user_text))
             if (not _asked and self._is_backstop(self._last_assistant_text(messages))
                     and self._CONFIRM.search(user_text)):
-                _asked = True      # "haan kar" answers the question the last backstop asked
+                _asked = True      # "yes, do it" answers the question the last backstop asked
             if not _asked:
                 logger.info("grounding: in-flight/promise phrase in a casual turn, "
                             "accepting the reply (chat=%s)", session.chat_id)
@@ -593,7 +594,7 @@ class AgentLoop:
         if _next_turn_note(result.assistant_text) is not None:
             result.assistant_text = (_drop_next_turn(result.assistant_text)
                                      or "Still working on it, I hit my self-continue limit.")
-        # 2026-11-07: "a chat message" answered with ZERO tools, four times running --
+        # 2026-11-07: "send the manga" answered with ZERO tools, four times running --
         # her own earlier "that's not a title" replies kept steering her. When he
         # is asking for a manga and she used no tool, re-run once with the exact
         # steps instead of letting the argument stand.
@@ -649,7 +650,7 @@ class AgentLoop:
             why = _unfinished_reason(result.assistant_text, result.tool_calls)
             if not why:
                 return result
-            # A casual request ("huh", "a chat message", "a chat message") that happens to
+            # A casual request ("huh", a filler, "what was that") that happens to
             # end on a promise ("ek sec", "checking...", "let me check") is just
             # talk, not unfinished work — the in-turn grounding guard already
             # accepted it as casual chat when the request wasn't work-shaped.
@@ -735,7 +736,7 @@ class AgentLoop:
             if prev.assistant_text:
                 # NOT _with_age: she copies whatever shape her own past
                 # replies have, and prefixed assistant turns produced
-                # "a chat message" in Telegram.
+                # a timestamp-prefixed greeting in Telegram.
                 # The user-side marker already conveys the age of the
                 # exchange.
                 messages.append(AssistantMessage(content=prev.assistant_text))
@@ -907,7 +908,7 @@ class AgentLoop:
                 final_text = assistant_text
                 # Log the final answer verbatim when the previous round
                 # had at least one failed tool call.  This is the
-                # smoking-gun line for "a chat message":
+                # smoking-gun line for a false sent claim:
                 # if the assistant claims success despite ok=False, the
                 # log records exactly what it said.
                 _failed = [m for m in messages
@@ -920,7 +921,7 @@ class AgentLoop:
                     # ...and then actually do something about it. This used to
                     # only log. On 2026-07-30 manga_download returned
                     # ok=False with "no readable chapters" and the reply was
-                    # "a chat message" — the tool_response
+                    # a "sent it" claim — the tool_response
                     # already carried `ok="false"` and the literal words "THE
                     # TOOL CALL FAILED — do not tell the user it succeeded",
                     # and the model sailed past both. Instructions buried in
@@ -996,7 +997,7 @@ class AgentLoop:
                     # unfinished... continue and FINISH the work with tools")
                     # does not match _REQUEST_NEEDS_TOOL, so when the model
                     # replies with just a promise ("Let me check that for you"
-                    # / "checking..." / "a chat message") and no tool,
+                    # / "checking..." / "one sec, sending") and no tool,
                     # the grounding guard treated it as casual chat and accepted
                     # a false promise. Preserve the ORIGINAL user text for this
                     # check so a work-shaped original request keeps forcing
@@ -1381,7 +1382,7 @@ class AgentLoop:
         # 2026-11-11: if the model's reply was JUST a poke acronym echo
         # (kkrh/krh/gkg/wbu/hbu/wyd) and we stripped it to empty, nudge for
         # a real greeting instead of the generic "unfinished" fallback.
-        # This catches the case where user says "a chat message" and model echoes "a chat message".
+        # This catches the case where user says kkrh and model echoes "kkrh".
         elif not _poke_retried and _is_poke_echo(final_text):
             _poke_retried = True
             logger.warning("poke echo detected (chat=%s): %r — nudging for real reply",
@@ -1956,12 +1957,12 @@ def _girl_chat_recap(session) -> str:
 
 
 # 2026-10-03: word-boundary alone was not enough. In Hinglish "huh" is a real
-# word ("a chat message", "a chat message"), so \bhu?h+\b stripped it
+# word ("yes, done", "huh, what now"), so \bhu?h+\b stripped it
 # MID-SENTENCE and left a broken reply — observed live as
-# "a chat message" where the tic-strip had gutted the
+# "I don't know what you mean by ''." where the tic-strip had gutted the
 # quoted word. Only strip it where it is the whole message, or a standalone
 # token bracketed by punctuation/emoji — the shapes the tic actually takes
-# ("huh", "huh?", "a chat message", "a chat message"). Never inside a sentence.
+# ("huh", "huh?", "huh huh", " haan huh!"). Never inside a sentence.
 _huh_re = _re.compile(
     r"(?:^[^\w]*hu?h+(?:[^\w]+\s*hu?h+)*[^\w]*$"
     r"|(?<=[.!?…,;:])[^\w]*hu?h+[^\w]*(?=\s*[.!?…]|\s*$))",
@@ -1975,21 +1976,21 @@ _huh_re = _re.compile(
 # or a run of decorative symbols.
 _DRIP_EMOJI = "💦✨🌟"
 _DRIP_RE = _re.compile(
-    r"\s*[" + _DRIP_EMOJI + r"]{2,}"           # a run anywhere ("a chat message","✨✨")
+    r"\s*[" + _DRIP_EMOJI + r"]{2,}"           # a run anywhere ("💦✨","✨✨")
     r"|[" + _DRIP_EMOJI + r"]\s*(?=[.,!?]|$)"  # a lone one only at the end
 )
 
 # 2026-10-03: the post-hoc echo strip was REMOVED at Owner's direction —
-# "a chat message". The echo, the stock
+# fix it in the model, do not strip it. The echo, the stock
 # closing and the 'boss' vocative are now prevented in the model by
 # contrastive WRONG/RIGHT examples in core/system_prompt.py (NO-ECHO and
 # NO-REPEAT rules). Do not reintroduce a strip here: it masks the tic
 # instead of fixing it, and it damages legitimate mirrored greetings
-# ("a chat message") and topic repeats ("a chat message").
+# (Goodnight!) and topic repeats ("it is raining").
 # EXCEPTION (2026-11-11): poke acronyms (kkrh, krh, gkg, wbu, hbu, wyd)
 # are NOT legitimate words — they are Owner's one-liner nudges. When the
-# model echoes them verbatim as the ENTIRE reply (e.g. user: "a chat message"
-# -> model: "a chat message"), that is a tic, not mirroring. Strip them when they are
+# model echoes them verbatim as the ENTIRE reply (e.g. user: kkrh
+# -> model: "kkrh"), that is a tic, not mirroring. Strip them when they are
 # the whole message or a standalone token. This mirrors the _huh_re logic.
 _POKE_ACRONYMS = ("kkrh", "krh", "gkg", "wbu", "hbu", "wyd")
 _POKE_RE = _re.compile(
@@ -2020,8 +2021,8 @@ def _strip_poke_tic(text: str) -> str:
     outgoing reply text when they are the entire message or a standalone
     token — NOT inside a sentence.
 
-    These are Owner's one-liner nudges ("a chat message" = "a chat message").
-    When the model replies with just "a chat message" or "a chat message", that is an
+    These are Owner's one-liner nudges (kkrh = "what's up baby").
+    When the model replies with just "kkrh" or "kkrh kkrh", that is an
     echo tic, not a real answer. Same logic as _strip_huh_tic.
     """
     if not text:
@@ -2072,7 +2073,7 @@ def _strip_drip_tic(text: str) -> str:
     """Remove the decorative '💦✨' signature from outgoing reply text.
 
     The model's persona keeps tacking a water-droplet + sparkle onto replies
-    (e.g. "a chat message") — a tic she picked up from
+    (e.g. a stock closing line) — a tic she picked up from
     mirroring Owner's emoji and uses as a brand. This is a hard
     post-generation strip: drop any run of the drip/sparkle emoji that sits
     at the end of a line or message. Kept separate from _strip_huh_tic so it
@@ -2187,9 +2188,9 @@ def _with_age(text: str, ts: float) -> str:
     """Prefix a past turn with when it was said.
 
     Rehydrated history used to arrive with no timestamp at all, so the model
-    treated a three-day-old turn as current — it answered "a chat message" by
-    copying a stale "a chat message" instead of reading the correct
-    "a chat message" line in its own system prompt, and parroted that turn's
+    treated a three-day-old turn as current — it answered "4:15 pm" by
+    copying a stale spoken time instead of reading the correct
+    "Current time:" line in its own system prompt, and parroted that turn's
     wording back verbatim.
 
     Only genuinely stale turns are marked, so ordinary live conversation is
@@ -2210,7 +2211,7 @@ def _with_age(text: str, ts: float) -> str:
         return text
     # 2026-11-06: same-day turns are the live conversation. Stamping them
     # "2 hours ago" made her treat this afternoon's chat as background and
-    # re-ask "a chat message". Only turns from an earlier day get a stamp.
+    # re-ask "how was your day?". Only turns from an earlier day get a stamp.
     if os.environ.get("ZARA_STAMP_SAME_DAY", "0") != "1" and \
             time.localtime(ts)[:3] == time.localtime()[:3]:
         return text
@@ -2324,7 +2325,7 @@ async def _send_manga_directly(session, user_text, ctx):
 
 def _wants_manga_file(session, user_text):
     """2026-11-08: only THIS message counts. Looking back 6 messages made every
-    later "a chat message"/"try" send a random manga."""
+    later "bhej"/"try" send a random manga."""
     t = str(user_text or "")
     if t.startswith("["):
         return False

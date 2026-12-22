@@ -9,12 +9,12 @@ text as a bracketed preamble, e.g.
     okay gooor
 
 ``analy[sz]e`` is in WORK_REQUEST_RX, so the guard scanned ZARA'S OWN
-injected instruction, decided "a chat message" was a work request, and spawned
+injected instruction, decided a short ack was a work request, and spawned
 Sia (reasoner) on it.  legacy_guards already strips the *text*-reply wrapper
-("a chat message") for exactly this reason — the bracketed media
+("Their new message is:") for exactly this reason — the bracketed media
 preambles were never covered.
 
-BUG 2 (Rhea).  "a chat message" contains "write", which is the first
+BUG 2 (Rhea).  "write it yourself" contains "write", which is the first
 alternative in WORK_REQUEST_RX.  The guard therefore force-delegated to the
 coder — the trigger word IS the escape phrase, so the instruction could not
 be obeyed.  Observed twice at 04:44 and 04:45 on 2026-08-18.
@@ -136,7 +136,7 @@ ALL_MEDIA_WRAPPERS = {
 # ── BUG 1: media preambles must not be scanned for work verbs ──────────────
 
 def test_the_sia_bug_file_reply_with_trivial_text():
-    """THE regression: 'okay gooor' on a file reply spawned Sia."""
+    """THE regression: a short ack on a file reply spawned Sia."""
     fired, calls = _fire(FILE_REPLY.format(text="okay gooor"))
     assert fired is False, f"delegated on a trivial ack: {calls}"
 
