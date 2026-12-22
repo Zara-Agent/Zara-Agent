@@ -55,13 +55,20 @@ def _model() -> str:
     `_ollama()` only shows the endpoint is alive and how many tags exist — it
     never names the model, so there was no tool-backed answer to "what model
     are you on" and Zara filled the gap by guessing.
+
+    Reports exactly ONE name. An earlier version of this function also printed
+    other models' names on a "per-turn overrides" line. That was a mistake, and a measured
+    one: asked "you're on gemma4:31b-cloud right?" she read gemma4 off that
+    line and agreed with the false premise — the exact fabrication this
+    function exists to prevent. A distractor name is never printed unless it
+    is actually serving.
     """
     try:
         from core.config import MODEL, MODEL_FROM_ENV
     except Exception as e:  # noqa: BLE001
         return f"⚠️ Model: config unreadable ({type(e).__name__})"
 
-    serving = (MODEL)
+    serving = MODEL
     fb = os.environ.get("OLLAMA_FALLBACK_MODEL", "qwen3:0.6b")
     url = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/chat")
     # The shim picks its primary backend from the model NAME, not the URL
@@ -153,7 +160,7 @@ def _memory() -> str:
 
 def _healthcheck() -> str:
     lines = ["🩺 Zara health:"]
-    lines += [f"  {_model(False)}", f"  {_ollama()}", f"  {_notion()}",
+    lines += [f"  {_model()}", f"  {_ollama()}", f"  {_notion()}",
               f"  {_github()}", f"  {_memory()}", f"  {_disk()}"]
     miss = [label for env, label, _ in _SECRETS if not os.environ.get(env)]
     if miss:
@@ -162,4 +169,4 @@ def _healthcheck() -> str:
 
 
 async def zara_healthcheck_fn(args, *, ctx):
-    return await asyncio.to_thread(_healthcheck, False)
+    return await asyncio.to_thread(_healthcheck)

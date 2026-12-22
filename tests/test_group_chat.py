@@ -1,18 +1,18 @@
-"""group chat: reply splitting, per-girl notes, tool-call JSON salvage."""
+"""Group chat: reply splitting, per-girl notes, tool-call JSON salvage."""
 from types import SimpleNamespace
 
 from core import group_chat as rg
 from protocol.parse import parse
 
 
-def _s(girl_chat=True, persona=None):
+def _s(persona=None):
     return SimpleNamespace(active_persona=persona)
 
 
 def test_split_plain_and_decorated_tags():
     parts = rg.split_group_reply(
-        "[TONE: flirty] Zara: hi\n**Zoya:** hey\n- Myra: yo\nstill myra\n"
-        "Sia (smirking): hmm\n😘 Nova: ok\nRhea: bye")
+        "[TONE: casual] Zara: hi\n**Zoya:** hey\n- Myra: yo\nstill myra\n"
+        "Sia (smiling): hmm\n👋 Nova: ok\nRhea: bye")
     assert [w for w, _ in parts] == list(rg.GIRLS)
     assert dict(parts)["myra"] == "yo\nstill myra"
     assert rg.missing_girls(parts) == []
@@ -31,12 +31,14 @@ def test_join_round_trips():
 
 
 def test_mode_helpers():
-    assert rg.is_group(_s(True, "all"))
-    assert not rg.is_group(_s(False, "all"))
-    assert rg.solo_girl(_s(True, "rhea")) == "rhea"
-    assert rg.solo_girl(_s(True, None)) is None
-    assert rg.solo_girl(_s(True, "all")) is None
-    assert rg.solo_girl(_s(False, "rhea")) is None
+    assert rg.is_group(_s("all")) and rg.girl_chat_on(_s("all"))
+    assert rg.solo_girl(_s("all")) is None
+    assert rg.solo_girl(_s("rhea")) == "rhea" and rg.girl_chat_on(_s("rhea"))
+    for plain in (None, "", "zara", "nobody"):
+        assert not rg.girl_chat_on(_s(plain))
+        assert not rg.is_group(_s(plain))
+        assert rg.solo_girl(_s(plain)) is None
+    assert not rg.girl_chat_on(None)
 
 
 def test_notes_are_per_girl_and_capped(tmp_path, monkeypatch):

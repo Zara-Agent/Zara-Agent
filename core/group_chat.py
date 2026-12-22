@@ -1,6 +1,7 @@
-"""group chat helpers (2026-11-09, Owner).
+"""Persona and group chat helpers.
 
-In persona chat "/all" (or "/group", "sab", "everyone") turns on a group chat:
+Picking a girl ("/zoya", "myra aa ja") makes her answer instead of Zara; "/all"
+(or "/group", "sab", "everyone") turns on a group chat; "/zara" goes back:
 Zara, Zoya, Myra, Sia, Nova and Rhea ALL answer every message. The model
 writes one reply with a "Name: ..." line per girl; this module
 
@@ -17,28 +18,30 @@ import re
 
 GIRLS = ("zara", "zoya", "myra", "sia", "nova", "rhea")
 
-# "Zoya: hi", "**Zoya:** hi", "- Zoya: hi", "😘 Zoya: hi", "Zoya (smirking): hi"
+# "Zoya: hi", "**Zoya:** hi", "- Zoya: hi", "👋 Zoya: hi", "Zoya (smiling): hi"
 _TAG_RX = re.compile(
     r"^[\s>*_~`•·\-]*(?:[^\w\s]{1,3}\s*)?[*_]{0,2}"
     r"(zara|zoya|myra|sia|nova|rhea)"
     r"[*_]{0,2}\s*(?:\([^)\n]{0,40}\)\s*)?[:：][*_]{0,2}\s*(.*)$",
     re.IGNORECASE)
-# The model sometimes opens with a "[TONE: flirty]" tag; never send it.
+# The model sometimes opens with a "[TONE: casual]" tag; never send it.
 _TONE_RX = re.compile(r"^\s*\[TONE:\s*[^\]]*\]\s*", re.IGNORECASE)
+
+
+def girl_chat_on(session) -> bool:
+    """True when another girl or the whole group is talking, not plain Zara."""
+    who = getattr(session, "active_persona", None)
+    return who == "all" or (who in GIRLS and who != "zara")
 
 
 def is_group(session) -> bool:
     """True when this chat is in group chat (all the girls)."""
-    return (bool(getattr(session, "girl_chat", False))
-            and getattr(session, "active_persona", None) == "all")
+    return getattr(session, "active_persona", None) == "all"
 
 
 def solo_girl(session):
-    """The one girl he picked in persona chat ('zoya', ...), else None (Zara)."""
-    if not getattr(session, "girl_chat", False):
-        return None
-    g = getattr(session, "active_persona", None)
-    return g if g in GIRLS and g != "zara" else None
+    """The one girl he picked ('zoya', ...), else None (Zara or the group)."""
+    return session.active_persona if girl_chat_on(session) and not is_group(session) else None
 
 
 def split_group_reply(text: str) -> list[tuple[str, str]]:

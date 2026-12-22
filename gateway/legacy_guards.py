@@ -192,31 +192,40 @@ def pre_engine(
     chat_id: int,
     text: str,
     session: Any,
+    skip_memory: bool,
     write_gates: dict,
     memory_store: Any,
     recall_fn: Any,
 ) -> None:
     """Side effects BEFORE the engine runs.
+
+    - Resolves any pending PII write-gate for this chat (consumes a y/n reply)
+    - Injects recent reaction preferences into the session
+    - Injects the recall prompt block (skipped when skip_memory)
+    All failures are swallowed with a debug/exception log.
     """
-    if ((memory_store is not None and chat_id in write_gates)):
+    if (memory_store is not None and not skip_memory
+            and chat_id in write_gates):
         try:
             write_gates[chat_id].resolve(text)
         except Exception as e:
             logger.exception(f"write_gate.resolve failed for {chat_id}: {e}")
 
-    try:
-        from core.reactions import recent_reaction_prefs
-        prefs = recent_reaction_prefs(limit=8)
-        if prefs and hasattr(session, "set_extra"):
-            session.set_extra(
-                "owner_reaction_signals",
-                "Recent things Owner reacted to (his taste — let it "
-                "subtly inform your tone/choices, don't mention it "
-                "unless relevant):\n" + prefs)
-    except Exception as e:
-        logger.debug(f"reaction prefs inject failed: {e}")
+    if not skip_memory:
+        try:
+            from core.reactions import recent_reaction_prefs
+            prefs = recent_reaction_prefs(limit=8)
+            if prefs and hasattr(session, "set_extra"):
+                session.set_extra(
+                    "owner_reaction_signals",
+                    "Recent things Owner reacted to (his taste — let it "
+                    "subtly inform your tone/choices, don't mention it "
+                    "unless relevant):\n" + prefs)
+        except Exception as e:
+            logger.debug(f"reaction prefs inject failed: {e}")
 
-    if ((memory_store is not None and recall_fn is not None)):
+    if (memory_store is not None and recall_fn is not None
+            and not skip_memory):
         try:
             _url = getattr(getattr(session, "_owner_config", None),
                            "ollama_url", None)
@@ -657,13 +666,14 @@ def offer_memory_write(
     chat_id: int,
     user_text: str,
     assistant_text: str,
+    skip_memory: bool,
     write_gates: dict,
     memory_store: Any,
     session: Any,
 ) -> Optional[str]:
-    """Write-gate offer. Skipped in girl_chat. Returns any PII-approval
+    """Write-gate offer. Skipped when skip_memory is set. Returns any PII-approval
     message that the caller should surface to the chat."""
-    if memory_store is None:
+    if memory_store is None or skip_memory:
         return None
     try:
         if chat_id not in write_gates:
@@ -685,6 +695,7 @@ def apply_guards(
     chat_id: int,
     text: str,
     result: Any,
+    skip_memory: bool,
     suppress_delegation: bool = False,
 ) -> dict:
     """Synchronous wrapper around everything we know how to do without I/O.
@@ -710,6 +721,7 @@ def apply_guards(
         chat_id=chat_id,
         user_text=text,
         assistant_text=getattr(result, "assistant_text", "") or "",
+        skip_memory=skip_memory,
         write_gates=getattr(gateway, "write_gates", {}),
         memory_store=getattr(gateway, "memory_store", None),
         session=session,
@@ -726,6 +738,7 @@ async def apply_async_guards(
     chat_id: int,
     text: str,
     result: Any,
+    skip_memory: bool,
     suppress_delegation: bool = False,
     ctx: Any = None,
 ) -> dict:
@@ -737,7 +750,7 @@ async def apply_async_guards(
     if ctx is None:
         ctx = getattr(gateway, "loop", None)
 
-    if not suppress_delegation:
+    if not skip_memory and not suppress_delegation:
         # Import lazily so unit tests of just-enforce-helpers don't need
         # the full gateway.
         try:
@@ -760,7 +773,7 @@ async def apply_async_guards(
 
     # After delegation: if that fired, the reply is already an honest
     # hand-off and there is nothing stale to correct.
-    if not report.get("delegation_fired"):
+    if not skip_memory and not report.get("delegation_fired"):
         try:
             if await enforce_recency(
                 gateway=gateway, result=result, user_text=text,
@@ -788,6 +801,7 @@ async def apply_async_guards(
             chat_id=chat_id,
             user_text=text,
             assistant_text=getattr(result, "assistant_text", "") or "",
+            skip_memory=skip_memory,
             write_gates=getattr(gateway, "write_gates", {}),
             memory_store=getattr(gateway, "memory_store", None),
             session=session,

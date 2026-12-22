@@ -1601,10 +1601,10 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                     logger.error(f"Failed to convert WebP sticker to PNG: {ce}")
                     image_path = str(webp_path)
 
-            # Look at the sticker. The reply used to be built from the emoji
-            # alone in persona chats, so she answered stickers she never saw.
-            girl_chat = bool(gateway) and getattr(
-                gateway.session_for(event.chat_id), "girl_chat", False)
+            # Look at the sticker, so nobody answers one she never saw.
+            from core.group_chat import girl_chat_on
+            girl_chat = bool(gateway) and girl_chat_on(
+                gateway.session_for(event.chat_id))
             seen = ""
             if image_path and image_path.endswith(".png"):
                 try:
@@ -1634,8 +1634,8 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                 f"is genuinely nothing, a quick real word (lol, accha, nice) "
                 f"still beats a thumbs-up. Variety rules: never reuse a line you already sent earlier today (your recent lines are right there in your history), and skip the worn-out cliches - no dil-khush-ho-gaya, no dil-se, no aww-openers, no love/sweet sap. React like a real friend: mostly dry and specific to the sticker, occasionally warm - never sappy.]"
             )
-            # The v1 agent below writes memory with no persona check, so a raw
-            # chat's sticker goes through the gateway, which writes nothing.
+            # The v1 agent below writes Zara's memory, so a girl or
+            # group chat's sticker goes through the gateway, which writes nothing.
             # What the sticker shows is already in the text above.
             if girl_chat:
                 result = await gateway.handle_user_message(
@@ -1652,7 +1652,7 @@ def register_handlers(client: TelegramClient, channel_monitor: ChannelMonitor, m
                         if len(_parts) > 1:
                             _rg.record_turn(_who, _parts)
                     else:
-                        _rg.record_turn(_who, [(_rg.solo_girl(_ss) or "zara", _txt)])
+                        _rg.record_turn(_who, [(_rg.solo_girl(_ss), _txt)])
                 except Exception:
                     _parts = []
                 if len(_parts) > 1:

@@ -50,6 +50,7 @@ Zara is the main voice. The others are separate characters, each with her own vo
 | **Nova** | Bubbly geeky ML intern; caps, emoji, tech references. |
 | **Rhea** | Chaotic, sassy coder; slang, code jokes, comebacks. |
 
+Say `/zoya`, `/myra`, `/sia`, `/nova` or `/rhea` to talk to one of them, `/all` for a group chat with everyone, and `/zara` to go back. Each girl keeps her own notes; these chats stay out of Zara's memory.
 
 ## 🧩 How it works
 

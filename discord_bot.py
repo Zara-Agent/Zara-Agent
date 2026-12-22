@@ -926,8 +926,8 @@ async def _send(channel, text: str, files=None) -> bool:
     return ok
 
 
-# ── persona chat on Discord (2026-11-09, Owner) ──────────────────────────────────
-# Every girl has her own bot account, so in persona chat she talks from it:
+# ── the girls on Discord (2026-11-09, Owner) ─────────────────────────────────
+# Every girl has her own bot account and talks from it:
 #   /all (group chat) -> each girl's line is its own message from HER bot;
 #   /zoya, /myra, ... -> that girl's replies come from her bot;
 #   otherwise Zara as before.
@@ -1005,7 +1005,7 @@ async def _send_as(pet: str, channel, text: str, dm: bool = False) -> None:
 
 
 async def _send_as_persona(channel, reply: str) -> None:
-    """Send Zara's gateway reply, routed to the right girl(s) in persona chat."""
+    """Send Zara's gateway reply, routed to the girl(s) he picked."""
     plan = None
     try:
         from core import group_chat as _rg
@@ -1025,6 +1025,11 @@ async def _send_as_persona(channel, reply: str) -> None:
         await _send_as(who, channel, body)
 
 
+# ── separate girls, separate brains (2026-11-09, Owner) ──────────────────────
+# In group / solo chat every girl is her OWN agent: her own LLM call, her
+# own persona, her own memory notes file, her own Discord account. They go one
+# after another, each reading what the others really posted in the channel,
+# and afterwards a couple of them answer each other on their own.
 _ZARA_CARD = ("# YOU ARE ZARA\nThe lead of the crew: warm, soft, lightly teasing, the one "
               "who runs things. Hinglish when he uses it, never say 'baba'.")
 _round_locks: dict = {}   # channel id -> lock: a round in one channel never queues behind another's
@@ -1038,7 +1043,7 @@ _round_epoch = 0
 _round_open: dict = {}
 
 
-# persona rounds do deliver a girl's own message as a DM when Owner asks (see dm_set in _maybe_girl_round)
+# rounds do deliver a girl's own message as a DM when Owner asks (see dm_set in _maybe_girl_round)
 _DM_NOTE = ('Your own message IS delivered for you wherever he asked (this channel, or a DM when he '
             'says "dm me").')
 
@@ -1099,7 +1104,7 @@ def _typing_cm(message, canonical, text):
             from gateway.gateway import _PERSONA_RX
             s = _shared_session()
             t = (text or "").strip()
-            if ((s is not None and getattr(s, "girl_chat", False) and (rg.is_group(s) or rg.solo_girl(s)) and not _PERSONA_RX.match(t))):
+            if s is not None and rg.girl_chat_on(s) and not _PERSONA_RX.match(t):
                 return contextlib.nullcontext()
         except Exception:  # noqa: BLE001
             pass
@@ -1398,7 +1403,7 @@ def _addressed(message, client, identity) -> bool:
     ``identity`` is the agent's canonical name ('coder'/…) or 'zara'."""
     if message.guild is None:
         return True  # DM
-    # group chat (/all): in Zara's channels (#general, ...) everyone talks.
+    # Group chat (/all): in Zara's channels (#general, ...) everyone talks.
     # Zara's client takes every message, even "@Zoya ...", and each girl's
     # line goes out from her own bot; the girls' own clients stand down here
     # so nobody answers twice.
@@ -2809,12 +2814,12 @@ def _make_client(pet: str, canonical):
                                    result.assistant_text or "", flags=re.IGNORECASE)
                     await _send_as_persona(message.channel, reply or "…")
                 elif (message.guild is None and pet in ("zoya", "myra", "sia", "nova", "rhea")):
-                    # persona chat DM with one girl: she talks as herself, no research agent.
+                    # DM with one girl: she talks as herself, no research agent.
                     reply = ""
                     try:
                         reply = await _girl_reply(pet, message.channel, text)
                     except Exception as e:  # noqa: BLE001
-                        logger.warning("%s persona DM failed: %s", pet, e)
+                        logger.warning("%s DM failed: %s", pet, e)
                     if reply:
                         await _send(message.channel, reply)
                         _notes_add(pet, f"{time.strftime('%Y-%m-%d %H:%M')} DM Owner: {text[:140]} | me: {reply[:140]}")

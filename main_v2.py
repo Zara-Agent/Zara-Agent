@@ -1205,8 +1205,6 @@ async def run():
                     _pp = await replied.download_media(file=_d)
                     _desc = ""
                     if _pp:
-                        _girl = bool(getattr(
-                            gw.session_for(event.chat_id), "girl_chat", False))
                         _desc = await _aio.to_thread(
                             describe_image, _pp,
                             "Describe this photo in detail: what's in it, any "
@@ -1490,16 +1488,16 @@ async def run():
         result = await gw.handle_user_message(
             event.chat_id, prompt, suppress_delegation=True)
         await _respond_media(event, _strip_reply_prefix(result.assistant_text),
-                           "[sent a reel]")
+                             "[sent a reel]")
 
     def _record_solo(event, reply, user_text=None):
-        """persona chat with one girl (or Zara): keep the turn in HER notes."""
+        """Chat with one picked girl: keep the turn in HER notes."""
         try:
             from core import group_chat as _rgn
             _sn = gw.session_for(event.chat_id)
-            if not getattr(_sn, "girl_chat", False) or _rgn.is_group(_sn):
+            _g = _rgn.solo_girl(_sn)
+            if not _g:
                 return
-            _g = _rgn.solo_girl(_sn) or "zara"
             _rgn.record_turn(
                 user_text or getattr(event, "raw_text", "") or event.text or "",
                 [(_g, reply)])
@@ -1812,7 +1810,7 @@ async def run():
                 pass
             logger.info(f"v2: streamed reply suppressed (mode={mode}) — double-send/empty")
             return result
-        # group chat: swap the streamed block for one message per girl.
+        # Group chat: swap the streamed block for one message per girl.
         try:
             from core import group_chat as _rgs
             _grp = (_rgs.is_group(gw.session_for(event.chat_id))
@@ -1979,15 +1977,7 @@ async def run():
                 reply = _build_reply(result, event)
                 if reply is None:
                     return
-                try:
-                    from core import group_chat as _rgn
-                    _sn = gw.session_for(event.chat_id)
-                    _g = _rgn.solo_girl(_sn) or ("zara" if getattr(_sn, "girl_chat", False)
-                                                 and not _rgn.is_group(_sn) else None)
-                    if _g:
-                        _rgn.record_turn(getattr(event, "raw_text", "") or event.text, [(_g, reply)])
-                except Exception:
-                    pass
+                _record_solo(event, reply)
                 if not await _send_group_reply(event, reply):
                     await event.respond(reply)
             else:
@@ -2171,8 +2161,6 @@ async def run():
                         return
                     # Both readers are blocking `requests` calls, so run them
                     # concurrently -- the slower one sets the latency, not the sum.
-                    _girl = bool(getattr(
-                        gw.session_for(event.chat_id), "girl_chat", False))
                     desc, ocr = await asyncio.gather(
                         asyncio.to_thread(
                             describe_image, path,

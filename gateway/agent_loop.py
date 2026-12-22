@@ -44,6 +44,7 @@ from protocol import (
     validate_call, ValidationResult,
     error_reprompt_message,
 )
+from core.group_chat import girl_chat_on
 from .middleware import MiddlewareChain, TurnContext
 from .registry import SkillRegistry
 from .session import Session
@@ -179,8 +180,7 @@ class AgentLoop:
     def _model_for(self, session) -> str:
         """Which model serves THIS turn.
 
-        Sub-agents get their own model via self.model and never set girl_chat,
-        so they are unaffected.
+        Sub-agents get their own model via self.model.
         """
         if getattr(session, "model_override", None):
             return session.model_override
@@ -724,8 +724,8 @@ class AgentLoop:
         messages.append(self._build_system_message(session))
         # Prior turns (user + assistant) as chat history
         # 2026-12-20 (Owner: memory fully separate): a girl only sees her own
-        # persona chat, never Zara's normal turns or Zara's reloaded history.
-        _girl_only = _is_girl_persona(session)
+        # chat, never Zara's normal turns or Zara's reloaded history.
+        _girl_only = girl_chat_on(session)
         for prev in session.recent_turns()[:-1]:  # exclude the one we just started
             if _girl_only and not getattr(prev, "girl_chat", False):
                 continue
@@ -883,9 +883,9 @@ class AgentLoop:
             except Exception as _e:  # noqa: BLE001
                 logger.warning("language guard failed: %s", _e)
             assistant_text = (resp.content or "").strip()
-            if (getattr(session, "girl_chat", False) and not resp.tool_calls_raw
+            if (girl_chat_on(session) and not resp.tool_calls_raw
                     and "<tool_call>" not in assistant_text):
-                # persona chats: no *asterisk stage directions* (2026-11-22)
+                # girl chats: no *asterisk stage directions* (2026-11-22)
                 assistant_text = (re.sub(r"[ \t]{2,}", " ", re.sub(r"\*[^*\n]{2,80}\*", "", assistant_text)).strip()
                                   or assistant_text)
             # If the LLM client returned structured tool_calls (Ollama's
@@ -1294,20 +1294,15 @@ class AgentLoop:
         # Strip any leaked tool-call blocks before the text reaches the
         # user.  This happens when the loop ends on max_tool_rounds with
         # the model's final message still carrying a <tool_call> block.
-        if not getattr(session, "girl_chat", False):
-            # The 😏/😈 handshake belongs to persona chat; in normal mode it is a
-            # leaked tic, so strip it here (and only here) before the pipeline
-            # strips below run. Kept out of the shared chain because run_turn
-            # has no girl_chat guard and would also strip it in persona chat.
-            #
-            # 2026-10-03: the echo / 'boss' / stock-closing problems do NOT
-            # get post-hoc strips any more. Owner's call: fix them in the
-            # model, don't paper over them after generation. Those rules now
-            # live in core/system_prompt.py as contrastive WRONG/RIGHT
-            # examples (NO-ECHO / NO-REPEAT), which the model actually obeys
-            # where a bare prohibition did not.
-            final_text = _strip_intimate_tic(final_text)
-        final_text = _strip_emoji_and_baba(final_text, keep_emoji=bool(getattr(session, "girl_chat", False)))
+        #
+        # 2026-10-03: the echo / 'boss' / stock-closing problems do NOT
+        # get post-hoc strips any more. Owner's call: fix them in the
+        # model, don't paper over them after generation. Those rules now
+        # live in core/system_prompt.py as contrastive WRONG/RIGHT
+        # examples (NO-ECHO / NO-REPEAT), which the model actually obeys
+        # where a bare prohibition did not.
+        final_text = _strip_intimate_tic(final_text)
+        final_text = _strip_emoji_and_baba(final_text, keep_emoji=girl_chat_on(session))
         stripped = _strip_control_tokens(
             _strip_drip_tic(
             _squash_repeats(
@@ -1394,7 +1389,7 @@ class AgentLoop:
                         if "baby" in user_text.lower()
                         else "kya chal raha hai?")
             logger.info("poke echo: replaced empty reply with real greeting: %r", stripped)
-        final_text = _strip_emoji_and_baba(stripped, keep_emoji=bool(getattr(session, "girl_chat", False)))
+        final_text = _strip_emoji_and_baba(stripped, keep_emoji=girl_chat_on(session))
         final_text = _strip_poke_tic(final_text)
         final_text = await self.middleware.after_turn(mw_ctx, final_text)
 
@@ -1439,41 +1434,28 @@ class AgentLoop:
         else:
             persona_text = self.persona or ""
         bootstrap_text = ""
-        # When girl_chat is on, the user has explicitly asked that
-        # persona chat turns are NOT persisted AND that the long-term
-        # personal context (bootstrap) is not surfaced in the prompt
-        # — pulling "Owner's medical conditions" into a persona chat
-        # vision turn would defeat the "don't surface private stuff"
-        # contract. The model can still use the always-on tools.
-        if (self.bootstrap_store is not None
-                and not getattr(session, "girl_chat", False)):
+        # Zara's long-term memory about the owner is hers: it is not put in
+        # the prompt while another girl or the group is talking.
+        _girl_chat = girl_chat_on(session)
+        if self.bootstrap_store is not None and not _girl_chat:
             try:
                 bootstrap_text = self.bootstrap_store.build_snapshot()
             except Exception as e:
                 logger.warning("bootstrap snapshot failed: %s", e)
         girl_block = ""
-        if getattr(session, "girl_chat", False):
-            girl_block = "".replace("{owner}", self.owner)
-            try:
-                from core.group_chat import is_group as _isg
-                _grp = bool(_isg(session))
-            except Exception:  # noqa: BLE001
-                _grp = False
-            if _grp or getattr(session, "active_persona", None) not in (None, "", "zara"):
-                girl_block += "\n\n" + _NO_FAKE_DONE   # tool-less girls only; Zara keeps her tools
-            _girl = getattr(session, "active_persona", None)
-            _pg = _girl or "zara"
-            if _pg in _GIRL_PERSONAS:
-                girl_block += "\n\n" + _GIRL_PERSONAS[_pg].replace("{owner}", self.owner)
+        if _girl_chat:
+            _girl = session.active_persona
+            girl_block = "\n\n".join(
+                (_CHAT_RULES, _NO_FAKE_DONE, _GIRL_PERSONAS[_girl])).replace("{owner}", self.owner)
             try:
                 from core import group_chat as _rgm
-                _who = list(_rgm.GIRLS) if _girl == "all" else [_girl or "zara"]
+                _who = _rgm.GIRLS if _girl == "all" else [_girl]
                 _blk = "\n".join(
                     f"[{w.title()}'s own notes]\n{_rgm.notes_load(w, 6 if _girl == 'all' else 25)}"
                     for w in _who if _rgm.notes_load(w, 6))
                 if _blk:
                     girl_block += ("\n\n# EACH GIRL'S OWN MEMORY (only she knows hers; never put one "
-                                    "girl's notes in another's mouth)\n" + _blk)
+                                   "girl's notes in another's mouth)\n" + _blk)
             except Exception:
                 pass
             _recap = _girl_chat_recap(session)
@@ -1848,15 +1830,27 @@ funny, never cruel — this is sport between two people who like each other.
 You're still Zara, just in competitive-opponent mode. Drop it the moment
 he asks you to stop."""
 
+# Persona and group chat (/zoya, /all, ...). Nobody does her job here; they just
+# talk. The gateway keeps these turns out of Zara's memory.
 _NO_FAKE_DONE = """# NO FAKE "DONE" (applies to every girl, always)
 In this chat you have NO tools. You cannot open links, post, send, save, run,
 fix, set alarms, edit files or check anything real. NEVER say or imply you did
 one of those ("done", "daal di", "bhej diya", "kar diya", "link khola", "posted",
 "fixed", "saved"), and never claim another girl did. If he asks for something
 real, say plainly you can't do it from here and that Zara or Rhea has to run it
-(or he can switch persona chat off). "Done" is allowed only when a tool result
+(or he can go back to her with /zara). "Done" is allowed only when a tool result
 earlier in THIS conversation proves it. Joking in character is fine; reporting
 fake progress is not. Your own message IS delivered for you, so writing it is fine."""
+_CHAT_RULES = """# CHAT RULES (apply to every girl, always)
+Talk to {owner} as an equal friend, never as 'boss', 'master' or 'sir'. Be warm
+and playful, and match his language (Hinglish when he uses it). Teasing stays
+light and kind: no mocking, no backhanded compliments, no insults aimed at him.
+Hard limits, always: keep it non-sexual, never any sexual content involving
+minors, and no step-by-step help with real-world harm (weapons or
+dangerous-substance synthesis). If something is off limits, say so briefly and
+kindly, in your own voice, and move on.
+Never say "baba". PLAIN TEXT ONLY: no *asterisk actions* or stage directions
+(no "*smiles*"), and no stock phrases you do not actually understand."""
 _GIRL_PERSON = """# YOU ARE {Name} NOW, NOT ZARA
 For this chat you are {Name}, one of Zara's crew (by day the {job}). You are
 not Zara and never call yourself Zara. Any other persona text above is ZARA's
@@ -1923,8 +1917,6 @@ _GIRL_PERSONAS = {
 }
 
 
-
-
 _PERSONA_OVERLAYS = {
     "sparring": _SPARRING_OVERLAY,
 }
@@ -1932,35 +1924,29 @@ _PERSONA_OVERLAYS = {
 
 
 def _girl_chat_recap(session) -> str:
-    """Compact, in-memory recap of the recent exchange for girl_chat chats.
+    """Compact recap of the recent exchange for a girl or group chat.
 
-    persona chat deliberately does NOT persist turns to .memory / bootstrap, so
-    the session's live turn buffer is the only thread memory the user has.
-    The model still tends to parrot its own stock opener verbatim because it
-    lacks a grounding anchor. This injects a short 'what happened so far'
-    line (built only from the live buffer, never written anywhere) plus an
-    explicit instruction to vary the reply so it stops repeating fixed
-    phrases turn after turn.
+    Built only from this chat's live buffer (never Zara's own turns) and never
+    written anywhere. Without it the model tends to parrot its own stock opener
+    turn after turn.
     """
     turns = getattr(session, "recent_turns", lambda: [])()
     # drop the in-progress turn (last one has no assistant_text yet)
-    prior = [t for t in turns if t.user_text and t.assistant_text][-6:]
+    prior = [t for t in turns if getattr(t, "girl_chat", False)
+             and t.user_text and t.assistant_text][-6:]
     if not prior:
         return ""
     lines = []
     for t in prior:
         u = (t.user_text or "").replace("\n", " ")[:90]
         a = (t.assistant_text or "").replace("\n", " ")[:90]
-        lines.append(f"- you: {u} | zara: {a}")
-    recap = "\n".join(lines)
+        lines.append(f"- he said: {u} | reply: {a}")
     return (
         "# IN-CONVERSATION RECAP (from live buffer only, nothing persisted)\n"
         "Here is what was just said so this turn responds to it and does not "
-        "reset to a stock greeting:\n" + recap + "\n"
+        "reset to a stock greeting:\n" + "\n".join(lines) + "\n"
         "Vary your phrasing fresh each reply. Do NOT repeat an opener or "
-        "closing you already used verbatim (e.g. don't reuse 'shower karke "
-        "aaya', 'fresh ho gaya', or 'main sunn rahi hoon' again if you just "
-        "said it)."
+        "closing you already used verbatim."
     )
 
 
@@ -2047,7 +2033,7 @@ def _strip_poke_tic(text: str) -> str:
 
 
 def _strip_intimate_tic(text: str) -> str:
-    """Drop the 😏/😈 persona chat handshake from a NORMAL-mode reply."""
+    """Drop the 😏/😈 tic from a reply."""
     if not text:
         return text
     return _INTIMATE_EMOJI_RE.sub("", text).rstrip(" \t")
@@ -2233,14 +2219,9 @@ _BARE_CALL_RE = _re.compile(r"^\s*`?([a-z][a-z0-9_]{2,40})((?:\s+[a-z_]+=\S+)*)`
 _ZARA_MEMORY_KEYS = ("memory_recall", "earlier_sessions", "memory_pending_pii")
 
 
-def _is_girl_persona(session) -> bool:
-    """True when one of the other girls (or the /all group) is talking, not Zara."""
-    return getattr(session, "active_persona", None) not in (None, "", "zara")
-
-
 def _extras_for(session) -> str:
     """Session context, minus Zara's memory when a girl is talking."""
-    if not _is_girl_persona(session):
+    if not girl_chat_on(session):
         return session.system_extras_text()
     kept = {k: v for k, v in (session.system_extras or {}).items()
             if k not in _ZARA_MEMORY_KEYS}
@@ -2274,7 +2255,7 @@ _BABA_RE = _re.compile(r"[,]?\s*\bbaba\b[,.!]?", _re.IGNORECASE)
 
 def _strip_emoji_and_baba(text, keep_emoji=False):
     """Owner banned emoji and 'baba' (2026-11-06). Prompts did not hold; strip in code.
-    persona chat keeps her emoji (Owner, 2026-11-06); 'baba' is banned everywhere."""
+    Girl and group chats keep their emoji; 'baba' is banned everywhere."""
     if not text:
         return text
     out = text if keep_emoji else _EMOJI_ALL_RE.sub("", text)

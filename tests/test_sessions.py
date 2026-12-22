@@ -172,6 +172,7 @@ def test_girl_chats_get_no_session_notes():
     from memory_layer.sessions import summarise_closed
     summarise_closed(store, lambda p: "notes", gap_s=4 * H)
     gw = _gateway(store)
+    gw.session_for(1).active_persona = "zoya"
     assert "earlier_sessions" not in gw.session_for_message(1).system_extras
 
 

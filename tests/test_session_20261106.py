@@ -354,13 +354,12 @@ def test_is_same_report_matches_wrapped_copy(tmp_path):
     assert not SAB.is_same_report(tmp_path / "chart.png", body)
 
 
+# --- girl chats: emoji kept --------------------------------------------------------------
 def test_girl_chat_keeps_emoji_but_not_baba():
     t = "haan baba \U0001F618 aaja"
     assert "\U0001F618" in AL._strip_emoji_and_baba(t, keep_emoji=True)
     assert "baba" not in AL._strip_emoji_and_baba(t, keep_emoji=True)
     assert "\U0001F618" not in AL._strip_emoji_and_baba(t)
-
-
 
 
 # --- ollama: rotate the key pool when the daemon's account is capped --------------------

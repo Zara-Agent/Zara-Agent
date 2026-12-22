@@ -216,7 +216,9 @@ async def tick(gateway) -> str:
     # memory, so Zara can talk about it later
     try:
         store = getattr(gateway, "memory_store", None)
-        if (store is not None and result is not None):
+        from core.group_chat import girl_chat_on
+        girl_chat = bool(chat_id) and girl_chat_on(gateway.session_for(chat_id))
+        if store is not None and result is not None and not girl_chat:
             sab.save_result_to_memory(store, canonical,
                                       f"team task #{tid}: {task[:120]}", result)
     except Exception:

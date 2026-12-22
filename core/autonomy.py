@@ -295,6 +295,11 @@ async def run_autonomy_tick(gateway) -> str:
     intentions = read_intentions()
 
     reflection = _build_reflection(recent, intentions)
+    # Drive the gateway loop directly (NOT handle_user_message — no
+    # recall/write-gate pollution from a private reflection). A session of
+    # its own, so a live chat (a girl or group chat included) never feeds this turn and
+    # the reflection never lands in that chat's buffer. Send-tools still
+    # target Owner through ctx.chat_id.
     session = Session(chat_id)
     # 2026-12-14: nemotron-3-ultra returns blank replies on this ~30k prompt.
     session.model_override = os.environ.get("ZARA_AUTONOMY_MODEL", "nvidia/nemotron-3-super-120b-a12b")

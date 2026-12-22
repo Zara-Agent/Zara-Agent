@@ -19,6 +19,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from core.group_chat import girl_chat_on
+
 
 # ---------------------------------------------------------------------------
 # Message buffer
@@ -47,7 +49,7 @@ class BufferedTurn:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     assistant_ts: float = 0.0
-    girl_chat: bool = False
+    girl_chat: bool = False  # said to another girl or the group: leaves the buffer on a switch
     synthetic: bool = False  # a prompt the bot made up (check-in), not Owner speaking
 
 
@@ -95,6 +97,11 @@ class Session:
         # exactly when it was still needed. Set by _classify_turn_mode,
         # decremented each turn, and cleared by a clearly casual message.
         self.task_sticky: int = 0
+        # Who is talking in this chat: None = Zara (the default), a girl's name,
+        # or "all" for the group chat. While a girl or the group is talking,
+        # Zara's memory is neither shown to them nor written to; each girl
+        # keeps her own notes instead (core/group_chat.py).
+        self.active_persona: Optional[str] = None
         # Sticky per-chat toggle: when True, Zara's replies to TEXT messages
         # are also sent as a voice note (voice notes already get voice
         # replies regardless). Flipped by the ``set_voice_mode`` skill
@@ -126,13 +133,13 @@ class Session:
 
     def begin_turn(self, user_text: str) -> BufferedTurn:
         turn = BufferedTurn(user_text=user_text, user_ts=time.time(),
-                            girl_chat=False)
+                            girl_chat=girl_chat_on(self))
         self._turns.append(turn)
         return turn
 
     def drop_girl_turns(self) -> int:
-        """Forget persona turns when persona chat ends. Left in the buffer they keep
-        feeding normal replies, and those replies do get saved."""
+        """Forget girl/group turns when the persona changes. Left in the buffer
+        they would feed Zara's replies, and those replies do get saved."""
         kept = [t for t in self._turns if not t.girl_chat]
         dropped = len(self._turns) - len(kept)
         self._turns.clear()

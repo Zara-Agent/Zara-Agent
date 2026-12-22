@@ -46,6 +46,12 @@ _EMOJI = re.compile(
     "[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF❤️]")
 _WORD = re.compile(r"[a-zA-Zऀ-ॿ]+")
 
+# Words every chat has; they say nothing about how *he* talks.
+# 2026-10-02: added pet names / intimacy markers. 'baby' was in his top-words
+# and the prompt told her "his words, use them naturally" — i.e. we were
+# instructing her to call him "baby" every turn, which is exactly the
+# intimate register Owner complained about.
+# A pet name in a top-words list teaches a habit, not a style.
 _STOP = {
     "the", "a", "an", "is", "it", "to", "and", "of", "in", "for", "on", "you",
     "i", "me", "my", "we", "do", "did", "so", "that", "this", "be", "can",
