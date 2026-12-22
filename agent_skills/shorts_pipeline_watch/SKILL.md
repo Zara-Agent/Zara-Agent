@@ -6,7 +6,7 @@ description: Shorts pipeline watch — uses only allowed tools and saves early
 # shorts_pipeline_watch
 
 ## Goal
-Check the bytsyz1 YouTube Shorts pipeline health and save a brief status with `save_report`.
+Check the YouTube Shorts pipeline health and save a brief status with `save_report`.
 
 ## Tool budget
 - Max 6 tool calls total

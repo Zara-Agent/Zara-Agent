@@ -10,6 +10,7 @@ Telegram · Discord · tools · memory · a crew of sub-agents · guarded autono
 ![Discord](https://img.shields.io/badge/Discord-multi--bot-5865F2?logo=discord&logoColor=white)
 ![Runs on](https://img.shields.io/badge/runs%20on-Raspberry%20Pi%205-C51A4A?logo=raspberrypi&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-green)
+[![tests](https://github.com/Zara-Agent/Zara-Agent/actions/workflows/tests.yml/badge.svg)](https://github.com/Zara-Agent/Zara-Agent/actions/workflows/tests.yml)
 
 [What she does](#-what-she-does) · [The crew](#-the-crew) · [How it works](#-how-it-works) · [Quick start](#-quick-start) · [Config](#-configuration) · [Projects](#-the-zara-family) · [Security](#-security--privacy)
 
@@ -20,6 +21,8 @@ Telegram · Discord · tools · memory · a crew of sub-agents · guarded autono
 **🎬 [Watch the 3-minute intro: Zara introduces herself](docs/media/zara_intro.mp4)** (her script types itself out as she speaks). The film is generated from code in [zara-intro-video](https://github.com/Zara-Agent/zara-intro-video).
 
 Zara talks to you on **Telegram** and **Discord**, remembers what matters, uses real tools, hands bigger jobs to specialist sub-agents and can keep working on her own. She is built to run 24/7 on a small always-on box such as a Raspberry Pi 5, with the language model served by a local [Ollama](https://ollama.com) or by [NVIDIA NIM](https://build.nvidia.com) through a small compatibility shim.
+
+She ships with **258 tools and 5 SKILL.md workflows**, listed in [docs/SKILLS.md](docs/SKILLS.md). The numbers come from `scripts/count_skills.py`, which builds the real tool registry.
 
 > A personal project shared as-is: no hosted service and no support promise. Read [Security & privacy](#-security--privacy) before you connect real accounts.
 

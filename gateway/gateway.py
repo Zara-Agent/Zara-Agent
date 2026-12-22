@@ -2701,10 +2701,10 @@ def _builtin_skills() -> list[Skill]:
         # tools are not: shorts_post publishes to the real YouTube channel and
         # linkedin_draft costs an LLM call plus a Telegram page, so neither
         # should fire from a question that only asked how things are going.
-        Skill("shorts_status", "Check the bytsyz1 YouTube Shorts pipeline: is the renderer and poster up, how many videos are rendered and queued for upload, how many went out today against the 2/day cap, and the most recent error. Use whenever asked how the Shorts/videos/channel are doing, or why nothing has posted.",
+        Skill("shorts_status", "Check the YouTube Shorts pipeline: is the renderer and poster up, how many videos are rendered and queued for upload, how many went out today against the 2/day cap, and the most recent error. Use whenever asked how the Shorts/videos/channel are doing, or why nothing has posted.",
               {"properties": {}, "required": []},
               shorts_status_fn, category="pipelines", always_on=True,
-              tags=["shorts", "youtube", "video", "pipeline", "status", "bytsyz1", "channel"]),
+              tags=["shorts", "youtube", "video", "pipeline", "status", "channel"]),
         Skill("linkedin_status", "Check the LinkedIn posting pipeline: how many drafts exist, how many are waiting for approval on Telegram, how many were published, and the most recent error. Use whenever asked about LinkedIn drafts or posts.",
               {"properties": {}, "required": []},
               linkedin_status_fn, category="pipelines", always_on=True,
@@ -3021,7 +3021,7 @@ def _builtin_skills() -> list[Skill]:
         Skill("factory_log", "Read the last lines of a factory's run log. Read-only. factory: linkedin.",
               {"properties": {"factory": {"type": "string", "description": "linkedin"}}, "required": ["factory"]},
               factory_log_fn, category="autonomy", always_on=False, tags=["autonomy"]),
-        Skill("shorts_channel_report", "Per-Short stats for the bytsyz1 channel as CSV: job_id,url,posted_ts,title,views,likes,comments. Read-only, takes a few minutes.",
+        Skill("shorts_channel_report", "Per-Short stats for the channel as CSV: job_id,url,posted_ts,title,views,likes,comments. Read-only, takes a few minutes.",
               {"properties": {}}, shorts_channel_report_fn, category="autonomy", always_on=False, tags=["autonomy", "shorts"]),
         Skill("add_standing_job", "Set up a job you run yourself on a schedule, on read-only tools, keeping the result in Owner's vault with no message. Use a cron schedule, or run_at for a one-off.",
               {"properties": {"name": {"type": "string", "description": "short job name"},
