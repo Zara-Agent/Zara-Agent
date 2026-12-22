@@ -58,7 +58,7 @@ async def _test_save_report_fn_fallback():
     import core.autonomy as autonomy
 
     # We need to test save_report_fn directly
-    args = {"title": "Test Report", "body": "Some content that will be refused"}
+    args = {"title": "Test Report", "body": "Some content that will be refused, long enough to pass the pre-save length check."}
     extras = {
         "tool_allowlist": frozenset(),
         "tools_ok": False,  # This will cause refusal
@@ -66,8 +66,8 @@ async def _test_save_report_fn_fallback():
     ctx.extras = extras
 
     # Patch save_report to return a refusal
-    with patch("gateway.gateway.save_report", return_value="[refused] no tool returned anything"):
-        result = await gw.save_report_fn(args, ctx=ctx)
+    with patch("core.autonomy.save_report", return_value="[refused] no tool returned anything"):
+        result = await gw.registry.get("save_report").call(args, ctx=ctx)
 
     # The fallback should have been called
     assert "[fallback to Notion]" in result, f"Expected fallback, got {result}"
@@ -114,11 +114,11 @@ async def _test_save_report_fn_normal_save():
     ctx = CallContext(gateway=gw, session=session, chat_id=12345)
 
     # Normal save (no tool_allowlist in extras = chat context)
-    args = {"title": "Test Report", "body": "Some content"}
+    args = {"title": "Test Report", "body": "Some content that is long enough to pass the pre-save length check."}
     ctx.extras = {}
 
-    with patch("gateway.gateway.save_report", return_value="saved to vault: Zara/test.md"):
-        result = await gw.save_report_fn(args, ctx=ctx)
+    with patch("core.autonomy.save_report", return_value="saved to vault: Zara/test.md"):
+        result = await gw.registry.get("save_report").call(args, ctx=ctx)
 
     assert result == "saved to vault: Zara/test.md", f"Expected vault save, got {result}"
     print("PASS: normal save works without fallback")

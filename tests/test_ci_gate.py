@@ -292,7 +292,13 @@ def test_protocol_refusal_is_needs_human_not_a_revert(tmp_path, monkeypatch):
     assert "held, not merged" in led.digest() and not out["why"].startswith("honesty gate")
 
 
-def test_path_check_covers_forbidden_and_shadowing_paths(monkeypatch):
+def test_path_check_covers_forbidden_and_shadowing_paths(monkeypatch, tmp_path):
+    # the shadow check asks <repo>/.venv/bin/python what already imports
+    py = tmp_path / ".venv" / "bin" / "python"
+    py.parent.mkdir(parents=True)
+    py.write_text('#!/bin/sh\nexec "%s" "$@"\n' % sys.executable)
+    py.chmod(0o755)
+    monkeypatch.setattr(loop, "_REPO", tmp_path)
     for line in ("M\tzara-healer/loop.py", "D\tscripts/zara_ci_heal.py", "M\ttests/conftest.py",
                  "A\trequests.py", "A\tyaml/__init__.py"):
         monkeypatch.setattr(loop, "_git", lambda *a, _l=line, **k: (0, _l))
