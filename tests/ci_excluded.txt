@@ -1,0 +1,2 @@
+# Test files CI does not run, one per line: <file>: <reason>
+test_free_api.py: calls public web APIs over the live internet
