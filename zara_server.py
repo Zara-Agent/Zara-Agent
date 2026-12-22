@@ -41,6 +41,9 @@ from urllib.parse import urlparse
 import requests
 from aiohttp import web
 
+# The implementation lives in zara_server_app/. Its names are imported back here
+# so this file stays the entry point and import surface.
+from zara_server_app import gateway, push, store
 from zara_server_app.config import (
     DATA_DIR,
     NASA_API_KEY,
@@ -61,15 +64,12 @@ from zara_server_app.config import (
     _VAPID_FILE,
     logger,
 )
-
 from zara_server_app.gateway import (
     _build_pwa_gateway,
     _ensure_gateway,
     _get_gateway,
     _load_subagents,
 )
-from zara_server_app import gateway
-
 from zara_server_app.auth import (
     _NO_AUTH,
     _WIDGET_SIG_TS_TOLERANCE,
@@ -82,7 +82,6 @@ from zara_server_app.auth import (
     _widget_signature_valid,
     auth_middleware,
 )
-
 from zara_server_app.store import (
     _load_mode,
     _load_notifs,
@@ -92,8 +91,6 @@ from zara_server_app.store import (
     _save_notif,
     _save_subs,
 )
-from zara_server_app import store
-
 from zara_server_app.data import (
     _WMO_DESCS,
     _WMO_ICONS,
@@ -103,25 +100,19 @@ from zara_server_app.data import (
     _get_stats,
     _weather_cache,
 )
-
 from zara_server_app.push import (
     _init_vapid,
     _send_push_to_sub,
     _vapid_private_pem,
 )
-from zara_server_app import push
-
 from zara_server_app.login_page import _LOGIN_HTML
-
 from zara_server_app.dashboard_page import _DASHBOARD_HTML
-
 from zara_server_app.pwa_assets import (
     _FONTS_CSS,
     _ICON_PNG_B64,
     _MANIFEST,
     _SW_JS,
 )
-
 from zara_server_app.routes_pages import (
     _FONT_DIR,
     _FONT_FILES,
@@ -137,7 +128,6 @@ from zara_server_app.routes_pages import (
     handle_ping,
     handle_sw,
 )
-
 from zara_server_app.routes_notify import (
     api_get_mode,
     api_notifications_clear,
@@ -149,7 +139,6 @@ from zara_server_app.routes_notify import (
     api_vapid_key,
     api_weather,
 )
-
 from zara_server_app.routes_agents import (
     _PWA_AGENTS,
     api_agents_active,
@@ -161,20 +150,28 @@ from zara_server_app.routes_agents import (
     api_subagents,
     api_tools,
 )
-
 from zara_server_app.routes_shortcuts import (
     _drop_trigger,
     api_morning,
     api_sleep,
     api_wakeup,
 )
-
 from zara_server_app.routes_game import _cors, api_zara_game
-
 from zara_server_app.routes_files import handle_download, handle_preview
 
-
 # ── App factory ───────────────────────────────────────────────────────────────
+
+# Globals that are reassigned at run time live only in their owning module;
+# reading them through this module still returns the current value.
+_REBOUND = {"_gw": gateway, "_agents_loaded": gateway, "_push_subs": store,
+            "_vapid_private": push, "_vapid_public": push}
+
+
+def __getattr__(name: str):
+    if name in _REBOUND:
+        return getattr(_REBOUND[name], name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 def make_app() -> web.Application:
     _load_mode()

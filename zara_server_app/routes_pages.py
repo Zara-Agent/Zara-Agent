@@ -100,7 +100,7 @@ _FONT_FILES = frozenset({
     "FiraCode-latin.woff2", "FiraCode-latin-ext.woff2",
     "OFL-Outfit.txt", "OFL-FiraCode.txt",
 })
-_FONT_DIR = Path(__file__).resolve().parent / "fonts"
+_FONT_DIR = Path(__file__).resolve().parent.parent / "fonts"
 
 
 async def handle_fonts_css(request: web.Request) -> web.Response:

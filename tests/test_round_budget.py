@@ -107,7 +107,7 @@ def test_every_entrypoint_and_agent_is_parameterised():
     root = Path(__file__).resolve().parent.parent
     expect = {
         "main_v2.py": "ZARA_MAX_TOOL_ROUNDS",
-        "zara_server.py": "ZARA_MAX_TOOL_ROUNDS",
+        "zara_server_app/gateway.py": "ZARA_MAX_TOOL_ROUNDS",
         "discord_bot.py": "ZARA_MAX_TOOL_ROUNDS",
         "agents/reasoning_agent.py": "ZARA_ROUNDS_REASONER",
         "agents/coding_agent.py": "ZARA_ROUNDS_CODER",
@@ -142,6 +142,8 @@ def test_round_budget_is_in_scope_at_every_call_site():
     targets = ["agents/reasoning_agent.py", "agents/coding_agent.py",
                "agents/hiring_agent.py", "agents/ml_intern_agent.py",
                "main_v2.py", "zara_server.py", "discord_bot.py"]
+    targets += sorted(p.relative_to(root).as_posix()
+                      for p in root.glob("zara_server_app/*.py"))
     broken = []
     for rel in targets:
         path = root / rel
