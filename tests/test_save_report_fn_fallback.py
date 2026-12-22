@@ -14,12 +14,12 @@ from gateway.skill import Skill, CallContext
 async def _test_save_report_fn_fallback():
     """Test that save_report_fn falls back to save_to_inbox when vault save is refused."""
     from gateway.gateway import Gateway
-    from core.config import ZaraConfig
+    from gateway.gateway import GatewayConfig
     import tempfile
 
     # Create a minimal gateway
     tmp = Path(tempfile.mkdtemp())
-    config = ZaraConfig(
+    config = GatewayConfig(
         model="test",
         temperature=0.7,
         num_ctx=4096,
@@ -78,11 +78,11 @@ async def _test_save_report_fn_fallback():
 async def _test_save_report_fn_normal_save():
     """Test that normal save_report works without fallback."""
     from gateway.gateway import Gateway
-    from core.config import ZaraConfig
+    from gateway.gateway import GatewayConfig
     import tempfile
 
     tmp = Path(tempfile.mkdtemp())
-    config = ZaraConfig(
+    config = GatewayConfig(
         model="test",
         temperature=0.7,
         num_ctx=4096,

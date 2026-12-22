@@ -91,11 +91,18 @@ def test_explicit_id_still_works():
     assert r["data"]["filename"] == "resume.pdf", r
 
 
-def test_explicit_id_no_media_errors_with_guidance():
+def test_explicit_id_no_media_and_nothing_else_errors():
     client = FakeClient([FakeMsg(30)])
     r = _run(tool_download_media(client, {"target": "1", "message_id": 30, "save_dir": _TMP}))
     assert r.get("status") == "error", r
-    assert "WITHOUT message_id" in r.get("message", ""), r
+    assert "No media message" in r.get("message", ""), r
+
+
+def test_explicit_id_without_media_falls_back_and_says_so():
+    client = FakeClient([FakeMsg(30), FakeMsg(29, "notes.txt")])
+    r = _run(tool_download_media(client, {"target": "1", "message_id": 30, "save_dir": _TMP}))
+    assert r.get("status") == "ok", r
+    assert "had no media" in r["data"]["note"], r
 
 
 def test_no_media_anywhere_errors():
@@ -104,10 +111,11 @@ def test_no_media_anywhere_errors():
     assert r.get("status") == "error", r
 
 
-def test_hint_no_match_errors():
+def test_hint_no_match_returns_newest_and_flags_the_guess():
     client = FakeClient([FakeMsg(29, "notes.txt")])
     r = _run(tool_download_media(client, {"target": "1", "filename_hint": "zzz", "save_dir": _TMP}))
-    assert r.get("status") == "error", r
+    assert r.get("status") == "ok", r
+    assert "no media matched" in r["data"]["note"], r
 
 
 def _run_all():

@@ -591,5 +591,5 @@ def test_double_blank_stream_ends_with_an_error_frame_and_leaves_the_breaker_alo
     monkeypatch.setattr(S.BREAKER, "note_failure", lambda *a: breaker.append(("fail",) + a))
     monkeypatch.setattr(S.BREAKER, "note_success", lambda *a: breaker.append(("ok",) + a))
     out = asyncio.run(S._chat_streaming(None, {"messages": []}, "m"))
-    assert any(b"blank reply twice" in f for f in out.frames)
+    assert any(b"blank stream twice" in f for f in out.frames)
     assert breaker == []                                # a model quirk is not a backend outage

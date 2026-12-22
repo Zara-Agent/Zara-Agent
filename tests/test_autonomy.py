@@ -238,31 +238,15 @@ def _save_report(tmp, title="Daily Defence Brief", body="Report body with enough
     return autonomy.save_report(title, body, extras), extras
 
 
-def test_first_save_report_is_accepted_without_tools_ok():
-    """The first placeholder save_report (no tool results yet) must be
-    accepted — that's the whole point of saving early."""
+def test_first_save_report_without_tools_ok_is_refused():
+    """A placeholder used to count as the finished report, so nothing is
+    saved until a tool has returned something."""
     tmp = Path(tempfile.mkdtemp())
     out, extras = _save_report(tmp, tools_ok=0, report_saved=False)
-    assert out.startswith("saved to vault:"), out
-    files = list((tmp / "Zara").glob("*.md"))
-    assert len(files) == 1
-    assert "Report body with enough meaningful content" in files[0].read_text()
-    # extras gets report_saved set so the real save_report can overwrite it
-    assert extras.get("report_saved") is True
-    assert list((tmp / "Zara").glob("*.md"))[0].exists()
-
-
-def test_second_save_report_without_tools_ok_is_refused():
-    """After the placeholder is saved, another save_report with no tool
-    results must be refused — you can't just keep saving placeholders."""
-    tmp = Path(tempfile.mkdtemp())
-    out1, extras = _save_report(tmp, tools_ok=0, report_saved=False)
-    assert out1.startswith("saved to vault:"), out1
-    # Reuse the SAME extras dict — that's how it works in the real run
-    out2 = autonomy.save_report("Daily Defence Brief", "Still nothing real yet — over fifty characters now.",
-                                {**extras, "tools_ok": 0, "report_saved": True})
-    assert out2.startswith("[refused]"), out2
-    assert "no tool returned anything" in out2
+    assert out.startswith("[refused]"), out
+    assert "no tool has returned anything" in out
+    assert not list((tmp / "Zara").glob("*.md"))
+    assert not extras.get("report_saved")
 
 
 def test_save_report_with_tools_ok_passes():

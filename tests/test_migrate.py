@@ -109,7 +109,7 @@ def test_migrate_writes_one_file_per_day():
     m.add(1, "user", "first user message", "2026-06-04 10:00:00")
     m.add(1, "assistant", "ok noted", "2026-06-04 10:01:00")
     m.add(1, "user", "another day", "2026-06-05 09:00:00")
-    stats = migrate_sqlite_to_markdown(m, None, s)
+    stats = migrate_sqlite_to_markdown(m, None, s, days_back=36500)
     days = list(s.iter_days())
     assert "2026-06-04" in days
     assert "2026-06-05" in days
@@ -121,8 +121,8 @@ def test_migrate_idempotent():
     s = Store(base_dir=Path(tempfile.mkdtemp(prefix="mig_idem_")))
     m = FakeConversationMemory()
     m.add(1, "user", "first user message", "2026-06-04 10:00:00")
-    s1 = migrate_sqlite_to_markdown(m, None, s)
-    s2 = migrate_sqlite_to_markdown(m, None, s)
+    s1 = migrate_sqlite_to_markdown(m, None, s, days_back=36500)
+    s2 = migrate_sqlite_to_markdown(m, None, s, days_back=36500)
     # second run should not write anything new
     assert s2["turns_written"] == 0
     assert s2["skipped_dup"] == s1["turns_written"] == 1
@@ -136,7 +136,7 @@ def test_migrate_skips_short_turns():
     m = FakeConversationMemory()
     m.add(1, "user", "ok", "2026-06-04 10:00:00")  # too short
     m.add(1, "user", "this is a real message", "2026-06-04 10:01:00")
-    stats = migrate_sqlite_to_markdown(m, None, s, min_content_len=5)
+    stats = migrate_sqlite_to_markdown(m, None, s, days_back=36500, min_content_len=5)
     assert stats["skipped_short"] == 1
     assert stats["turns_written"] == 1
 
@@ -145,7 +145,7 @@ def test_migrate_redacts_pii():
     s = Store(base_dir=Path(tempfile.mkdtemp(prefix="mig_pii_")))
     m = FakeConversationMemory()
     m.add(1, "user", "ping me at owner@example.com about the deploy", "2026-06-04 10:00:00")
-    stats = migrate_sqlite_to_markdown(m, None, s)
+    stats = migrate_sqlite_to_markdown(m, None, s, days_back=36500)
     assert stats["pii_redacted"] >= 1
     # the day file should NOT contain the raw email
     full = s.read_day("2026-06-04")
@@ -160,7 +160,7 @@ def test_migrate_pulls_hindsight_into_day_file():
     # use allowed-name content (owner is whitelisted, not blocked by PII)
     h.retain("owner", "owner prefers dark mode")
     h.retain("owner", "owner works in zurich")
-    stats = migrate_sqlite_to_markdown(m, h, s)
+    stats = migrate_sqlite_to_markdown(m, h, s, days_back=36500)
     assert stats["hindsight_added"] == 2
     # the section is in today's day file
     import datetime as _dt
@@ -175,7 +175,7 @@ def test_migrate_pii_in_hindsight_also_redacted():
     m = FakeConversationMemory()
     h = FakeHindsightMemory()
     h.retain("owner", "owner's email is owner@example.com")
-    stats = migrate_sqlite_to_markdown(m, h, s)
+    stats = migrate_sqlite_to_markdown(m, h, s, days_back=36500)
     assert stats["pii_redacted"] >= 1
     import datetime as _dt
     today = _dt.datetime.utcnow().strftime("%Y-%m-%d")
@@ -187,7 +187,7 @@ def test_migrate_writes_log_file_always():
     s = Store(base_dir=Path(tempfile.mkdtemp(prefix="mig_log_")))
     m = FakeConversationMemory()
     m.add(1, "user", "x", "2026-06-04 10:00:00")
-    migrate_sqlite_to_markdown(m, None, s)
+    migrate_sqlite_to_markdown(m, None, s, days_back=36500)
     log = s.base_dir / "migration_log.md"
     assert log.exists()
     text = log.read_text(encoding="utf-8")
@@ -197,7 +197,7 @@ def test_migrate_writes_log_file_always():
 def test_migrate_handles_no_chats():
     s = Store(base_dir=Path(tempfile.mkdtemp(prefix="mig_empty_")))
     m = FakeConversationMemory()
-    stats = migrate_sqlite_to_markdown(m, None, s)
+    stats = migrate_sqlite_to_markdown(m, None, s, days_back=36500)
     assert stats["turns_written"] == 0
     assert stats["days_written"] == 0
 
@@ -205,7 +205,7 @@ def test_migrate_handles_no_chats():
 def test_migrate_returns_stats_dict():
     s = Store(base_dir=Path(tempfile.mkdtemp(prefix="mig_stats_")))
     m = FakeConversationMemory()
-    stats = migrate_sqlite_to_markdown(m, None, s)
+    stats = migrate_sqlite_to_markdown(m, None, s, days_back=36500)
     assert "days_written" in stats
     assert "turns_written" in stats
     assert "pii_redacted" in stats
@@ -218,7 +218,7 @@ def test_migrate_handles_missing_hindsight():
     m = FakeConversationMemory()
     m.add(1, "user", "long enough message body", "2026-06-04 10:00:00")
     # hindsight=None
-    stats = migrate_sqlite_to_markdown(m, None, s)
+    stats = migrate_sqlite_to_markdown(m, None, s, days_back=36500)
     assert stats["turns_written"] == 1
 
 

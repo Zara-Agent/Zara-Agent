@@ -34,17 +34,23 @@ def test_threshold_is_4000():
 
 
 def test_mid_result_goes_inline():
-    """3940-char result (like Zoya's Python research) -> inline messages,
-    NOT a file attachment."""
+    """A result under the threshold -> inline messages, NOT a file."""
     _disable_discord()
     c = FakeClient()
-    body = "Python 3.13.5 is the latest stable release. " * 60  # ~3960 chars
+    body = "Python 3.13.5 is the latest stable release. " * 60  # ~2640 chars
     assert 1500 < len(body) <= 4000, f"setup wrong: {len(body)}"
-    asyncio.run(sab.deliver_agent_result(c, 1, "researcher", body, "success"))
+    asyncio.run(sab.deliver_agent_result(c, 1, "coder", body, "success"))
     assert c.messages, "should have sent inline messages"
     assert not c.files, f"should NOT have sent a file for {len(body)}-char result"
-    assert "Zoya" in c.messages[0] or "roundup" in c.messages[0], \
-        "inline message should carry the Zara-voice intro"
+
+
+def test_researcher_brief_over_600_chars_is_also_attached():
+    """The researcher is the exception: TL;DR inline, full report as a file."""
+    _disable_discord()
+    c = FakeClient()
+    body = "Python 3.13.5 is the latest stable release. " * 60
+    asyncio.run(sab.deliver_agent_result(c, 1, "researcher", body, "success"))
+    assert c.messages and c.files
 
 
 def test_huge_result_sends_tldr_inline_and_file():

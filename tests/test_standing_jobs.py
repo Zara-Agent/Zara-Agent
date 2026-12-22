@@ -142,16 +142,11 @@ def test_report_needs_a_real_tool_result():
     tmp = _isolate()
     autonomy._REPORTS_DIR = tmp / "Zara"
     extras = {"tool_allowlist": frozenset()}
-    # The FIRST save_report call (placeholder, no tool results yet) is accepted —
-    # that's the whole point of saving early before external calls.
+    # No tool has returned anything yet: refused, and nothing is written.
     out = autonomy.save_report("t", "made up report that is long enough to pass min length", extras)
-    assert out.startswith("saved"), out
-    assert extras.get("report_saved") is True
-    assert (tmp / "Zara").exists()
-    # A second save_report call with no tool results is refused.
-    out2 = autonomy.save_report("t", "still nothing real yet — over fifty characters now.",
-                                {**extras, "report_saved": True, "tools_ok": 0})
-    assert out2.startswith("[refused]"), out2
+    assert out.startswith("[refused]"), out
+    assert not extras.get("report_saved")
+    assert not list((tmp / "Zara").glob("*.md"))
     # With tools_ok=1, save_report is accepted.
     extras["tools_ok"] = 1
     extras["evidence"] = "real report here with enough content to pass the minimum length"

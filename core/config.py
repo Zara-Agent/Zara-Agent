@@ -295,8 +295,10 @@ TELEMETRY_CHAT_ID   = os.environ.get("TELEMETRY_CHAT_ID", "")
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 LOCK_FILE          = os.environ.get("LOCK_FILE", "/data/data/com.termux/files/usr/tmp/agent.lock")
-GENE_POOL_PATH     = os.environ.get("GENE_POOL_PATH", "/sdcard/evolver/gene_pool.db")
-EVOLUTION_LOG      = os.environ.get("EVOLUTION_LOG", "/sdcard/evolver/evolution.log")
+# Android keeps the evolver on shared storage; elsewhere it lives with the data.
+_EVOLVER_DIR = "/sdcard/evolver" if os.path.isdir("/sdcard") else os.path.join(DATA_DIR, "evolver")
+GENE_POOL_PATH     = os.environ.get("GENE_POOL_PATH", os.path.join(_EVOLVER_DIR, "gene_pool.db"))
+EVOLUTION_LOG      = os.environ.get("EVOLUTION_LOG", os.path.join(_EVOLVER_DIR, "evolution.log"))
 SCREENSHOT_DIR     = Path("/sdcard/DCIM/Screenshots")
 CONVERSATION_FILE  = Path(DATA_DIR) / "conversations.json"
 
