@@ -51,12 +51,17 @@ One `Session` per `chat_id`, holding the history plus per-chat flags:
 
 The active persona is stored in `DATA_DIR/zara_mode.json` (`{"mode": "..."}`)
 and read by `get_zara_mode()` (30 s cache). Modes: **casual** (default,
-warm Hinglish), **friday**, **jarvis**, **pro**, **hermes**, plus **flirty**.
+warm Hinglish), **friday**, **jarvis**, **pro**.
 Each is a text overlay in `_MODE_OVERLAYS`. Switch with `/mode <name>`.
 
 Per-chat identity: the prompt is built for "Owner" by default, or "Sam"
-for chat id `123456781`. **Flirty mode is Owner-only** — if the chat is
-Sam's, flirty falls back to friday.
+for chat id `123456781`.
+
+Picking who talks is separate (`core/group_chat.py`): `/zoya`, `/myra`, `/sia`,
+`/nova` or `/rhea` hands the chat to that girl, `/all` is a group chat with
+everyone, `/zara` goes back. It is saved per chat as `active_persona`. While a
+girl or the group is talking, Zara's memory is neither shown nor written; each
+girl keeps her own notes in `DATA_DIR/agent_memories/<name>_chat.md`.
 
 (Mode also drives the TTS voice — see `voice-pipeline.md`.)
 

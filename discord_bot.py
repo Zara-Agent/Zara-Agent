@@ -2736,7 +2736,7 @@ def _make_client(pet: str, canonical):
             return
         # Remember where we're talking so delegated results land here.
         _state["channel_id"] = message.channel.id
-        # Mode switch (Zara only): /mode casual|friday|flirty|jarvis|pro|hermes.
+        # Mode switch (Zara only): /mode casual|friday|jarvis|pro.
         # Shared file → also changes Telegram + PWA persona.
         if canonical is None and text:
             m = _mode_command(text)
@@ -2745,7 +2745,7 @@ def _make_client(pet: str, canonical):
                     await _send(message.channel, f"✅ mode → **{m}**")
                 else:
                     await _send(message.channel, "Modes: " + ", ".join(sorted(_VALID_MODES))
-                                + "\nUse e.g. `/mode casual` (or `flirty`).")
+                                + "\nUse e.g. `/mode casual`.")
                 return
         async with _typing_cm(message, canonical, text):
             try:
