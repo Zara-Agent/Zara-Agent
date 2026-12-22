@@ -41,7 +41,26 @@ from urllib.parse import urlparse
 import requests
 from aiohttp import web
 
-logger = logging.getLogger(__name__)
+from zara_server_app.config import (
+    DATA_DIR,
+    NASA_API_KEY,
+    SESSION_TTL,
+    STATS_RATE_LIMIT,
+    STATS_RATE_WINDOW,
+    WEATHER_LAT,
+    WEATHER_LON,
+    WEBHOOK_SECRET,
+    WIDGET_HMAC_SECRET,
+    ZARA_PASSWORD,
+    ZARA_PORT,
+    ZARA_PUBLIC_URL,
+    _DATA_PATH,
+    _MODE_FILE,
+    _NOTIFS_FILE,
+    _SUBS_FILE,
+    _VAPID_FILE,
+    logger,
+)
 
 # ── lazy gateway singleton (v2 path) ──────────────────────────────────────────
 # The PWA chat used to instantiate core.android_agent.AndroidAgent per request.
@@ -156,33 +175,7 @@ async def _ensure_gateway():
             _gw = await Gateway.from_config_async()
     _load_subagents()
     return _gw
-
-# ── Configuration ─────────────────────────────────────────────────────────────
-ZARA_PORT       = int(os.environ.get("ZARA_PORT",       "8090"))
-ZARA_PASSWORD   = os.environ.get("ZARA_PASSWORD",       "owner2024")
-WEBHOOK_SECRET  = os.environ.get("WEBHOOK_SECRET",      "change-me")
-# Separate secret used by the iOS widget (Scriptable) to compute an HMAC
-# signature. Never sent over the wire — only the resulting signature is.
-# Both share the same env-var pattern so a single rotation script handles both.
-WIDGET_HMAC_SECRET = os.environ.get("WIDGET_HMAC_SECRET",
-                                    "widget_owner_morning_2024_hmac")
-# /api/stats: max 60 requests / 60 seconds per client IP.
-STATS_RATE_LIMIT = 60
-STATS_RATE_WINDOW = 60.0   # seconds
 _stats_hits: Dict[str, "deque[float]"] = defaultdict(deque)
-DATA_DIR        = os.environ.get("AGENT_DATA_DIR",
-                    "/data/data/com.termux/files/home/.agent_data")
-ZARA_PUBLIC_URL = os.environ.get("ZARA_PUBLIC_URL",     "https://example.com")
-WEATHER_LAT     = float(os.environ.get("WEATHER_LAT",   "12.97"))
-WEATHER_LON     = float(os.environ.get("WEATHER_LON",   "77.59"))
-SESSION_TTL     = 86400 * 7          # 7 days
-NASA_API_KEY    = os.environ.get("NASA_API_KEY",        "DEMO_KEY")
-
-_DATA_PATH  = Path(DATA_DIR)
-_VAPID_FILE = _DATA_PATH / "vapid_keys.json"
-_SUBS_FILE  = _DATA_PATH / "push_subscriptions.json"
-_MODE_FILE  = _DATA_PATH / "zara_mode.json"
-_NOTIFS_FILE = _DATA_PATH / "notifications_history.json"
 
 def _load_notifs() -> List[Dict]:
     try:
@@ -207,12 +200,6 @@ def _save_notif(title: str, body: str, url: str) -> None:
         _NOTIFS_FILE.write_text(json.dumps(notifs))
     except Exception as e:
         logger.warning(f"Could not save notification: {e}")
-
-_DATA_PATH.mkdir(parents=True, exist_ok=True)
-try:
-    (_DATA_PATH / "ollama_downtime.log").touch(exist_ok=True)
-except Exception:
-    pass
 
 # ── In-memory state ───────────────────────────────────────────────────────────
 _mode_state:    Dict        = {"mode": "friday"}
