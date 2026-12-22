@@ -29,7 +29,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 
-CHAT_ID = config.ALLOWED_CHAT_IDS[0]
+CHAT_ID = config.ALLOWED_CHAT_IDS[0] if config.ALLOWED_CHAT_IDS else 0
 MEMORY_DB = Path.home() / ".agent_data" / "memory.db"
 
 

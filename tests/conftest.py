@@ -36,6 +36,8 @@ _TEST_TMP = os.path.join(tempfile.gettempdir(), "zara-test-workspaces")
 _TEST_ENV = {
     # posts to the live PWA -> real push notification on his phone
     "ZARA_DISABLE_AGENT_PUSH": "1",
+    # the allow-list is empty by default; tests use placeholder ids
+    "ALLOWED_CHAT_IDS": "[123456789, 123456780, 123456781]",
     # keeps fixture run-results out of the live agent_workspaces tree
     "AGENT_WORKSPACE_ROOT": _TEST_TMP,
     # 2026-08-27: test_delegation_guard's fake-handoff fixture wrote claims

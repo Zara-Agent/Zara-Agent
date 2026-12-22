@@ -7,7 +7,7 @@ from pathlib import Path
 
 # ── Telegram ─────────────────────────────────────────────────────────────────
 TELEGRAM_TOKEN     = os.environ.get("AGENT_TOKEN", "")
-ALLOWED_CHAT_IDS   = json.loads(os.environ.get("ALLOWED_CHAT_IDS", "[123456789,123456780,123456781]"))
+ALLOWED_CHAT_IDS   = json.loads(os.environ.get("ALLOWED_CHAT_IDS") or "[]")
 # Group chats: when enabled, the v2 gateway replies in group chats but
 # ONLY when Zara is @mentioned or her message is replied to (so she's not
 # spammy). ALLOWED_GROUP_IDS empty = any group the account is in; set a

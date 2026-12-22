@@ -371,6 +371,8 @@ async def flush_outbox(send) -> int:
 async def _send_to_owner(text: str) -> None:
     import core.android_agent as agent_mod
     from core.config import ALLOWED_CHAT_IDS
+    if not ALLOWED_CHAT_IDS:
+        return
     await agent_mod.telethon_client.send_message(ALLOWED_CHAT_IDS[0], text)
 
 
@@ -425,6 +427,7 @@ async def run_job(gateway, job: dict) -> str:
     from gateway.session import Session
     from gateway.skill import CallContext
 
+    owner_chat = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else 0
     started = time.time()
     name = job["name"]
     tools: list = []
@@ -433,11 +436,11 @@ async def run_job(gateway, job: dict) -> str:
     refused_lines: list = []
     failed_why: list = []
     try:
-        session = Session(ALLOWED_CHAT_IDS[0])
+        session = Session(owner_chat)
         session.tool_allowlist = _job_tools()
         session.model_override = os.environ.get("JOB_MODEL") or "nvidia/nemotron-3.5-super-vl-120b-a12b"
         session.set_extra("standing_job", _JOB_SYSTEM)
-        ctx = CallContext(gateway=gateway, session=session, chat_id=ALLOWED_CHAT_IDS[0],
+        ctx = CallContext(gateway=gateway, session=session, chat_id=owner_chat,
                           extras={"tool_allowlist": session.tool_allowlist,
                                   "advice_only": bool(job.get("advice_only")),
                                   "read_roots": _read_roots(),
@@ -464,7 +467,7 @@ async def run_job(gateway, job: dict) -> str:
             # The reasoning model often replies blank or calls no usable tool.
             retry_model = os.environ.get("JOB_RETRY_MODEL") or "nvidia/nemotron-3-ultra-550b-a55b"
             logger.info("standing job %s: no tool result, retrying with %s", name, retry_model)
-            session = Session(ALLOWED_CHAT_IDS[0])
+            session = Session(owner_chat)
             session.tool_allowlist = _job_tools()
             session.model_override = retry_model
             session.set_extra("standing_job", _JOB_SYSTEM)
