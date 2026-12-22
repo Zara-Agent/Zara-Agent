@@ -82,8 +82,9 @@ from core.conversation_memory import ConversationMemory as _Memory
 from tools.parse_tg_tool_schema import extract_schema_from_description
 from core.system_prompt import build_system_prompt as _build_v1_persona
 
+# Helpers live in telegram_app/; run() and its Telegram handlers stay here.
+# Imported after ZARA_GATEWAY_PRIMARY is set above.
 from telegram_app.log import logger
-
 from telegram_app.text_helpers import (
     _REPLY_TOOL_INLINE_RE,
     _REPLY_TOOL_OUTPUT_RE,
@@ -94,8 +95,19 @@ from telegram_app.text_helpers import (
     _photo_ocr,
     _strip_tool_blocks,
 )
-
-
+from telegram_app.startup import _check_ollama, _start_tunnel
+from telegram_app.gateway_setup import _build_gateway
+from telegram_app.tool_skills import (
+    _CHAT_DEFAULT_TOOLS,
+    _CHAT_TARGET_TOOLS,
+    _PLACEHOLDER_TARGETS,
+    _register_tg_registry_as_skills,
+)
+from telegram_app.background import (
+    _gh_alert_drain,
+    _heartbeat_loop,
+    _meme_to_zara_drain,
+)
 
 
 # ── logging (same as main.py) ────────────────────────────────────────────────
@@ -108,29 +120,12 @@ logging.basicConfig(
     ],
 )
 
-from telegram_app.startup import _check_ollama, _start_tunnel
-
-from telegram_app.gateway_setup import _build_gateway
-
-from telegram_app.tool_skills import (
-    _CHAT_DEFAULT_TOOLS,
-    _CHAT_TARGET_TOOLS,
-    _PLACEHOLDER_TARGETS,
-    _register_tg_registry_as_skills,
-)
-
 
 # Reel-link flow state: chat_id -> {"path": downloaded clip, "ts": when}.
 # A pasted reel link downloads + sends the clip + asks to confirm; a short
 # "yes" within the window then triggers the frame-by-frame explanation.
 _pending_reels: dict = {}
 _REEL_PENDING_TTL = 600  # seconds
-
-from telegram_app.background import (
-    _gh_alert_drain,
-    _heartbeat_loop,
-    _meme_to_zara_drain,
-)
 
 
 # ── main coroutine ──────────────────────────────────────────────────────────

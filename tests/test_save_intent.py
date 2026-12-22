@@ -3,9 +3,8 @@
 Run with the system python (the function is pure stdlib):
     python3 test_save_intent.py
 
-Tests import _is_save_intent directly from telegram_app/text_helpers.py. main_v2.py imports
-heavy deps (telethon etc.) at module load, so we stub the heavy names in
-sys.modules BEFORE importing, then assert the helper itself is callable.
+The function source is cut out of telegram_app/text_helpers.py and executed on
+its own, so the bot's heavy dependencies (telethon etc.) are not needed.
 """
 from __future__ import annotations
 import sys
@@ -13,18 +12,18 @@ import types
 import importlib.util
 from pathlib import Path
 
-MAIN_V2 = Path(__file__).resolve().parent.parent / "telegram_app" / "text_helpers.py"
+HELPERS = Path(__file__).resolve().parent.parent / "telegram_app" / "text_helpers.py"
 
 # --- load _is_save_intent from telegram_app/text_helpers.py without executing the full module ---
 # Strategy: read the source, extract just the _is_save_intent function def via
 # exec on a trimmed source slice. Cheaper than stubbing the whole import graph.
-_src = MAIN_V2.read_text(encoding="utf-8")
+_src = HELPERS.read_text(encoding="utf-8")
 _start = _src.index("def _is_save_intent(")
 # end = next "def " at column 0 after it
 _end = _src.index("\ndef ", _start + 1)
 _fn_src = _src[_start:_end]
 _ns: dict = {}
-exec(compile(_fn_src, str(MAIN_V2), "exec"), _ns)
+exec(compile(_fn_src, str(HELPERS), "exec"), _ns)
 _is_save_intent = _ns["_is_save_intent"]
 assert callable(_is_save_intent), "could not load _is_save_intent"
 
