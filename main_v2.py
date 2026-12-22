@@ -82,7 +82,7 @@ from core.conversation_memory import ConversationMemory as _Memory
 from tools.parse_tg_tool_schema import extract_schema_from_description
 from core.system_prompt import build_system_prompt as _build_v1_persona
 
-logger = logging.getLogger(__name__)
+from telegram_app.log import logger
 # ── reply-context cleanup: strip tool-output blocks ──────────────────
 # When the user replies to a bot message that contained an appended tool
 # error (legacy agent used to tack "⚙️ **send_reaction** Output: ```...```"
