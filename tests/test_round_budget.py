@@ -106,7 +106,7 @@ def test_every_entrypoint_and_agent_is_parameterised():
     """No literal caps left behind — that was the original problem."""
     root = Path(__file__).resolve().parent.parent
     expect = {
-        "main_v2.py": "ZARA_MAX_TOOL_ROUNDS",
+        "telegram_app/gateway_setup.py": "ZARA_MAX_TOOL_ROUNDS",
         "zara_server_app/gateway.py": "ZARA_MAX_TOOL_ROUNDS",
         "discord_bot.py": "ZARA_MAX_TOOL_ROUNDS",
         "agents/reasoning_agent.py": "ZARA_ROUNDS_REASONER",
@@ -122,7 +122,7 @@ def test_every_entrypoint_and_agent_is_parameterised():
 
 def test_orchestrator_default_is_above_the_old_cap():
     root = Path(__file__).resolve().parent.parent
-    src = (root / "main_v2.py").read_text()
+    src = (root / "telegram_app" / "gateway_setup.py").read_text()
     assert 'round_budget("ZARA_MAX_TOOL_ROUNDS", 12)' in src
 
 
@@ -146,6 +146,8 @@ def test_round_budget_is_in_scope_at_every_call_site():
                       for p in root.glob("zara_server_app/*.py"))
     targets += sorted(p.relative_to(root).as_posix()
                       for p in root.glob("discord_app/*.py"))
+    targets += sorted(p.relative_to(root).as_posix()
+                      for p in root.glob("telegram_app/*.py"))
     broken = []
     for rel in targets:
         path = root / rel
