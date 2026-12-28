@@ -68,7 +68,7 @@ class HybridSTT:
             audio_data = r.record(source)
             try:
                 text = r.recognize_google(audio_data)
-                logger.info(f"Online STT Transcript: '{text}'")
+                logger.info(f"Online STT transcript: {len(text)} chars")
                 return text
             except Exception as e:
                 logger.error(f"Google SR failed: {e}. Trying offline backup...")
@@ -103,7 +103,7 @@ class HybridSTT:
             wf.close()
             
             transcript = " ".join(r for r in results if r).strip()
-            logger.info(f"Offline STT Transcript: '{transcript}'")
+            logger.info(f"Offline STT transcript: {len(transcript)} chars")
             return transcript
         except Exception as e:
             logger.error(f"Vosk offline STT failed: {e}")
@@ -298,7 +298,7 @@ class FridayBrain:
             
         elif "search" in text or "google for" in text or "find info on" in text:
             query = user_text.replace("search", "").replace("google for", "").replace("find info on", "").strip()
-            logger.info(f"🛠️ Running web search tool for '{query}'...")
+            logger.info(f"🛠️ Running web search tool ({len(query)} chars)...")
             return search_web(query)
             
         elif "news" in text:

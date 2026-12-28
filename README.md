@@ -99,7 +99,14 @@ flowchart LR
 
 ## 🚀 Quick start
 
-You need **Python 3.11+**, a **Telegram bot token** from [@BotFather](https://t.me/BotFather) and a language model: a reachable Ollama, an `NVIDIA_API_KEY` for NIM, or both.
+You need **Python 3.11+**, a **Telegram account** for her to run as, and a language model: a reachable Ollama, an `NVIDIA_API_KEY` for NIM, or both.
+
+`main_v2.py` logs in as a Telegram **user account** through Telethon, not with a bot token. Login needs all three of `TELETHON_API_ID`, `TELETHON_API_HASH` (from [my.telegram.org](https://my.telegram.org)) and `TELETHON_SESSION`. Once the dependencies are installed, this asks for the ID and hash, signs you in and prints the session string (treat it like a password):
+
+```bash
+python -c 'from telethon.sync import TelegramClient; from telethon.sessions import StringSession
+with TelegramClient(StringSession(), int(input("API ID: ")), input("API hash: ")) as c: print(c.session.save())'
+```
 
 **The easy way.** One command makes the virtualenv, installs the dependencies and opens a guided setup screen that writes your `.env` for you (secrets are typed hidden and the file is saved `chmod 600`):
 
@@ -124,9 +131,11 @@ cd Zara-Agent
   ✓ Python 3.13.5
   ✓ dependencies installed
 
-  Step 2/5  Telegram bot
-  Bot token (hidden):
-  ✓ connected to @your_bot
+  Step 2/5  Telegram account
+  API ID:
+  API hash (hidden):
+  Session string (hidden):
+  Bot token (hidden) (Enter to skip):
   Your chat ID:
 
   Step 3/5  Language model
@@ -157,13 +166,16 @@ cd Zara-Agent
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-cp .env.example .env          # fill in AGENT_TOKEN and ALLOWED_CHAT_IDS at least
+cp .env.example .env          # fill in TELETHON_API_ID, TELETHON_API_HASH,
+                              # TELETHON_SESSION and ALLOWED_CHAT_IDS at least
 set -a; source .env; set +a
 
 python main_v2.py             # Telegram
 ```
 
-Message the bot from a chat whose ID is in `ALLOWED_CHAT_IDS` (find yours with [@userinfobot](https://t.me/userinfobot)). Every other chat is ignored.
+Message her account from a chat whose ID is in `ALLOWED_CHAT_IDS` (find yours with [@userinfobot](https://t.me/userinfobot)). Other private chats are ignored.
+
+In groups she answers only when mentioned or replied to. With `ALLOWED_GROUP_IDS` empty, the sender must also be in `ALLOWED_CHAT_IDS`; in a group listed there, anyone can get a reply, and unlisted groups are ignored. `ZARA_GROUP_CHATS=0` turns group replies off.
 
 <details>
 <summary><b>Use NVIDIA NIM instead of local Ollama</b></summary>
@@ -192,8 +204,10 @@ Everything comes from environment variables (see `core/config.py` and [`.env.exa
 
 | Variable | Purpose |
 |---|---|
-| `AGENT_TOKEN` | Telegram bot token |
+| `TELETHON_API_ID`, `TELETHON_API_HASH`, `TELETHON_SESSION` | Telegram user-account login (all required) |
+| `AGENT_TOKEN` | Optional bot token for timer notifications; not used to log in |
 | `ALLOWED_CHAT_IDS` | JSON list of chat IDs allowed to talk to her, e.g. `[123456789]` |
+| `ALLOWED_GROUP_IDS`, `ZARA_GROUP_CHATS` | Groups where anyone who mentions her gets a reply (JSON list), and the group switch (default on) |
 | `OLLAMA_URL`, `OLLAMA_MODEL` | Chat endpoint and model (point `OLLAMA_URL` at the shim to use NIM) |
 | `NVIDIA_API_KEY`, `NIM_*` | Key and routing/breaker settings for `nim_shim.py` |
 | `AGENT_DATA_DIR`, `AGENT_MEMORY_DIR` | Where state and the memory store live |
@@ -232,7 +246,7 @@ Start at [docs/README.md](docs/README.md): [gateway](docs/gateway.md) · [agents
 
 ## 🔒 Security & privacy
 
-- **Owner-only.** She answers only chat IDs in `ALLOWED_CHAT_IDS` and the Discord owner. Treat the bot token like a password; if it leaks, revoke it in BotFather.
+- **Owner-only by default.** She answers only senders in `ALLOWED_CHAT_IDS` and the Discord owner; groups listed in `ALLOWED_GROUP_IDS` are open to their members. Treat the session string and any bot token like passwords; if one leaks, revoke it (Telegram Settings > Devices, or BotFather).
 - **Narrow shell.** `core/safe_exec.py` runs an allow-list of commands without a shell, locks the working directory, scrubs secrets from the environment and blocks risky forms like `find -exec`. Git writes and installs stay off unless you enable them.
 - **Gated memory.** The PII write gate stops sensitive data from being stored by accident; removed facts go on a deleted list.
 - **Opt-in autonomy.** Rate-limited; read [docs/autonomy.md](docs/autonomy.md) before turning it on.

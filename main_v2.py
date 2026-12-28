@@ -866,9 +866,9 @@ async def run():
             return False
         if not getattr(e, "mentioned", False):
             return False
-        if ALLOWED_GROUP_IDS and e.chat_id not in ALLOWED_GROUP_IDS:
-            return False
-        return True
+        if ALLOWED_GROUP_IDS:
+            return e.chat_id in ALLOWED_GROUP_IDS
+        return e.sender_id in ALLOWED_CHAT_IDS
 
     # ── Portfolio analytics: silent capture of the portfolio channel ──
     # Every visit/inquiry message in PORTFOLIO_CHANNEL_ID is parsed and
@@ -1397,7 +1397,7 @@ async def run():
         alongside the old agent's.  Only show the prefix if there were
         errors, so the user just sees the gateway's text in normal cases."""
         try:
-            logger.info(f"v2: routing text from chat {event.chat_id}: {event.text[:60]}")
+            logger.info(f"v2: routing text from chat {event.chat_id} ({len(event.text or '')} chars)")
 
             # ── gateway slash commands ───────────────────────────────────
             # Deterministic: call the skill, reply with its result. No model
@@ -1458,7 +1458,7 @@ async def run():
                     event, status_q=status_q)
                 if replied_to:
                     logger.info(
-                        f"v2: chat {event.chat_id} reply-to {replied_to[:60]!r}"
+                        f"v2: chat {event.chat_id} reply-to ({len(replied_to)} chars)"
                     )
                 # Reply-to-photo/video injects a visual analysis into the
                 # prompt; don't let the delegation guard scan that and
@@ -1505,12 +1505,13 @@ async def run():
             except Exception:
                 pass
 
-    @client.on(events.NewMessage(pattern=r"/v2 (.+)", func=lambda e: e.is_private))
+    @client.on(events.NewMessage(pattern=r"/v2 (.+)",
+                                 func=lambda e: e.is_private and e.sender_id in ALLOWED_CHAT_IDS))
     async def gateway_only(event):
         """Use only the gateway path (skip the old agent)."""
         try:
             text = event.pattern_match.group(1)
-            logger.info(f"v2: exclusive gateway call: {text[:60]}")
+            logger.info(f"v2: exclusive gateway call ({len(text)} chars)")
 
             async def _run():
                 return await gw.handle_user_message(event.chat_id, text)
@@ -1634,9 +1635,9 @@ async def run():
             return False
         if not getattr(e, "mentioned", False):
             return False
-        if ALLOWED_GROUP_IDS and e.chat_id not in ALLOWED_GROUP_IDS:
-            return False
-        return True
+        if ALLOWED_GROUP_IDS:
+            return e.chat_id in ALLOWED_GROUP_IDS
+        return e.sender_id in ALLOWED_CHAT_IDS
 
     @client.on(events.NewMessage(func=_is_photo_msg_v2))
     async def gateway_photo_path(event):
@@ -1735,7 +1736,7 @@ async def run():
                 await event.respond("[voice] couldn't understand that. try again or send text.")
                 return
 
-            logger.info(f"v2 voice: transcribed '{text[:60]}...' from chat {event.chat_id}")
+            logger.info(f"v2 voice: transcribed {len(text)} chars from chat {event.chat_id}")
 
             result = await gw.handle_user_message(event.chat_id, text)
             reply = _strip_reply_prefix(result.assistant_text)
@@ -1760,7 +1761,8 @@ async def run():
             except Exception:
                 pass
 
-    @client.on(events.NewMessage(pattern=r"/v2status", func=lambda e: e.is_private))
+    @client.on(events.NewMessage(pattern=r"/v2status",
+                                 func=lambda e: e.is_private and e.sender_id in ALLOWED_CHAT_IDS))
     async def gateway_status(event):
         try:
             skills = gw.registry.summary()

@@ -17,7 +17,7 @@ Message formats (from the live channel):
   📊 Total Views: 1 (1 by this visitor)
 
   📩 New portfolio inquiry
-  From: hi <hi@gmail.com>
+  From: hi <visitor@example.com>
   Message:
   hi
 

@@ -32,7 +32,7 @@ _VISIT2 = (
 )
 _INQUIRY = (
     "📩 New portfolio inquiry\n\n"
-    "From: hi <hi@gmail.com>\n\n"
+    "From: hi <visitor@example.com>\n\n"
     "Message:\n"
     "hi"
 )
@@ -51,7 +51,7 @@ def test_parse_visit():
 def test_parse_inquiry():
     d = parse_message(_INQUIRY)
     assert d["kind"] == "inquiry"
-    assert d["email"] == "hi@gmail.com"
+    assert d["email"] == "visitor@example.com"
     assert d["name"] == "hi"
     assert d["message"] == "hi"
 

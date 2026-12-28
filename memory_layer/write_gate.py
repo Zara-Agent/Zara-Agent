@@ -128,6 +128,8 @@ class WriteGate:
         """
         if not (text or "").strip():
             return
+        # Same PII filter as the user half: a reply often repeats it.
+        text = redact(text, scan(text))
         self.store.append_turn(day, _now_iso(), "assistant", text)
 
     def offer(self, user_text: str, assistant_text: str) -> tuple[bool, str]:

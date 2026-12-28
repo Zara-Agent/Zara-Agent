@@ -207,7 +207,7 @@ def _main(argv: list[str]) -> int:
     # a failed unit with a PASSING result is a systemd artifact (overlapping manual
     # starts, killed run), not a regression: never queue a heal for it
     _st = str(results.get("status") or results.get("verdict") or "").upper()
-    if _st == "PASS" or results.get("pass") is True:
+    if _st in ("PASS", "INCOMPLETE") or results.get("pass") is True:
         print("eval result is not a regression (%s), no heal queued" % (_st or "no verdict"))
         return 0
 

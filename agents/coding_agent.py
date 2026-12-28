@@ -354,7 +354,7 @@ class CodingAgent(BaseSubAgent):
         session = Session(chat_id or 0)
         ctx = CallContext(gateway=gateway, session=session, chat_id=chat_id)
 
-        logger.info(f"coding_agent ({self.model}) starting task: {task[:80]!r}")
+        logger.info(f"coding_agent ({self.model}) starting task ({len(task)} chars)")
         try:
             result = await loop.run_turn(session, task, ctx=ctx)
         except Exception as e:

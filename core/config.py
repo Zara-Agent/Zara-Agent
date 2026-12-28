@@ -16,7 +16,7 @@ GROUP_CHATS_ENABLED = os.environ.get("ZARA_GROUP_CHATS", "1") == "1"
 ALLOWED_GROUP_IDS   = json.loads(os.environ.get("ALLOWED_GROUP_IDS", "[]"))
 
 # ── Telethon (user account) ───────────────────────────────────────────────────
-TELETHON_API_ID    = int(os.environ.get("TELETHON_API_ID", "12345678"))
+TELETHON_API_ID    = int(os.environ.get("TELETHON_API_ID", "").strip() or "12345678")
 TELETHON_API_HASH  = os.environ.get("TELETHON_API_HASH", "")
 TELETHON_SESSION   = os.environ.get("TELETHON_SESSION", "")
 BRUNO_USERNAME     = os.environ.get("BRUNO_USERNAME", "@BrunoBeagleBot")

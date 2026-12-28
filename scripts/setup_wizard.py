@@ -81,6 +81,8 @@ def parse_env(path):
     return out
 
 def mask(k, v):
+    if k == "TELETHON_SESSION" and v:
+        return f"({len(v)} chars)"
     if any(t in k for t in ("TOKEN", "KEY", "PASSWORD", "SECRET", "HASH")) and v:
         return v[:4] + "…" + f"({len(v)} chars)"
     return v
@@ -89,9 +91,12 @@ def check_only(offline):
     if not os.path.exists(ENV_PATH):
         print(red("  No .env yet. Run the wizard without --check.")); return 1
     env = parse_env(ENV_PATH); bad = 0
-    for k in ("AGENT_TOKEN", "ALLOWED_CHAT_IDS", "OLLAMA_URL"):
+    for k in ("TELETHON_API_ID", "TELETHON_API_HASH", "TELETHON_SESSION",
+              "ALLOWED_CHAT_IDS", "OLLAMA_URL"):
         ok = bool(env.get(k)); bad += not ok
         print(f"  {green('✓') if ok else red('✗')} {k}")
+    if env.get("TELETHON_API_ID") and not env["TELETHON_API_ID"].isdigit():
+        print(red("  ✗ TELETHON_API_ID must be a number")); bad += 1
     if env.get("AGENT_TOKEN") and not TOKEN_RE.match(env["AGENT_TOKEN"]):
         print(red("  ✗ AGENT_TOKEN does not look like a bot token")); bad += 1
     mode = stat.S_IMODE(os.stat(ENV_PATH).st_mode)
@@ -110,11 +115,16 @@ def main():
     if not check_python():
         sys.exit(1)
 
-    step(2, "Telegram bot")
-    print(dim("  Make a bot with @BotFather (/newbot) and paste its token."))
-    env["AGENT_TOKEN"] = ask("Bot token (hidden)", secret=True,
+    step(2, "Telegram account")
+    print(dim("  She logs in as a Telegram user account (Telethon), not as a bot."))
+    print(dim("  Get an API ID and hash at https://my.telegram.org, then make a session string (see README)."))
+    env["TELETHON_API_ID"] = ask("API ID", validate=lambda v: None if v.isdigit() else "digits only")
+    env["TELETHON_API_HASH"] = ask("API hash (hidden)", secret=True)
+    env["TELETHON_SESSION"] = ask("Session string (hidden)", secret=True)
+    print(dim("  Optional: a @BotFather bot token, used for timer notifications."))
+    env["AGENT_TOKEN"] = ask("Bot token (hidden)", secret=True, optional=True,
                              validate=lambda v: None if TOKEN_RE.match(v) else "that does not look like a bot token (123456789:AA…)")
-    if not a.offline:
+    if env["AGENT_TOKEN"] and not a.offline:
         try:
             me = http_json(f"https://api.telegram.org/bot{env['AGENT_TOKEN']}/getMe")
             print(f"  {green('✓')} connected to @{me['result']['username']}")

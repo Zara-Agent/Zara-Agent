@@ -1876,7 +1876,7 @@ def _builtin_skills() -> list[Skill]:
             agent_context["workspace"] = str(_aw.workspace_for(canonical))
         except Exception:
             pass
-        logger.info(f"delegate: {caller or 'zara'} -> {canonical}: {task[:80]!r}")
+        logger.info(f"delegate: {caller or 'zara'} -> {canonical} ({len(task)} chars)")
         result = await sab.SubAgentRunner.run(canonical, task, agent_context, None)
         out = (result.output or "(no output)").strip()
         return f"[{pet} ({canonical}) - {result.status}]\n{out}"

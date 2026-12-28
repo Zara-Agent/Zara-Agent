@@ -97,7 +97,7 @@ def enqueue(task: str, agent: str = "auto",
         pos = c.execute(
             "SELECT COUNT(*) FROM tasks WHERE status IN ('queued','running')"
         ).fetchone()[0]
-    logger.info(f"team_tasks: queued #{tid} for {agent}: {task[:100]!r}")
+    logger.info(f"team_tasks: queued #{tid} for {agent} ({len(task)} chars)")
     return tid, pos
 
 

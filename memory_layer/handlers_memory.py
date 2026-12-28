@@ -55,7 +55,8 @@ def register_memory_handlers(
     """
     write_gates = write_gates or {}
 
-    @client.on(events.NewMessage(pattern=r"/memory$", func=lambda e: e.is_private))
+    @client.on(events.NewMessage(pattern=r"/memory$",
+                                 func=lambda e: e.is_private and e.sender_id in ALLOWED_CHAT_IDS))
     async def _memory_status(event):
         try:
             text = _render_status(memory_store, write_gates, event.chat_id)
@@ -64,7 +65,8 @@ def register_memory_handlers(
             logger.exception("memory status handler failed")
             await event.respond(f"[memory | ERROR] {type(e).__name__}: {e}")
 
-    @client.on(events.NewMessage(pattern=r"/memory_recall (.+)", func=lambda e: e.is_private))
+    @client.on(events.NewMessage(pattern=r"/memory_recall (.+)",
+                                 func=lambda e: e.is_private and e.sender_id in ALLOWED_CHAT_IDS))
     async def _memory_recall(event):
         try:
             query = event.pattern_match.group(1).strip()

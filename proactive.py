@@ -1164,7 +1164,7 @@ class RoutineSchedulerLoop:
                         should_run = True
 
                 if should_run:
-                    logger.info(f"📅 Running schedule task {sid} in chat {chat_id}: {message}")
+                    logger.info(f"📅 Running schedule task {sid} in chat {chat_id} ({len(message)} chars)")
                     self.memory.update_schedule_last_run(sid)
 
                     if telethon_client:

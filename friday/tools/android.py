@@ -93,7 +93,7 @@ def android_type(text: str) -> str:
     safe_text = text.replace("'", "'\"'\"'").replace(" ", "%s")
     cmd = f"input text '{safe_text}'"
     try:
-        logger.info(f"Typing text: '{text[:30]}...'")
+        logger.info(f"Typing text ({len(text)} chars)")
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=5)
         if r.returncode == 0:
             return f"Successfully input text: '{text}'"

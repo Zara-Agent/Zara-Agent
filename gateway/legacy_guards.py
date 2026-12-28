@@ -545,11 +545,11 @@ async def enforce_recency(
         return False
     found = (str(found) if found is not None else "").strip()
     if not found or found.startswith("[error]"):
-        logger.warning("recency guard: no usable results for %r", scan[:60])
+        logger.warning("recency guard: no usable results (query %d chars)", len(scan))
         return False
 
-    logger.info("recency guard: %r was answered with 0 tools — searched and "
-                "re-answering for chat %s", scan[:60], chat_id)
+    logger.info("recency guard: a %d-char query was answered with 0 tools — searched and "
+                "re-answering for chat %s", len(scan), chat_id)
 
     # Snippets are not enough. web_search returns title + source + CRAWL
     # date and almost no body, and answering from that produced air dates a

@@ -1385,8 +1385,8 @@ class AgentLoop:
         # This catches the case where user says kkrh and model echoes "kkrh".
         elif not _poke_retried and _is_poke_echo(final_text):
             _poke_retried = True
-            logger.warning("poke echo detected (chat=%s): %r — nudging for real reply",
-                           session.chat_id, (final_text or "")[:200])
+            logger.warning("poke echo detected (chat=%s, %d chars) — nudging for real reply",
+                           session.chat_id, len(final_text or ""))
             stripped = ("kya haal hai? 😊"
                         if "baby" in user_text.lower()
                         else "kya chal raha hai?")

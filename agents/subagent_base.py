@@ -200,7 +200,7 @@ class BaseSubAgent:
             except Exception as e:
                 logger.error(f"Failed to send sub-agent message to Telegram: {e}")
         else:
-            logger.info(f"[Offline Telegram Send to {chat_id}]: {message}")
+            logger.info(f"[Offline Telegram Send to {chat_id}] ({len(message)} chars)")
 
     async def send_file_to_telegram(self, chat_id: int, filepath: str, caption: Optional[str] = None):
         """Sends a file to Telegram using the active Telethon client."""
@@ -210,7 +210,7 @@ class BaseSubAgent:
             except Exception as e:
                 logger.error(f"Failed to send sub-agent file to Telegram: {e}")
         else:
-            logger.info(f"[Offline Telegram Send File to {chat_id}]: {filepath} (caption: {caption})")
+            logger.info(f"[Offline Telegram Send File to {chat_id}]: {filepath} (caption {len(caption or '')} chars)")
 
 def register(sub_agent: BaseSubAgent):
     """Registers a sub-agent class instance."""
@@ -890,7 +890,7 @@ class SubAgentRunner:
                 try:
                     logger.info(
                         f"Running sub-agent '{name}' model={mdl} "
-                        f"attempt {i+1}/{len(attempts)} task: '{task[:60]}...'")
+                        f"attempt {i+1}/{len(attempts)} task: {len(task)} chars")
                     _task_i = agent_task
                     if i > 0 and last is not None:
                         # 2026-11-06: each fallback model used to start the task from

@@ -193,9 +193,9 @@ def _transcribe_whisper(audio_path: Path, lang: str) -> str:
         segments, info = m.transcribe(str(audio_path), beam_size=1,
                                       language=language, vad_filter=True)
         text = " ".join(s.text for s in segments).strip()
-        logger.info("voice: [whisper/%s] lang=%s(%.2f) text=%r",
+        logger.info("voice: [whisper/%s] lang=%s(%.2f) chars=%d",
                     _WHISPER_MODEL_SIZE, getattr(info, "language", "?"),
-                    getattr(info, "language_probability", 0.0), text[:60])
+                    getattr(info, "language_probability", 0.0), len(text))
         return text
     except Exception as e:  # noqa: BLE001
         logger.warning("voice: whisper transcribe failed: %s", e)
@@ -252,8 +252,8 @@ def transcribe_voice(voice_path: Path, lang: str = "auto") -> str:
         else:
             text_hi, conf_hi = _recognize(wav_path, hi)
             text_en, conf_en = _recognize(wav_path, en)
-            logger.info("voice: [hybrid] hi(conf=%.2f)=%r | en(conf=%.2f)=%r",
-                        conf_hi, text_hi[:60], conf_en, text_en[:60])
+            logger.info("voice: [hybrid] hi(conf=%.2f) chars=%d | en(conf=%.2f) chars=%d",
+                        conf_hi, len(text_hi), conf_en, len(text_en))
             hw, ew = len(text_hi.split()), len(text_en.split())
             if hw >= 1 and (conf_hi >= 0.45 or hw >= ew):
                 return text_hi
@@ -269,7 +269,7 @@ def transcribe_voice(voice_path: Path, lang: str = "auto") -> str:
     for tag, mp in candidates:
         text, conf = _recognize(wav_path, mp)
         # diagnostic: log EVERY candidate so language-pick issues are visible
-        logger.info("voice: [%s] conf=%.2f text=%r", tag, conf, text[:60])
+        logger.info("voice: [%s] conf=%.2f chars=%d", tag, conf, len(text))
         if not text:
             continue
         # rank by confidence, tie-break on word count (longer real transcript)

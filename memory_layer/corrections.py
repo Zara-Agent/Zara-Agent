@@ -149,7 +149,7 @@ def apply_correction(user_text: str, bootstrap, *, today: str = "") -> Optional[
         logger.warning("memory correction: update_file refused the retraction")
         return None
 
-    logger.info("memory correction: retracted %r", fact)
+    logger.info("memory correction: retracted a fact (%d chars)", len(fact))
     try:   # deleted-facts list: every retraction is kept so a wrong one can be put back
         import json, time
         from core.config import DATA_DIR

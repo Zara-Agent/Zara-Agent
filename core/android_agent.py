@@ -819,7 +819,7 @@ class AndroidAgent:
 
     async def yt_analyze(self, url: str, query: str = None, **kwargs) -> str:
         """Analyzes a YouTube video transcript and provides a summary or answers a question."""
-        logger.info(f"Analyzing YouTube video: {url} with query: {query}")
+        logger.info(f"Analyzing YouTube video: {url} with query of {len(query or '')} chars")
         
         # Step 1: Get the transcript
         transcript = self._get_youtube_transcript(url)
@@ -1020,7 +1020,7 @@ class AndroidAgent:
         import urllib.parse
         import os
         import time
-        logger.info(f"Generating image for prompt: {prompt}")
+        logger.info(f"Generating image for prompt ({len(prompt)} chars)")
         
         save_dir = os.path.expanduser("~/zara_downloads")
         os.makedirs(save_dir, exist_ok=True)

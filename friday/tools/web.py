@@ -11,7 +11,7 @@ def search_web(query: str, max_results: int = 5) -> str:
     """
     try:
         from duckduckgo_search import DDGS
-        logger.info(f"Searching DuckDuckGo for: '{query}'")
+        logger.info(f"Searching DuckDuckGo ({len(query)} chars)")
         with DDGS() as ddgs:
             results = list(ddgs.text(query, max_results=max_results))
             if not results:

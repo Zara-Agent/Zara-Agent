@@ -180,7 +180,7 @@ async def deep_research(
         # Also an [error], for the same reason as the empty synthesis below:
         # a report with no sources in it is a failed run, and callers must be
         # able to tell. Returning markdown here made it look like research.
-        logger.warning("deep_research: no usable sources for %r", topic)
+        logger.warning("deep_research: no usable sources (topic %d chars)", len(topic))
         return (f"[error] deep research found no usable web sources for "
                 f"{topic!r} (search and fetch both returned nothing).", [])
 
@@ -232,7 +232,7 @@ async def deep_research(
         # An empty synthesis is a FAILURE, not a report with a sad note in it.
         # The old placeholder read as a successful result to every caller, so
         # a dead run was archived and delivered as though it had worked.
-        logger.warning("deep_research: synthesis returned empty for %r", topic)
+        logger.warning("deep_research: synthesis returned empty (topic %d chars)", len(topic))
         return (f"[error] research synthesis failed for {topic!r} — the model "
                 f"returned nothing. {len(seen_urls)} source(s) were collected."),\
                seen_urls[:max_fetch]
